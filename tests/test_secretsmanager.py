@@ -49,7 +49,7 @@ def test_secretsmanager_validate_resource_policy(sm):
     assert resp["PolicyValidationPassed"] is True
 
 def test_secretsmanager_rotate_secret(sm):
-    """RotateSecret creates a new version and promotes it to AWSCURRENT."""
+    """RotateSecret records the rotation; the value changes only when the function rotates it."""
     sm.create_secret(Name="rotate-test-v39", SecretString="original")
     resp = sm.rotate_secret(
         SecretId="rotate-test-v39",
@@ -224,9 +224,334 @@ def test_secretsmanager_replicated_secret_versions_stay_in_sync(sm):
     assert west.get_secret_value(SecretId=name)["SecretString"] == "put-value"
 
     token = _uuid_mod.uuid4().hex
-    sm.rotate_secret(SecretId=name, ClientRequestToken=token)
+    sm.put_secret_value(SecretId=name, SecretString="tokened", ClientRequestToken=token)
     replica_stages = west.describe_secret(SecretId=name)["VersionIdsToStages"]
     assert replica_stages[token] == ["AWSCURRENT"]
+
+
+def _unvalidated_sm(region_name="us-east-1"):
+    """A client that lets malformed members reach the server, as the raw-wire captures did."""
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+    return boto3.client(
+        "secretsmanager",
+        endpoint_url=endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+        region_name=region_name,
+        config=Config(region_name=region_name, parameter_validation=False),
+    )
+
+
+def _code(exc):
+    return exc.value.response["Error"]["Code"]
+
+
+def test_secretsmanager_remove_regions_from_replication(sm):
+    # Shapes and errors captured against real AWS (us-east-2 primary, us-west-2 and us-east-1 replicas).
+    name = f"sm-region-replica-remove-{_uuid_mod.uuid4().hex[:8]}"
+    west = _regional_sm("us-west-2")
+    sm.create_secret(Name=name, SecretString="primary")
+    sm.replicate_secret_to_regions(
+        SecretId=name,
+        AddReplicaRegions=[{"Region": "us-west-2"}, {"Region": "eu-west-1"}],
+    )
+
+    # A valid region that was never a replica is a no-op that returns the remaining statuses.
+    resp = sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-1"])
+    assert sorted(s["Region"] for s in resp["ReplicationStatus"]) == ["eu-west-1", "us-west-2"]
+
+    resp = sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2"])
+    assert [s["Region"] for s in resp["ReplicationStatus"]] == ["eu-west-1"]
+    with pytest.raises(ClientError) as exc:
+        west.get_secret_value(SecretId=name)
+    assert _code(exc) == "ResourceNotFoundException"
+
+    resp = sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["eu-west-1", "eu-west-1"])
+    assert resp["ReplicationStatus"] == []
+    assert "ReplicationStatus" not in sm.describe_secret(SecretId=name)
+    # Repeating the call is not an error, and the primary can now be deleted.
+    assert sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2"])["ReplicationStatus"] == []
+    sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+
+
+def test_secretsmanager_remove_regions_from_replication_errors(sm):
+    name = f"sm-region-replica-remove-err-{_uuid_mod.uuid4().hex[:8]}"
+    west = _regional_sm("us-west-2")
+    sm.create_secret(Name=name, SecretString="primary")
+    sm.replicate_secret_to_regions(SecretId=name, AddReplicaRegions=[{"Region": "us-west-2"}])
+
+    with pytest.raises(ClientError) as exc:
+        sm.remove_regions_from_replication(SecretId=f"{name}-nope", RemoveReplicaRegions=["us-west-2"])
+    assert _code(exc) == "ResourceNotFoundException"
+    # An unknown secret is reported before an invalid region.
+    with pytest.raises(ClientError) as exc:
+        sm.remove_regions_from_replication(SecretId=f"{name}-nope", RemoveReplicaRegions=["us-east-1"])
+    assert _code(exc) == "ResourceNotFoundException"
+
+    # The primary's own region, or a name that is not a region, fails the whole request.
+    for bad in ("us-east-1", "xx-nowhere-9", "us-gov-west-1", "us-east-3"):
+        with pytest.raises(ClientError) as exc:
+            sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2", bad])
+        assert _code(exc) == "InvalidParameterException"
+        assert exc.value.response["Error"]["Message"] == "Invalid replica region."
+        assert west.get_secret_value(SecretId=name)["SecretString"] == "primary"
+
+    # Called in the replica's region.
+    with pytest.raises(ClientError) as exc:
+        west.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-east-1"])
+    assert _code(exc) == "InvalidParameterException"
+    assert "replica secret" in exc.value.response["Error"]["Message"]
+
+
+def test_secretsmanager_replication_actions_validate_the_request(sm):
+    raw = _unvalidated_sm()
+    pattern = (
+        "Member must satisfy constraint: [Member must have length less than or equal to 128, "
+        "Member must have length greater than or equal to 1, "
+        "Member must satisfy regular expression pattern: ^([a-z]+-)+\\d+$]"
+    )
+
+    def message(**kwargs):
+        with pytest.raises(ClientError) as exc:
+            raw.remove_regions_from_replication(**kwargs)
+        assert _code(exc) == "ValidationException"
+        return exc.value.response["Error"]["Message"]
+
+    null = "Member must not be null"
+    assert message() == (
+        "2 validation errors detected: "
+        f"Value null at 'removeReplicaRegions' failed to satisfy constraint: {null}; "
+        f"Value null at 'secretId' failed to satisfy constraint: {null}"
+    )
+    assert message(SecretId="s", RemoveReplicaRegions=[]) == (
+        "1 validation error detected: Value '[]' at 'removeReplicaRegions' failed to satisfy constraint: "
+        "Member must have length greater than or equal to 1"
+    )
+    assert message(RemoveReplicaRegions=["US-WEST-2", "us-west-2"]) == (
+        "2 validation errors detected: Value '[US-WEST-2, us-west-2]' at 'removeReplicaRegions' failed to "
+        f"satisfy constraint: {pattern}; Value null at 'secretId' failed to satisfy constraint: {null}"
+    )
+    assert "us-west-2\n" in message(SecretId="s", RemoveReplicaRegions=["us-west-2\n"])
+    assert "[us-west-\uff12]" in message(SecretId="s", RemoveReplicaRegions=["us-west-\uff12"])
+    long_region = "a-" * 70 + "1"
+    assert f"Value '[{long_region[:63]} ...'" in message(SecretId="s", RemoveReplicaRegions=[long_region])
+
+    # A SecretId that is not a name or ARN wins over the member errors.
+    invalid_name = (
+        "Invalid name. Must be a valid name containing alphanumeric characters, or any of the following: -/_+=.@!"
+    )
+    for secret_id in ("", "a b", "bad#name", "a:b", "x" * 513, "arn:aws:secretsmanager:us-east-2:"):
+        assert message(SecretId=secret_id, RemoveReplicaRegions=[]) == invalid_name
+        with pytest.raises(ClientError) as exc:
+            raw.stop_replication_to_replica(SecretId=secret_id)
+        assert exc.value.response["Error"]["Message"] == invalid_name
+    for secret_id in ("a!b", "x" * 512):
+        with pytest.raises(ClientError) as exc:
+            raw.stop_replication_to_replica(SecretId=secret_id)
+        assert _code(exc) == "ResourceNotFoundException"
+
+    with pytest.raises(ClientError) as exc:
+        raw.remove_regions_from_replication(SecretId="x" * 1025, RemoveReplicaRegions=["us-west-2"])
+    assert _code(exc) == "InvalidParameterException"
+    assert exc.value.response["Error"]["Message"] == "SecretId exceeds size limit."
+
+    with pytest.raises(ClientError) as exc:
+        raw.stop_replication_to_replica()
+    assert exc.value.response["Error"]["Message"] == (
+        f"1 validation error detected: Value null at 'secretId' failed to satisfy constraint: {null}"
+    )
+
+
+def test_secretsmanager_replication_actions_refuse_wrong_wire_types_and_foreign_arns(sm):
+    raw = _unvalidated_sm()
+    for value, message in (
+        (5, "NUMBER_VALUE can not be converted to a String"),
+        (1.5, "NUMBER_VALUE can not be converted to a String"),
+        (True, "TRUE_VALUE can not be converted to a String"),
+        (False, "FALSE_VALUE can not be converted to a String"),
+        (["a"], "Start of list found where not expected"),
+        ({"a": 1}, "Start of structure or map found where not expected."),
+    ):
+        # With AUTH=true the IAM resource lookup runs first and fails on a non-string SecretId for every
+        # Secrets Manager action (existing behavior), so the scalar case is checked only without it.
+        if os.environ.get("AUTH", "false").lower() != "true":
+            with pytest.raises(ClientError) as exc:
+                raw.stop_replication_to_replica(SecretId=value)
+            assert _code(exc) == "SerializationException"
+            assert exc.value.response["Error"]["Message"] == message
+        # It is reported before any other check, as the first bad member.
+        with pytest.raises(ClientError) as exc:
+            raw.remove_regions_from_replication(SecretId="bad#", RemoveReplicaRegions=["BAD", value])
+        assert exc.value.response["Error"]["Message"] == message
+
+    # The region list is read before SecretId.
+    if os.environ.get("AUTH", "false").lower() != "true":
+        with pytest.raises(ClientError) as exc:
+            raw.remove_regions_from_replication(SecretId=["a"], RemoveReplicaRegions=[5])
+        assert exc.value.response["Error"]["Message"] == "NUMBER_VALUE can not be converted to a String"
+
+    # Only a Secrets Manager secret ARN is an ARN; any partition is well-formed and simply not found.
+    invalid = "Invalid name."
+    for arn in (
+        "arn:aws:s3:::x",
+        "arn:aws:secretsmanager:us-east-2:000000000000:secret:",
+        "arn:aws:secretsmanager:us-east-2:000000000000:other:x",
+        "arn:", "arn:aws", "ARN:aws:secretsmanager:us-east-2:000000000000:secret:x",
+    ):
+        with pytest.raises(ClientError) as exc:
+            raw.stop_replication_to_replica(SecretId=arn)
+        assert _code(exc) == "ValidationException"
+        assert exc.value.response["Error"]["Message"].startswith(invalid)
+    for arn in (
+        "arn:aws-cn:secretsmanager:cn-north-1:000000000000:secret:x",
+        "arn:aws:secretsmanager:eu-west-1:000000000000:secret:x-AbCdEf",
+    ):
+        with pytest.raises(ClientError) as exc:
+            raw.stop_replication_to_replica(SecretId=arn)
+        assert _code(exc) == "ResourceNotFoundException"
+
+    # A long list value is cut at 64 characters, a value of exactly 64 is shown whole.
+    with pytest.raises(ClientError) as exc:
+        raw.remove_regions_from_replication(SecretId="s", RemoveReplicaRegions=["A" * 62])
+    assert f"Value '[{'A' * 62}]' at" in exc.value.response["Error"]["Message"]
+    with pytest.raises(ClientError) as exc:
+        raw.remove_regions_from_replication(SecretId="s", RemoveReplicaRegions=["A" * 63])
+    assert f"Value '[{'A' * 63} ...' at" in exc.value.response["Error"]["Message"]
+
+
+def test_secretsmanager_refuses_a_request_that_is_not_one_json_object():
+    # Captured on every action tried (ListSecrets, DescribeSecret, DeleteSecret, ...): the same refusal.
+    from ministack.services import secretsmanager as _sm
+
+    async def call(body):
+        headers = {"x-amz-target": "secretsmanager.ListSecrets"}
+        return await _sm.handle_request("POST", "/", headers, body, {})
+
+    import asyncio
+
+    for body in (b"", b"  ", b"not json", b'"x"', b"null", b"5", b"true", b"{} x", b'{"SecretId":',
+                 "\ufeff{}".encode("utf-8"), b"\xff\xfe{}", b'{"a":NaN}', b"{'a':1}", b'{"a":1,}'):
+        status, headers, payload = asyncio.run(call(body))
+        assert status == 400, body
+        assert json.loads(payload) == {"__type": "SerializationException"}, body
+        assert headers["Content-Type"] == "application/x-amz-json-1.1"
+        assert "x-amzn-errortype" not in headers
+    for body in (b"[]", b"[{}]"):
+        status, _, payload = asyncio.run(call(body))
+        assert status == 400
+        assert json.loads(payload) == {
+            "__type": "SerializationException", "Message": "Start of list found where not expected",
+        }
+    assert asyncio.run(call(b"{}"))[0] == 200
+    # Surrounding whitespace is fine, and a stray invalid byte inside a string is not a parse error.
+    assert asyncio.run(call(b" {}\n"))[0] == 200
+    assert asyncio.run(call(b'{"MaxResults":1,"Filters":[{"Key":"name","Values":["\xe9"]}]}'))[0] == 200
+
+
+def test_secretsmanager_remove_regions_leaves_a_stopped_replica_alone_and_touches_the_primary(sm):
+    # Captured: a stopped replica is a secret of its own, so removing its region from the primary keeps it.
+    name = f"sm-region-replica-stopped-remove-{_uuid_mod.uuid4().hex[:8]}"
+    west = _regional_sm("us-west-2")
+    sm.create_secret(Name=name, SecretString="primary")
+    sm.replicate_secret_to_regions(SecretId=name, AddReplicaRegions=[{"Region": "us-west-2"}])
+    primary_changed = sm.describe_secret(SecretId=name)["LastChangedDate"]
+    replica_changed = west.describe_secret(SecretId=name)["LastChangedDate"]
+
+    time.sleep(1.1)
+    west.stop_replication_to_replica(SecretId=name)
+    assert west.describe_secret(SecretId=name)["LastChangedDate"] > replica_changed
+    assert sm.describe_secret(SecretId=name)["LastChangedDate"] == primary_changed
+
+    time.sleep(1.1)
+    assert sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2"]) \
+        ["ReplicationStatus"] == []
+    assert west.get_secret_value(SecretId=name)["SecretString"] == "primary"
+    west.put_secret_value(SecretId=name, SecretString="still-here")
+    after_remove = sm.describe_secret(SecretId=name)["LastChangedDate"]
+    assert after_remove > primary_changed
+
+    # Even a call that removes nothing moves it.
+    time.sleep(1.1)
+    sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2"])
+    assert sm.describe_secret(SecretId=name)["LastChangedDate"] > after_remove
+
+    west.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+    sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+
+
+def test_secretsmanager_remove_regions_from_replication_allows_a_deleted_primary_and_partial_arn(sm):
+    name = f"sm-region-replica-remove-id-{_uuid_mod.uuid4().hex[:8]}"
+    arn = sm.create_secret(Name=name, SecretString="primary")["ARN"]
+    sm.replicate_secret_to_regions(SecretId=name, AddReplicaRegions=[{"Region": "us-west-2"}])
+    partial_arn = arn.rsplit("-", 1)[0]
+    assert sm.remove_regions_from_replication(
+        SecretId=partial_arn, RemoveReplicaRegions=["us-west-2"],
+    )["ReplicationStatus"] == []
+    # A secret scheduled for deletion still answers.
+    sm.delete_secret(SecretId=name, RecoveryWindowInDays=7)
+    assert sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2"])["ARN"] == arn
+    sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+
+
+def test_secretsmanager_stop_replication_to_replica(sm):
+    name = f"sm-region-replica-stop-{_uuid_mod.uuid4().hex[:8]}"
+    west = _regional_sm("us-west-2")
+    sm.create_secret(Name=name, SecretString="primary")
+    sm.replicate_secret_to_regions(SecretId=name, AddReplicaRegions=[{"Region": "us-west-2"}])
+
+    # On the primary, which still replicates.
+    with pytest.raises(ClientError) as exc:
+        sm.stop_replication_to_replica(SecretId=name)
+    assert _code(exc) == "InvalidParameterException"
+    assert exc.value.response["Error"]["Message"] == (
+        "Operation not permitted on a primary secret. Call must be made in replica secret's region."
+    )
+
+    replica_arn = west.describe_secret(SecretId=name)["ARN"]
+    assert west.stop_replication_to_replica(SecretId=name)["ARN"] == replica_arn
+
+    # The replica is a standalone secret: no PrimaryRegion, writable, and no longer synced.
+    assert "PrimaryRegion" not in west.describe_secret(SecretId=name)
+    west.put_secret_value(SecretId=name, SecretString="west-v2")
+    sm.put_secret_value(SecretId=name, SecretString="east-v2")
+    assert west.get_secret_value(SecretId=name)["SecretString"] == "west-v2"
+    assert "ReplicationStatus" not in sm.describe_secret(SecretId=name)
+
+    with pytest.raises(ClientError) as exc:
+        west.stop_replication_to_replica(SecretId=name)
+    assert exc.value.response["Error"]["Message"] == "Operation not permitted on a primary/standalone secret."
+
+    west.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+    sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+
+
+def test_secretsmanager_stopped_replica_keeps_its_policy_and_stops_following_the_primary(sm):
+    name = f"sm-region-replica-stop-policy-{_uuid_mod.uuid4().hex[:8]}"
+    west = _regional_sm("us-west-2")
+    sm.create_secret(Name=name, SecretString="primary")
+    sm.replicate_secret_to_regions(SecretId=name, AddReplicaRegions=[{"Region": "us-west-2"}])
+
+    def policy(action):
+        return json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": {"AWS": "arn:aws:iam::000000000000:root"},
+                "Action": f"secretsmanager:{action}",
+                "Resource": "*",
+            }],
+        })
+
+    sm.put_resource_policy(SecretId=name, ResourcePolicy=policy("GetSecretValue"))
+    assert "GetSecretValue" in west.get_resource_policy(SecretId=name)["ResourcePolicy"]
+
+    west.stop_replication_to_replica(SecretId=name)
+    assert "GetSecretValue" in west.get_resource_policy(SecretId=name)["ResourcePolicy"]
+    sm.put_resource_policy(SecretId=name, ResourcePolicy=policy("DescribeSecret"))
+    assert "GetSecretValue" in west.get_resource_policy(SecretId=name)["ResourcePolicy"]
+
+    west.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+    sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
 
 
 def test_secretsmanager_replica_rejects_direct_mutation(sm):
@@ -244,41 +569,115 @@ def test_secretsmanager_replica_rejects_direct_mutation(sm):
     assert west.get_secret_value(SecretId=name)["SecretString"] == "primary"
 
 
-def test_secretsmanager_primary_force_delete_removes_replicas(sm):
+def test_secretsmanager_primary_with_replicas_cannot_be_deleted(sm):
+    # Captured against real AWS: every delete form is refused until the replicas are removed.
     name = f"sm-region-replica-delete-{_uuid_mod.uuid4().hex[:8]}"
     west = _regional_sm("us-west-2")
-    sm.create_secret(Name=name, SecretString="primary")
+    arn = sm.create_secret(Name=name, SecretString="primary")["ARN"]
     sm.replicate_secret_to_regions(
         SecretId=name,
-        AddReplicaRegions=[{"Region": "us-west-2"}],
+        AddReplicaRegions=[{"Region": "us-west-2"}, {"Region": "eu-west-1"}, {"Region": "ap-south-1"}],
     )
+    # Listed alphabetically, whatever the order they were added in.
+    expected = (
+        f"You can't delete secret {arn} that still has replica regions [ap-south-1, eu-west-1, us-west-2]."
+    )
+    for kwargs in (
+        {}, {"RecoveryWindowInDays": 7}, {"RecoveryWindowInDays": 30},
+        {"ForceDeleteWithoutRecovery": True}, {"ForceDeleteWithoutRecovery": False},
+    ):
+        with pytest.raises(ClientError) as exc:
+            sm.delete_secret(SecretId=name, **kwargs)
+        assert _code(exc) == "InvalidParameterException"
+        assert exc.value.response["Error"]["Message"] == expected
+    with pytest.raises(ClientError) as exc:
+        sm.delete_secret(SecretId=arn.rsplit("-", 1)[0], ForceDeleteWithoutRecovery=True)
+    assert exc.value.response["Error"]["Message"] == expected
+    assert west.get_secret_value(SecretId=name)["SecretString"] == "primary"
 
+    # The request's own checks come first.
+    with pytest.raises(ClientError) as exc:
+        sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True, RecoveryWindowInDays=7)
+    assert "in conjunction with RecoveryWindowInDays" in exc.value.response["Error"]["Message"]
+    with pytest.raises(ClientError) as exc:
+        sm.delete_secret(SecretId=name, RecoveryWindowInDays=1)
+    assert "between 7 and 30 days" in exc.value.response["Error"]["Message"]
+
+    sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["eu-west-1", "ap-south-1"])
+    with pytest.raises(ClientError) as exc:
+        sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+    assert exc.value.response["Error"]["Message"].endswith("replica regions [us-west-2].")
+
+    sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2"])
+    sm.delete_secret(SecretId=name, RecoveryWindowInDays=7)
+    assert sm.describe_secret(SecretId=name)["DeletedDate"]
     sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
 
-    with pytest.raises(ClientError) as exc:
-        west.get_secret_value(SecretId=name)
-    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
 
-
-def test_secretsmanager_primary_force_delete_removes_replica_policy(sm):
+def test_secretsmanager_own_region_status_does_not_block_delete():
+    # In process: a status entry naming the secret's own region (never a replica) is not a replica to remove.
     from ministack.services import secretsmanager as _sm
 
+    name = f"sm-region-replica-own-status-{_uuid_mod.uuid4().hex[:8]}"
+    _sm._create_secret({"Name": name, "SecretString": "primary"})
+    try:
+        secret = _sm._secrets.get(name)
+        region = secret["ARN"].split(":")[3]
+        secret["ReplicationStatus"] = [{"Region": region, "Status": "InSync"}]
+        status, _, _ = _sm._delete_secret({"SecretId": name, "ForceDeleteWithoutRecovery": True})
+        assert status == 200
+        assert _sm._secrets.get(name) is None
+    finally:
+        _sm._secrets.pop(name, None)
+
+
+def test_secretsmanager_replica_cannot_be_deleted_and_stopped_replica_can(sm):
+    name = f"sm-region-replica-delete-replica-{_uuid_mod.uuid4().hex[:8]}"
+    west = _regional_sm("us-west-2")
+    arn = sm.create_secret(Name=name, SecretString="primary")["ARN"]
+    sm.replicate_secret_to_regions(SecretId=name, AddReplicaRegions=[{"Region": "us-west-2"}])
+    refused = "Operation not permitted on a replica secret. Call must be made in primary secret's region."
+
+    west_arn = arn.replace("us-east-1", "us-west-2")
+    for secret_id, kwargs in (
+        (name, {}), (name, {"RecoveryWindowInDays": 7}),
+        (name, {"ForceDeleteWithoutRecovery": True}), (west_arn, {"ForceDeleteWithoutRecovery": True}),
+    ):
+        with pytest.raises(ClientError) as exc:
+            west.delete_secret(SecretId=secret_id, **kwargs)
+        assert _code(exc) == "InvalidParameterException"
+        assert exc.value.response["Error"]["Message"] == refused
+    # The request's own checks come first on a replica too.
+    with pytest.raises(ClientError) as exc:
+        west.delete_secret(SecretId=name, RecoveryWindowInDays=1)
+    assert "between 7 and 30 days" in exc.value.response["Error"]["Message"]
+
+    west.stop_replication_to_replica(SecretId=name)
+    west.delete_secret(SecretId=name, RecoveryWindowInDays=7)
+    assert west.describe_secret(SecretId=name)["DeletedDate"]
+    # With no replicas left, the primary deletes on its own.
+    sm.delete_secret(SecretId=name, RecoveryWindowInDays=7)
+    west.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+    sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+
+
+def test_secretsmanager_removed_replica_leaves_no_resource_policy_behind(sm):
+    # A replica's ARN is the primary's with another region, so a policy left behind by the removal would
+    # show up on the next replica made in that region.
     name = f"sm-region-replica-policy-delete-{_uuid_mod.uuid4().hex[:8]}"
     west = _regional_sm("us-west-2")
     sm.create_secret(Name=name, SecretString="primary")
-    sm.replicate_secret_to_regions(
-        SecretId=name,
-        AddReplicaRegions=[{"Region": "us-west-2"}],
-    )
-    west_arn = west.describe_secret(SecretId=name)["ARN"]
-    west.put_resource_policy(
-        SecretId=name,
-        ResourcePolicy=json.dumps({"Version": "2012-10-17", "Statement": []}),
-    )
+    sm.replicate_secret_to_regions(SecretId=name, AddReplicaRegions=[{"Region": "us-west-2"}])
+    policy = json.dumps({"Version": "2012-10-17", "Statement": []})
+    west.put_resource_policy(SecretId=name, ResourcePolicy=policy)
+    assert "ResourcePolicy" in west.get_resource_policy(SecretId=name)
 
+    sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2"])
+    sm.replicate_secret_to_regions(SecretId=name, AddReplicaRegions=[{"Region": "us-west-2"}])
+
+    assert "ResourcePolicy" not in west.get_resource_policy(SecretId=name)
+    sm.remove_regions_from_replication(SecretId=name, RemoveReplicaRegions=["us-west-2"])
     sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
-
-    assert _sm._resource_policies.get_scoped("000000000000", "us-west-2", west_arn) is None
 
 
 def test_secretsmanager_replica_cannot_be_replicated(sm):
@@ -867,6 +1266,37 @@ def test_secretsmanager_kms_key_id_on_update(sm):
     assert resp["KmsKeyId"] == "alias/other-key"
 
 
+def test_secretsmanager_create_without_value_checks_kms_key_state(sm, kms_client):
+    """CreateSecret without a value is refused under a disabled, pending-deletion or pending-import key, like one
+    with a value (AWS capture)."""
+    key = kms_client.create_key(Description="sm-empty-key-state")["KeyMetadata"]["Arn"]
+    name = f"sm-empty-key-state-{_uuid_mod.uuid4().hex[:8]}"
+
+    kms_client.disable_key(KeyId=key)
+    with pytest.raises(ClientError) as exc:
+        sm.create_secret(Name=name, KmsKeyId=key)
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+    assert exc.value.response["Error"]["Message"] == "The operation failed because the specified KMS key is disabled."
+
+    kms_client.enable_key(KeyId=key)
+    kms_client.schedule_key_deletion(KeyId=key, PendingWindowInDays=7)
+    with pytest.raises(ClientError) as exc:
+        sm.create_secret(Name=name, KmsKeyId=key)
+    assert exc.value.response["Error"]["Code"] == "PreconditionNotMetException"
+    assert exc.value.response["Error"]["Message"].startswith(
+        f"{key} is pending deletion. (Service: AWSKMS; Status Code: 400; Error Code: KMSInvalidStateException; "
+    )
+
+    external = kms_client.create_key(Description="sm-empty-key-import", Origin="EXTERNAL")["KeyMetadata"]["Arn"]
+    with pytest.raises(ClientError) as exc:
+        sm.create_secret(Name=name, KmsKeyId=external)
+    assert exc.value.response["Error"]["Code"] == "PreconditionNotMetException"
+    assert exc.value.response["Error"]["Message"].startswith(
+        f"{external} is pending import. (Service: AWSKMS; Status Code: 400; Error Code: KMSInvalidStateException; "
+    )
+    kms_client.schedule_key_deletion(KeyId=external, PendingWindowInDays=7)
+
+
 def test_secretsmanager_get_by_partial_arn(sm):
     """GetSecretValue with a partial ARN (no random suffix) must resolve the secret."""
     import uuid as _uuid
@@ -1037,7 +1467,7 @@ def test_secret_policy_naming_the_user_allows_without_identity_policy(auth):
 def test_secret_policy_naming_the_account_needs_an_identity_policy(auth):
     arn = _policy_secret("Allow", "arn:aws:iam::000000000000:root")
     key, _user = inprocess_iam_user()
-    assert _get_secret_value(key, arn) == (403, "AccessDeniedException")
+    assert _get_secret_value(key, arn) == (400, "AccessDeniedException")  # AWS capture 2026-11-18
     key, _user = inprocess_iam_user(_ALLOW_SECRETS)
     assert _get_secret_value(key, arn) == (200, None)
 
@@ -1048,7 +1478,7 @@ def test_secret_policy_deny_beats_an_identity_allow(auth):
     status, _headers, body = routed_request(
         key, "secretsmanager", "POST", "/", json.dumps({"SecretId": arn}).encode(),
         {"content-type": "application/x-amz-json-1.1", "x-amz-target": "secretsmanager.GetSecretValue"})
-    assert (status, json.loads(body)) == (403, {"__type": "AccessDeniedException", "message": (
+    assert (status, json.loads(body)) == (400, {"__type": "AccessDeniedException", "message": (
         f"User: {user} is not authorized to perform: secretsmanager:GetSecretValue on resource: {arn} "
         "with an explicit deny in a resource-based policy")})
     status, _headers, body = routed_request(
@@ -1096,7 +1526,7 @@ def test_secret_label_updated_event_to_eventbridge(sm, eb, sqs):
     eb.put_rule(
         Name=f"sm-rule-{suffix}",
         EventPattern=json.dumps({"source": ["aws.secretsmanager"],
-                                 "detail-type": ["Secret Label Updated"]}),
+                                 "detail-type": ["Secret Label Updated"], "detail": {"name": [name]}}),
     )
     eb.put_targets(Rule=f"sm-rule-{suffix}", Targets=[{"Id": "1", "Arn": qarn}])
 
@@ -1135,3 +1565,292 @@ def test_secretsmanager_primary_region_follows_replication(sm):
     assert resp["PrimaryRegion"] == resp["ARN"].split(":")[3]
     listed = [s for s in sm.list_secrets()["SecretList"] if s["Name"] == "sm-primary-region"]
     assert listed[0]["PrimaryRegion"] == resp["PrimaryRegion"]
+
+
+@pytest.mark.auth_contract
+def test_secret_of_another_account_by_arn_contract(auth_enabled):
+    """GetSecretValue / PutSecretValue by another account's secret ARN need the resource policy, the identity
+    policy and a customer managed key whose policy allows the caller (AWS capture, #2691)."""
+    if not auth_enabled:
+        pytest.skip("needs AUTH=true")
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def client(svc, key, secret="test"):
+        return boto3.client(svc, endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=key,
+                            aws_secret_access_key=secret)
+
+    owner, other = "111122223333", "444455556666"
+    suffix = _uuid_mod.uuid4().hex[:8]
+    iam_b, sm_a, kms_a = client("iam", other), client("secretsmanager", owner), client("kms", owner)
+    kms_actions = ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"]
+
+    def user(name, statements):
+        iam_b.create_user(UserName=name)
+        iam_b.put_user_policy(UserName=name, PolicyName="p", PolicyDocument=json.dumps(
+            {"Version": "2012-10-17", "Statement": statements}))
+        key = iam_b.create_access_key(UserName=name)["AccessKey"]
+        return client("secretsmanager", key["AccessKeyId"], key["SecretAccessKey"]), f"arn:aws:iam::{other}:user/{name}"
+
+    sm_b, user_arn = user(f"xsm-user-{suffix}", [
+        {"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"],
+         "Resource": "*"}, {"Effect": "Allow", "Action": kms_actions, "Resource": "*"}])
+    noid_b, noid_arn = user(f"xsm-noid-{suffix}", [{"Effect": "Allow", "Action": kms_actions, "Resource": "*"}])
+
+    def key(grant):
+        statements = [{"Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{owner}:root"}, "Action": "kms:*",
+                       "Resource": "*"}]
+        if grant:
+            statements.append({"Effect": "Allow", "Principal": {"AWS": [user_arn, noid_arn]}, "Action": kms_actions,
+                               "Resource": "*"})
+        return kms_a.create_key(Policy=json.dumps({"Version": "2012-10-17", "Statement": statements}))[
+            "KeyMetadata"]["Arn"]
+
+    granted, ungranted = key(True), key(False)
+
+    def secret(name, kms_key, policy=True):
+        kw = {"KmsKeyId": kms_key} if kms_key else {}
+        arn = sm_a.create_secret(Name=f"xsm-{name}-{suffix}", SecretString="v1", **kw)["ARN"]
+        if policy:
+            sm_a.put_resource_policy(SecretId=arn, ResourcePolicy=json.dumps({"Version": "2012-10-17", "Statement": [{
+                "Effect": "Allow", "Principal": {"AWS": [user_arn, noid_arn]},
+                "Action": ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"], "Resource": "*"}]}))
+        return arn
+
+    cmk, norp, nokey, managed = (secret("cmk", granted), secret("norp", granted, False), secret("nokey", ungranted),
+                                 secret("managed", None))
+    assert sm_b.get_secret_value(SecretId=cmk)["SecretString"] == "v1"
+    sm_b.put_secret_value(SecretId=cmk, SecretString="v2")
+    assert sm_a.get_secret_value(SecretId=cmk)["SecretString"] == "v2"
+
+    def refused(caller, arn, code, message):
+        for action, call in (("GetSecretValue", lambda: caller.get_secret_value(SecretId=arn)),
+                             ("PutSecretValue", lambda: caller.put_secret_value(SecretId=arn, SecretString="v3"))):
+            with pytest.raises(ClientError) as exc:
+                call()
+            error = exc.value.response
+            assert (error["ResponseMetadata"]["HTTPStatusCode"], error["Error"]["Code"], error["Error"]["Message"]) \
+                == (400, code, message.replace("{action}", action))
+
+    def denial(caller_arn, arn, reason):
+        return (f"User: {caller_arn} is not authorized to perform: secretsmanager:{{action}} on resource: {arn} "
+                f"because no {reason}-based policy allows the secretsmanager:{{action}} action")
+
+    refused(sm_b, norp, "AccessDeniedException", denial(user_arn, norp, "resource"))
+    refused(sm_b, nokey, "AccessDeniedException", "Access to KMS is not allowed")
+    refused(sm_b, managed, "InvalidRequestException",
+            "You can't access a secret from a different AWS account if you encrypt the secret with the default KMS "
+            "service key.")
+    refused(noid_b, cmk, "AccessDeniedException", denial(noid_arn, cmk, "identity"))
+
+
+_ROTATOR = '''import json, os, urllib.request
+def _sm(target, body):
+    req = urllib.request.Request(os.environ["AWS_ENDPOINT_URL"], data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "secretsmanager." + target})
+    return json.loads(urllib.request.urlopen(req, timeout=10).read() or b"{}")
+def handler(event, ctx):
+    sid, token, step = event["SecretId"], event["ClientRequestToken"], event["Step"]
+    if step == "createSecret":
+        _sm("PutSecretValue", {"SecretId": sid, "ClientRequestToken": token, "VersionStages": ["AWSPENDING"],
+                               "SecretString": json.dumps(sorted(event))})
+    elif step == "finishSecret":
+        current = [v for v in _sm("ListSecretVersionIds", {"SecretId": sid})["Versions"]
+                   if "AWSCURRENT" in v["VersionStages"]][0]["VersionId"]
+        _sm("UpdateSecretVersionStage", {"SecretId": sid, "VersionStage": "AWSCURRENT",
+                                         "MoveToVersionId": token, "RemoveFromVersionId": current})
+'''
+
+
+def test_secretsmanager_rotate_secret_runs_the_rotation_function(sm, lam):
+    """Recorded on AWS (eu-north-1, 2026-11-18): the four steps run, the new version becomes AWSCURRENT."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", _ROTATOR)
+    fn = f"rotator-{_uuid_mod.uuid4().hex[:8]}"
+    arn = lam.create_function(FunctionName=fn, Runtime="python3.12", Role="arn:aws:iam::000000000000:role/r",
+                              Handler="index.handler", Code={"ZipFile": buf.getvalue()}, Timeout=15)["FunctionArn"]
+    name = f"rot-{_uuid_mod.uuid4().hex[:8]}"
+    old = sm.create_secret(Name=name, SecretString="original")["VersionId"]
+    try:
+        new = sm.rotate_secret(SecretId=name, RotationLambdaARN=arn,
+                               RotationRules={"AutomaticallyAfterDays": 30})["VersionId"]
+        for _ in range(60):
+            if sm.get_secret_value(SecretId=name)["VersionId"] == new:
+                break
+            time.sleep(0.5)
+        current = sm.get_secret_value(SecretId=name)
+        assert current["VersionId"] == new
+        assert json.loads(current["SecretString"]) == ["ClientRequestToken", "RotationToken", "SecretId", "Step"]
+        stages = {v["VersionId"]: v["VersionStages"] for v in sm.list_secret_version_ids(SecretId=name)["Versions"]}
+        assert sorted(stages[new]) == ["AWSCURRENT", "AWSPENDING"] and stages[old] == ["AWSPREVIOUS"]
+    finally:
+        sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+        lam.delete_function(FunctionName=fn)
+
+
+def _rotator_function(lam):
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", _ROTATOR)
+    fn = f"rotator-{_uuid_mod.uuid4().hex[:8]}"
+    arn = lam.create_function(FunctionName=fn, Runtime="python3.12", Role="arn:aws:iam::000000000000:role/r",
+                              Handler="index.handler", Code={"ZipFile": buf.getvalue()}, Timeout=15)["FunctionArn"]
+    return fn, arn
+
+
+def _window_end(start, hours=None):
+    import datetime as dt
+
+    end = start + dt.timedelta(hours=hours) if hours else start.replace(hour=0) + dt.timedelta(days=1)
+    return end - dt.timedelta(seconds=1)
+
+
+def test_secretsmanager_rotation_schedule_and_cancel(sm, lam):
+    """NextRotationDate, the derived AutomaticallyAfterDays, the RotationRules refusals and CancelRotateSecret
+    (AWS capture 2026-11-26, eu-north-1)."""
+    import datetime as dt
+
+    fn, arn = _rotator_function(lam)
+    name = f"rot-sched-{_uuid_mod.uuid4().hex[:8]}"
+    sm.create_secret(Name=name, SecretString="initial")
+    lax = boto3.client("secretsmanager", endpoint_url=sm.meta.endpoint_url, region_name=sm.meta.region_name,
+                       aws_access_key_id="test", aws_secret_access_key="test",
+                       config=Config(parameter_validation=False))
+    try:
+        assert "RotationEnabled" not in sm.describe_secret(SecretId=name)
+        with pytest.raises(ClientError) as e:
+            sm.rotate_secret(SecretId=name, RotateImmediately=False)
+        assert (e.value.response["Error"]["Code"], e.value.response["Error"]["Message"]) == (
+            "InvalidRequestException", "No Lambda rotation function ARN is associated with this secret.")
+
+        for rules, code, message in (
+                ({"ScheduleExpression": "rate(3 hours)"}, "InvalidParameterException",
+                 "Rate in hour should be least 4 and less than 24."),
+                ({"ScheduleExpression": "rate(10 days)", "AutomaticallyAfterDays": 10}, "InvalidParameterException",
+                 "You cannot specify both rotation frequency and schedule expression together."),
+                ({"AutomaticallyAfterDays": 1001}, "ValidationException",
+                 "1 validation error detected: Value '1001' at 'rotationRules.automaticallyAfterDays' failed to "
+                 "satisfy constraint: Member must have value less than or equal to 1000"),
+                ({"AutomaticallyAfterDays": 0}, "ValidationException",
+                 "1 validation error detected: Value '0' at 'rotationRules.automaticallyAfterDays' failed to "
+                 "satisfy constraint: Member must have value greater than or equal to 1"),
+                ({"AutomaticallyAfterDays": 7, "Duration": "25h"}, "InvalidParameterException",
+                 "Duration must be at least 1 hour, at most 24 hour."),
+                ({"Duration": "3h"}, "InvalidParameterException",
+                 "You must provide a schedule expression or rotation frequency when using the duration option."),
+                ({"ScheduleExpression": "every day"}, "InvalidParameterException", "Invalid schedule expression."),
+                ({"ScheduleExpression": "rate(24 hours)"}, "InvalidParameterException",
+                 "Rate in hour should be least 4 and less than 24."),
+                ({"ScheduleExpression": "rate(0 days)"}, "InvalidParameterException",
+                 "Rate in day should be greater than 0 and less than 1000."),
+                ({"ScheduleExpression": "cron(30 8 * * ? *)"}, "InvalidParameterException",
+                 "Invalid schedule expression."),
+                ({"ScheduleExpression": "cron(0 8 * * ? 2027)"}, "InvalidParameterException",
+                 "Invalid schedule expression."),
+                ({"AutomaticallyAfterDays": 7, "Duration": "2"}, "ValidationException",
+                 "2 validation errors detected: Value '2' at 'rotationRules.duration' failed to satisfy constraint: "
+                 "Member must satisfy regular expression pattern: [0-9]+h; Value '2' at 'rotationRules.duration' "
+                 "failed to satisfy constraint: Member must have length greater than or equal to 2"),
+                ({"AutomaticallyAfterDays": 7, "Duration": "0h"}, "InvalidParameterException",
+                 "Duration must be at least 1 hour, at most 24 hour."),
+                ({"ScheduleExpression": "rate(4 hours)", "Duration": "5h"}, "InvalidParameterException",
+                 "Duration cannot be greater than Rate in hour."),
+                ({"ScheduleExpression": "cron(0 20 * * ? *)", "Duration": "6h"}, "InvalidParameterException",
+                 "Starting hour and duration must be within a day.")):
+            with pytest.raises(ClientError) as e:
+                lax.rotate_secret(SecretId=name, RotationLambdaARN=arn, RotationRules=rules, RotateImmediately=False)
+            assert (e.value.response["Error"]["Code"], e.value.response["Error"]["Message"]) == (code, message), rules
+        assert "RotationEnabled" not in sm.describe_secret(SecretId=name)
+
+        now = dt.datetime.now(dt.timezone.utc)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        hour = now.replace(minute=0, second=0, microsecond=0)
+        for rules, days, end in (
+                ({"AutomaticallyAfterDays": 7}, 7, _window_end(midnight + dt.timedelta(days=7))),
+                ({"AutomaticallyAfterDays": 7, "Duration": "2h"}, 7, _window_end(midnight + dt.timedelta(days=7), 2)),
+                ({"ScheduleExpression": "rate(4 hours)"}, 1, _window_end(hour + dt.timedelta(hours=4), 1)),
+                ({"ScheduleExpression": "rate(4 hours)", "Duration": "1h"}, 1,
+                 _window_end(hour + dt.timedelta(hours=4), 1)),
+                ({"ScheduleExpression": "rate(2 days)"}, 2, _window_end(midnight + dt.timedelta(days=2))),
+                ({"ScheduleExpression": "rate(5 hours)", "Duration": "2h"}, 1,
+                 _window_end(hour + dt.timedelta(hours=5), 2)),
+                ({"ScheduleExpression": "rate(1000 days)"}, 1000, _window_end(midnight + dt.timedelta(days=1000))),
+                ({"ScheduleExpression": "cron(0 8 ? * MON *)"}, None, None)):
+            version = sm.rotate_secret(SecretId=name, RotationLambdaARN=arn, RotationRules=rules,
+                                       RotateImmediately=False)["VersionId"]
+            try:
+                # Until testSecret finishes, the AWSPENDING version it tests holds the current value.
+                assert sm.get_secret_value(SecretId=name, VersionStage="AWSPENDING")["SecretString"] == "initial"
+            except ClientError:
+                pass
+            d = sm.describe_secret(SecretId=name)
+            if days is None:
+                start = hour + dt.timedelta(hours=1)
+                while (start.weekday(), start.hour) != (0, 8):
+                    start += dt.timedelta(hours=1)
+                days, end = max(1, (start.date() - now.date()).days), _window_end(start)
+            assert d["RotationEnabled"] is True and d["RotationRules"] == {"AutomaticallyAfterDays": days, **rules}
+            assert d["NextRotationDate"] == end, rules
+            assert "LastRotatedDate" not in d
+        # The test version testSecret ran against is gone once the test ends.
+        for _ in range(40):
+            if version not in sm.describe_secret(SecretId=name)["VersionIdsToStages"]:
+                break
+            time.sleep(0.5)
+        assert list(sm.describe_secret(SecretId=name)["VersionIdsToStages"].values()) == [["AWSCURRENT"]]
+
+        scheduled = sm.describe_secret(SecretId=name)["NextRotationDate"]
+        sm.rotate_secret(SecretId=name, RotationLambdaARN=arn, RotationRules={}, RotateImmediately=False)
+        d = sm.describe_secret(SecretId=name)
+        assert "RotationRules" not in d and d["NextRotationDate"] == scheduled
+
+        cancelled = sm.cancel_rotate_secret(SecretId=name)
+        assert {k for k in cancelled if k != "ResponseMetadata"} == {"ARN", "Name"}
+        d = sm.describe_secret(SecretId=name)
+        assert d["RotationEnabled"] is False and "NextRotationDate" not in d and d["RotationLambdaARN"] == arn
+        sm.cancel_rotate_secret(SecretId=name)
+        sm.rotate_secret(SecretId=name, RotateImmediately=False)
+        d = sm.describe_secret(SecretId=name)
+        assert d["RotationEnabled"] is True and d["NextRotationDate"] == scheduled
+        with pytest.raises(ClientError) as e:
+            sm.cancel_rotate_secret(SecretId=f"{name}-missing")
+        assert e.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+        new = sm.rotate_secret(SecretId=name, RotationRules={"ScheduleExpression": "rate(4 hours)"})["VersionId"]
+        for _ in range(60):
+            d = sm.describe_secret(SecretId=name)
+            if "LastRotatedDate" in d:
+                break
+            time.sleep(0.5)
+        assert "AWSCURRENT" in d["VersionIdsToStages"][new]
+        rotated = d["LastRotatedDate"].replace(minute=0, second=0, microsecond=0)
+        assert d["NextRotationDate"] == _window_end(rotated + dt.timedelta(hours=4), 1)
+        assert d["RotationRules"] == {"AutomaticallyAfterDays": 1, "ScheduleExpression": "rate(4 hours)"}
+
+        # A value set by hand counts as a rotation; the version it replaces loses AWSPENDING too.
+        time.sleep(1.1)
+        manual = sm.put_secret_value(SecretId=name, SecretString="manual")["VersionId"]
+        after = sm.describe_secret(SecretId=name)
+        assert after["LastRotatedDate"] > d["LastRotatedDate"]
+        assert after["VersionIdsToStages"] == {manual: ["AWSCURRENT"], new: ["AWSPREVIOUS"]}
+
+        for rules, days, window in (({"ScheduleExpression": "cron(0 4/12 * * ? *)"}, 1, 1),
+                                    ({"ScheduleExpression": "cron(0 23 * * ? *)"}, None, None)):
+            sm.rotate_secret(SecretId=name, RotationRules=rules, RotateImmediately=False)
+            now = dt.datetime.now(dt.timezone.utc)
+            start = now.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)
+            while start.hour not in ((4, 16) if window else (23,)):
+                start += dt.timedelta(hours=1)
+            d = sm.describe_secret(SecretId=name)
+            expected = days if days is not None else (start.date() - now.date()).days
+            assert d["RotationRules"]["AutomaticallyAfterDays"] == expected, rules
+            assert d["NextRotationDate"] == _window_end(start, window), rules
+    finally:
+        sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
+        lam.delete_function(FunctionName=fn)

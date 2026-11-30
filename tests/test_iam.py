@@ -3,6 +3,7 @@ import uuid as _uuid_mod
 
 import pytest
 from botocore.exceptions import ClientError
+from conftest import make_client
 
 
 def test_iam_role_user(iam):
@@ -1830,3 +1831,144 @@ def test_iam_server_certificate_unknown(iam):
     with pytest.raises(ClientError) as exc:
         iam.get_server_certificate(ServerCertificateName="ghost-cert-xyz")
     assert exc.value.response["Error"]["Code"] == "NoSuchEntity"
+
+
+def test_iam_attach_missing_customer_policy_is_no_such_entity(iam):
+    suffix = _uuid_mod.uuid4().hex[:8]
+    missing = f"arn:aws:iam::000000000000:policy/missing-{suffix}"
+    role = iam.create_role(RoleName=f"r-{suffix}", AssumeRolePolicyDocument="{}")["Role"]["RoleName"]
+    user = iam.create_user(UserName=f"u-{suffix}")["User"]["UserName"]
+    group = iam.create_group(GroupName=f"g-{suffix}")["Group"]["GroupName"]
+    for call, kw in ((iam.attach_role_policy, {"RoleName": role}), (iam.attach_user_policy, {"UserName": user}),
+                     (iam.attach_group_policy, {"GroupName": group})):
+        with pytest.raises(ClientError) as exc:
+            call(PolicyArn=missing, **kw)
+        err = exc.value.response
+        assert (err["Error"]["Code"], err["ResponseMetadata"]["HTTPStatusCode"]) == ("NoSuchEntity", 404)
+        assert err["Error"]["Message"] == f"Policy {missing} does not exist or is not attachable."
+    assert iam.list_attached_role_policies(RoleName=role)["AttachedPolicies"] == []
+
+
+def _deny_on(action, condition):
+    return {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "*", "Resource": "*"},
+        {"Effect": "Deny", "Action": action, "Resource": "*", "Condition": condition}]}
+
+
+def _refused(auth_enabled, call):
+    """With AUTH=true the call is refused by the identity policy; without IAM it goes through."""
+    if not auth_enabled:
+        call()
+        return
+    with pytest.raises(ClientError) as exc:
+        call()
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] in (400, 403)
+    assert "AccessDenied" in exc.value.response["Error"]["Code"] or "not authorized" in exc.value.response["Error"]["Message"]
+
+
+@pytest.mark.auth_contract
+def test_request_field_condition_keys_contract(auth_enabled, iam_user):
+    """Identity-policy denies on request-field keys AWS sets: kms:EncryptionContext, secretsmanager:SecretId,
+    sns:Protocol, ssm:Overwrite, ec2:Region and iam:PermissionsBoundary."""
+    import uuid as _uuid
+    tag = _uuid.uuid4().hex[:8]
+    admin_kms = make_client("kms")
+    key = admin_kms.create_key()["KeyMetadata"]["KeyId"]
+    kms = iam_user(policy=_deny_on("kms:Encrypt", {"StringEquals": {"kms:EncryptionContext:app": "blocked"}})).client("kms")
+    kms.encrypt(KeyId=key, Plaintext=b"x", EncryptionContext={"app": "ok"})
+    _refused(auth_enabled, lambda: kms.encrypt(KeyId=key, Plaintext=b"x", EncryptionContext={"app": "blocked"}))
+
+    sm = iam_user(policy=_deny_on("secretsmanager:GetSecretValue",
+                                  {"StringLike": {"secretsmanager:SecretId": "*blocked*"}})).client("secretsmanager")
+    admin_sm = make_client("secretsmanager")
+    for name in (f"ok-{tag}", f"blocked-{tag}"):
+        admin_sm.create_secret(Name=name, SecretString="v")
+    sm.get_secret_value(SecretId=f"ok-{tag}")
+    _refused(auth_enabled, lambda: sm.get_secret_value(SecretId=f"blocked-{tag}"))
+
+    topic = make_client("sns").create_topic(Name=f"proto-{tag}")["TopicArn"]
+    sns = iam_user(policy=_deny_on("sns:Subscribe", {"StringEquals": {"sns:Protocol": "http"}})).client("sns")
+    sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=f"arn:aws:sqs:us-east-1:000000000000:q-{tag}")
+    _refused(auth_enabled, lambda: sns.subscribe(TopicArn=topic, Protocol="http", Endpoint="http://example.com/h"))
+
+    ssm = iam_user(policy=_deny_on("ssm:PutParameter", {"Bool": {"ssm:Overwrite": "true"}})).client("ssm")
+    ssm.put_parameter(Name=f"/ow/{tag}", Value="a", Type="String")
+    _refused(auth_enabled, lambda: ssm.put_parameter(Name=f"/ow/{tag}", Value="b", Type="String", Overwrite=True))
+
+    ec2 = iam_user(policy=_deny_on("ec2:DescribeVpcs", {"StringEquals": {"ec2:Region": "eu-west-1"}}))
+    ec2.client("ec2", region="us-east-1").describe_vpcs()
+    _refused(auth_enabled, lambda: ec2.client("ec2", region="eu-west-1").describe_vpcs())
+
+    boundary = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+    iam = iam_user(policy=_deny_on("iam:CreateRole", {"StringNotEquals": {"iam:PermissionsBoundary": boundary}})).client("iam")
+    trust = json.dumps({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]})
+    iam.create_role(RoleName=f"bounded-{tag}", AssumeRolePolicyDocument=trust, PermissionsBoundary=boundary)
+    _refused(auth_enabled, lambda: iam.create_role(RoleName=f"unbounded-{tag}", AssumeRolePolicyDocument=trust))
+    admin_iam = make_client("iam")
+    for name in (f"bounded-{tag}", f"unbounded-{tag}"):
+        try:
+            admin_iam.delete_role(RoleName=name)
+        except ClientError:
+            pass
+
+
+@pytest.mark.auth_contract
+def test_iam_role_and_user_resources_carry_their_path_contract(auth_enabled):
+    """IAM checks a role or user action on the entity's ARN with its path (AWS capture, #2694)."""
+    if not auth_enabled:
+        pytest.skip("needs AUTH=true")
+    import json as _json
+    import os
+    import uuid as _uuid
+
+    import boto3
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def client(key="test", secret="test"):
+        return boto3.client("iam", endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=key,
+                            aws_secret_access_key=secret)
+
+    admin, suffix = client(), _uuid.uuid4().hex[:8]
+    role, target = f"path-role-{suffix}", f"path-target-{suffix}"
+    trust = _json.dumps({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]})
+    admin.create_role(RoleName=role, Path="/my/path/", AssumeRolePolicyDocument=trust)
+    admin.create_user(UserName=target, Path="/my/path/")
+
+    def caller(tag, resource, actions):
+        name = f"path-{tag}-{suffix}"
+        admin.create_user(UserName=name)
+        admin.put_user_policy(UserName=name, PolicyName="p", PolicyDocument=_json.dumps({"Version": "2012-10-17",
+                              "Statement": [{"Effect": "Allow", "Action": actions, "Resource": resource}]}))
+        key = admin.create_access_key(UserName=name)["AccessKey"]
+        return client(key["AccessKeyId"], key["SecretAccessKey"])
+
+    doc = _json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "*"}]})
+    path = caller("rp", "arn:aws:iam::000000000000:role/my/path/*", ["iam:GetRole", "iam:PutRolePolicy"])
+    nopath = caller("rn", f"arn:aws:iam::000000000000:role/path-role-*", ["iam:GetRole", "iam:PutRolePolicy"])
+    path.get_role(RoleName=role)
+    path.put_role_policy(RoleName=role, PolicyName="x", PolicyDocument=doc)
+    rn = f"arn:aws:iam::000000000000:user/path-rn-{suffix}"
+    for action, call in (("GetRole", lambda: nopath.get_role(RoleName=role)),
+                         ("PutRolePolicy", lambda: nopath.put_role_policy(RoleName=role, PolicyName="x", PolicyDocument=doc))):
+        with pytest.raises(ClientError) as exc:
+            call()
+        assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == ("AccessDenied", (
+            f"User: {rn} is not authorized to perform: iam:{action} on resource: role {role} "
+            f"because no identity-based policy allows the iam:{action} action"))
+    caller("up", "arn:aws:iam::000000000000:user/my/path/*", ["iam:GetUser"]).get_user(UserName=target)
+    with pytest.raises(ClientError) as exc:
+        caller("un", f"arn:aws:iam::000000000000:user/path-target-*", ["iam:GetUser"]).get_user(UserName=target)
+    assert exc.value.response["Error"]["Message"] == (
+        f"User: arn:aws:iam::000000000000:user/path-un-{suffix} is not authorized to perform: iam:GetUser on resource: "
+        f"user {target} because no identity-based policy allows the iam:GetUser action")
+    caller("cp", "arn:aws:iam::000000000000:role/my/path/*", ["iam:CreateRole"]).create_role(
+        RoleName=f"path-new-{suffix}", Path="/my/path/", AssumeRolePolicyDocument=trust)
+    with pytest.raises(ClientError) as exc:
+        caller("cn", f"arn:aws:iam::000000000000:role/path-new2-*", ["iam:CreateRole"]).create_role(
+            RoleName=f"path-new3-{suffix}", Path="/my/path/", AssumeRolePolicyDocument=trust)
+    assert exc.value.response["Error"]["Message"] == (
+        f"User: arn:aws:iam::000000000000:user/path-cn-{suffix} is not authorized to perform: iam:CreateRole on "
+        f"resource: arn:aws:iam::000000000000:role/my/path/path-new3-{suffix} "
+        "because no identity-based policy allows the iam:CreateRole action")

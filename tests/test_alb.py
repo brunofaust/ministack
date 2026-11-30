@@ -1,3 +1,5 @@
+import base64
+import http.client
 import io
 import json
 import os
@@ -7,7 +9,7 @@ import urllib.request as _req
 import uuid as _uuid_mod
 import zipfile
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 import pytest
 from botocore.exceptions import ClientError
@@ -631,7 +633,6 @@ def test_elbv2_dataplane_fixed_response(elbv2, lam):
 def test_elbv2_dataplane_redirect(elbv2):
     """ALB redirect action returns 301 with a Location header."""
     import http.client as _http
-    from urllib.parse import urlparse as _urlparse
 
     lb_arn = elbv2.create_load_balancer(Name="dp-alb-redir")["LoadBalancers"][0]["LoadBalancerArn"]
     tg_arn = elbv2.create_target_group(
@@ -659,7 +660,7 @@ def test_elbv2_dataplane_redirect(elbv2):
     )["Listeners"][0]["ListenerArn"]
     try:
         # Use http.client directly — it never auto-follows redirects
-        parsed = _urlparse(_endpoint)
+        parsed = urlparse(_endpoint)
         conn = _http.HTTPConnection(parsed.hostname, parsed.port or 4566)
         conn.request("GET", "/_alb/dp-alb-redir/old")
         resp = conn.getresponse()
@@ -674,7 +675,6 @@ def test_elbv2_dataplane_redirect(elbv2):
 
 def test_elbv2_dataplane_redirect_location_keeps_the_listener_port_and_query(elbv2):
     import http.client as _http
-    from urllib.parse import urlparse as _urlparse
 
     lb_arn = elbv2.create_load_balancer(Name="dp-alb-redir-q")["LoadBalancers"][0]["LoadBalancerArn"]
     l_arn = elbv2.create_listener(
@@ -682,7 +682,7 @@ def test_elbv2_dataplane_redirect_location_keeps_the_listener_port_and_query(elb
         DefaultActions=[{"Type": "redirect", "RedirectConfig": {"Path": "/elsewhere", "StatusCode": "HTTP_302"}}],
     )["Listeners"][0]["ListenerArn"]
     try:
-        parsed = _urlparse(_endpoint)
+        parsed = urlparse(_endpoint)
         conn = _http.HTTPConnection(parsed.hostname, parsed.port or 4566)
         conn.request("GET", "/_alb/dp-alb-redir-q/x?y=1", headers={"Host": "app.example.test:9000"})
         resp = conn.getresponse()
@@ -850,14 +850,14 @@ def test_alb_set_security_groups(elbv2):
     assert resp["SecurityGroupIds"] == ["sg-bbb", "sg-ccc"]
 
 
-def _alb_http_target_setup(elbv2, lb_name, target_id, target_port, target_type="ip"):
+def _alb_http_target_setup(elbv2, lb_name, target_id, target_port, target_type="ip", protocol="HTTP"):
     """Create LB + instance/ip TG + listener + register an HTTP target.
     Returns (lb_arn, tg_arn, l_arn).
     """
     lb_arn = elbv2.create_load_balancer(Name=lb_name)["LoadBalancers"][0]["LoadBalancerArn"]
     tg_arn = elbv2.create_target_group(
         Name=f"{lb_name}-tg",
-        Protocol="HTTP",
+        Protocol=protocol,
         Port=target_port,
         VpcId="vpc-00000001",
         TargetType=target_type,
@@ -946,7 +946,7 @@ def test_elbv2_dataplane_http2_connection_answers_past_a_thousand_requests(elbv2
         _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
 
 
-def _start_echo_server():
+def _start_echo_server(tls=False):
     """Answer every GET with the request target and headers the target received, as JSON."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -966,6 +966,14 @@ def _start_echo_server():
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    if tls:
+        import ssl
+
+        from ministack.core import tls as _tls
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*_tls.resolve_tls_material())
+        server.socket = context.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -994,6 +1002,21 @@ def test_elbv2_dataplane_forwards_the_client_host_header(elbv2):
         _stop_server(server)
 
 
+def test_elbv2_dataplane_https_target_group_speaks_tls_without_validating(elbv2):
+    """An HTTPS target group reaches its target over TLS and accepts a certificate it cannot validate."""
+    server = _start_echo_server(tls=True)
+    lb_name = "dp-alb-https-tg"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1],
+                                                   protocol="HTTPS")
+    try:
+        resp = _req.urlopen(_req.Request(f"{_endpoint}/_alb/{lb_name}/tls?x=1"))
+        assert resp.status == 200
+        assert json.loads(resp.read())["path"] == "/tls?x=1"
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        _stop_server(server)
+
+
 def test_elbv2_dataplane_lambda_target_gets_the_host_as_sent(elbv2, lam):
     fn_code = ("import json\n"
                "def handler(event, context):\n"
@@ -1004,6 +1027,116 @@ def test_elbv2_dataplane_lambda_target_gets_the_host_as_sent(elbv2, lam):
         assert json.loads(_req.urlopen(req).read())["host"] == "app.example.test:9000"
     finally:
         _alb_teardown(elbv2, lam, lb_arn, tg_arn, l_arn, "dp-alb-lhost-fn")
+
+
+_ENTITY_TOO_LARGE_PAGE = (
+    b"<html>\r\n"
+    b"<head><title>413 Request Entity Too Large</title></head>\r\n"
+    b"<body>\r\n"
+    b"<center><h1>413 Request Entity Too Large</h1></center>\r\n"
+    b"</body>\r\n"
+    b"</html>\r\n"
+)
+_CHROME_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
+
+
+@pytest.mark.serial
+def test_elbv2_dataplane_lambda_target_rejects_a_body_over_1_mib(elbv2, lam, cw):
+    """A body over 1,048,576 bytes gets the load balancer's own 413 page; the function is not invoked."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    lb_name = f"alb-413-{suffix}"
+    fn_name = f"alb-413-fn-{suffix}"
+    fn_code = ("def handler(event, context):\n"
+               "    return {'statusCode': 200, 'body': str(len(event['body']))}\n")
+    lb_arn, tg_arn, l_arn, _fn_arn = _alb_setup(elbv2, lam, lb_name, fn_name, fn_code)
+    try:
+        url = f"{_endpoint}/_alb/{lb_name}/upload"
+        with pytest.raises(HTTPError) as exc_info:
+            _req.urlopen(_req.Request(url, data=b"a" * 1_048_577, method="POST"))
+        assert exc_info.value.code == 413
+        assert exc_info.value.headers["Content-Type"] == "text/html"
+        assert exc_info.value.headers["Server"] == "awselb/2.0"
+        assert exc_info.value.headers["Content-Length"] == "148"
+        assert exc_info.value.headers["Connection"] == "close"
+        assert exc_info.value.read() == _ENTITY_TOO_LARGE_PAGE
+
+        padding = b"<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n" * 6
+        for ua, padded in (
+                (_CHROME_UA, True),
+                ("Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)", True),
+                (_CHROME_UA + " Edg/131.0.0.0", True),
+                (_CHROME_UA + " OPR/115.0.0.0", True),
+                ("Chrome/1", True),
+                ("MSIE 6.0", True),
+                ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0", False),
+                ("Opera/9.80 (Windows NT 6.1) Presto/2.12.388 Version/12.18", False),
+                ("Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko", False),
+                ("chrome/131", False),
+                ("Gecko/20100101 Chrome/131", False)):
+            with pytest.raises(HTTPError) as exc_info:
+                _req.urlopen(_req.Request(url, data=b"a" * 1_048_577, method="POST", headers={"User-Agent": ua}))
+            assert exc_info.value.read() == _ENTITY_TOO_LARGE_PAGE + (padding if padded else b""), ua
+
+
+        end = time.time() + 60
+        invocations = cw.get_metric_statistics(
+            Namespace="AWS/Lambda", MetricName="Invocations",
+            Dimensions=[{"Name": "FunctionName", "Value": fn_name}],
+            StartTime=end - 600, EndTime=end, Period=60, Statistics=["Sum"],
+        )
+        assert sum(p["Sum"] for p in invocations["Datapoints"]) == 0
+
+        resp = _req.urlopen(_req.Request(url, data=b"a" * 1_048_576, method="POST"))
+        assert resp.status == 200
+        assert resp.read() == b"1048576"
+
+        def chunked(size):
+            conn = http.client.HTTPConnection(urlparse(_endpoint).hostname, urlparse(_endpoint).port, timeout=60)
+            try:
+                conn.putrequest("POST", f"/_alb/{lb_name}/upload")
+                conn.putheader("Transfer-Encoding", "chunked")
+                conn.endheaders()
+                conn.send(b"%x\r\n" % size + b"a" * size + b"\r\n0\r\n\r\n")
+                r = conn.getresponse()
+                return r.status, r.read()
+            finally:
+                conn.close()
+
+        assert chunked(1_048_575) == (200, b"1048575")
+        assert chunked(1_048_576) == (413, _ENTITY_TOO_LARGE_PAGE)
+    finally:
+        _alb_teardown(elbv2, lam, lb_arn, tg_arn, l_arn, fn_name)
+
+
+def test_elbv2_dataplane_ip_target_accepts_a_body_over_1_mib(elbv2):
+    """The 1 MiB limit applies to Lambda targets only."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received = len(self.rfile.read(int(self.headers["Content-Length"])))
+            body = str(received).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    lb_name = f"dp-alb-big-{_uuid_mod.uuid4().hex[:8]}"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+    try:
+        resp = _req.urlopen(_req.Request(f"{_endpoint}/_alb/{lb_name}/upload", data=b"a" * 1_048_577, method="POST"))
+        assert resp.status == 200
+        assert resp.read() == b"1048577"
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        _stop_server(server)
 
 
 def test_oidc_redirect_uri_on_a_443_listener_drops_the_clients_port(elbv2, lam):
@@ -1985,25 +2118,190 @@ def test_a_custom_session_cookie_name_is_honoured(elbv2, lam):
         _alb_teardown(elbv2, lam, lb_arn, tg_arn, l_arn, f"{name}-fn")
 
 
-def test_authenticate_cognito_is_reported_as_unimplemented(elbv2, lam):
-    """Better a loud 501 than forwarding a request nobody authenticated."""
-    name = "oidc-dp-cognito"
-    fn_code = ("def handler(event, context):\n"
-               "    return {'statusCode': 200, 'body': 'reached'}\n")
+def _oidc_get_url(url, host):
+    req = _req.Request(url, method="GET")
+    req.add_header("Host", host)
+    try:
+        resp = _oidc_opener.open(req)
+        return resp.status, dict(resp.headers), resp.read()
+    except HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def _cognito_pool_for_alb(idp, name, callback):
+    pool = idp.create_user_pool(PoolName=name)["UserPool"]
+    domain = f"{name}-{_uuid_mod.uuid4().hex[:8]}"
+    idp.create_user_pool_domain(Domain=domain, UserPoolId=pool["Id"])
+    client = idp.create_user_pool_client(
+        UserPoolId=pool["Id"], ClientName=name, GenerateSecret=True,
+        AllowedOAuthFlows=["code"], AllowedOAuthFlowsUserPoolClient=True,
+        AllowedOAuthScopes=["openid", "email"], CallbackURLs=[callback],
+        SupportedIdentityProviders=["COGNITO"],
+    )["UserPoolClient"]
+    return pool, domain, client
+
+
+def _cognito_action(pool, client, domain, order=1, **extra):
+    return {"Type": "authenticate-cognito", "Order": order, "AuthenticateCognitoConfig": {
+        "UserPoolArn": pool["Arn"], "UserPoolClientId": client["ClientId"], "UserPoolDomain": domain, **extra}}
+
+
+def test_authenticate_cognito_control_plane_errors(elbv2, cognito_idp):
+    """Captured from AWS: HTTPS only, and the client and domain must belong to the pool."""
+    pool, domain, client = _cognito_pool_for_alb(cognito_idp, "albcog-cp", "https://example.com/cb")
+    lb = elbv2.create_load_balancer(Name="albcog-cp")["LoadBalancers"][0]
+    tg = elbv2.create_target_group(Name="albcog-cp-tg", TargetType="lambda")["TargetGroups"][0]
+    forward = {"Type": "forward", "Order": 2, "TargetGroupArn": tg["TargetGroupArn"]}
+    try:
+        with pytest.raises(ClientError) as exc:
+            elbv2.create_listener(LoadBalancerArn=lb["LoadBalancerArn"], Protocol="HTTP", Port=80,
+                                  DefaultActions=[_cognito_action(pool, client, domain), forward])
+        assert exc.value.response["Error"]["Code"] == "InvalidLoadBalancerAction"
+        assert exc.value.response["Error"]["Message"] == (
+            "Actions of type 'authenticate-cognito' are supported only on HTTPS listeners")
+        assert elbv2.describe_listeners(LoadBalancerArn=lb["LoadBalancerArn"])["Listeners"] == []
+
+        l_arn = elbv2.create_listener(LoadBalancerArn=lb["LoadBalancerArn"], Protocol="HTTPS", Port=443,
+                                      DefaultActions=[_cognito_action(pool, client, domain), forward],
+                                      )["Listeners"][0]["ListenerArn"]
+        cond = [{"Field": "path-pattern", "Values": ["/x"]}]
+        bad_client = {**client, "ClientId": "1example23456789example2345"}
+        bad_pool = {**pool, "Arn": pool["Arn"].rsplit("/", 1)[0] + "/us-east-1_NoSuchPool"}
+        cases = [
+            (_cognito_action(pool, bad_client, domain),
+             "The user pool client '1example23456789example2345' does not exist in the provided user pool"),
+            (_cognito_action(bad_pool, client, domain),
+             f"The user pool client '{client['ClientId']}' does not exist in the provided user pool"),
+            (_cognito_action(pool, client, "albcog-no-such-domain"),
+             "The user pool domain 'albcog-no-such-domain' is not associated with the provided user pool"),
+        ]
+        for priority, (action, message) in enumerate(cases, start=1):
+            with pytest.raises(ClientError) as exc:
+                elbv2.create_rule(ListenerArn=l_arn, Priority=priority, Conditions=cond, Actions=[action, forward])
+            assert exc.value.response["Error"]["Code"] == "InvalidLoadBalancerAction"
+            assert exc.value.response["Error"]["Message"] == message
+        full_host = f"{domain}.auth.us-east-1.amazoncognito.com"
+        rule = elbv2.create_rule(ListenerArn=l_arn, Priority=10, Conditions=cond,
+                                 Actions=[_cognito_action(pool, client, full_host), forward])["Rules"][0]
+        assert rule["Actions"][0]["AuthenticateCognitoConfig"]["UserPoolDomain"] == full_host
+
+        with pytest.raises(ClientError) as exc:
+            elbv2.modify_listener(ListenerArn=l_arn, Protocol="HTTP", Port=80)
+        assert exc.value.response["Error"]["Code"] == "InvalidLoadBalancerAction"
+        assert elbv2.describe_listeners(ListenerArns=[l_arn])["Listeners"][0]["Protocol"] == "HTTPS"
+    finally:
+        elbv2.delete_load_balancer(LoadBalancerArn=lb["LoadBalancerArn"])
+        elbv2.delete_target_group(TargetGroupArn=tg["TargetGroupArn"])
+        cognito_idp.delete_user_pool_domain(Domain=domain, UserPoolId=pool["Id"])
+        cognito_idp.delete_user_pool(UserPoolId=pool["Id"])
+
+
+def _b64json(segment):
+    return json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+
+
+def test_authenticate_cognito_signs_in_through_the_user_pool(elbv2, lam, cognito_idp):
+    """The flow and headers captured from AWS: redirect to the pool domain, sign in, claims to the target."""
+    name = "albcog-dp"
+    host = f"{name}.alb.localhost"
+    callback = f"https://{host}/oauth2/idpresponse"
+    pool, domain, client = _cognito_pool_for_alb(cognito_idp, name, callback)
+    cognito_idp.admin_create_user(UserPoolId=pool["Id"], Username="albuser", MessageAction="SUPPRESS",
+                                  UserAttributes=[{"Name": "email", "Value": "albuser@example.com"},
+                                                  {"Name": "email_verified", "Value": "true"}])
+    cognito_idp.admin_set_user_password(UserPoolId=pool["Id"], Username="albuser",
+                                        Password="Passw0rd!Passw0rd", Permanent=True)
+    fn_code = ("import json\n"
+               "def handler(event, context):\n"
+               "    h = {k.lower(): v for k, v in (event.get('headers') or {}).items()}\n"
+               "    return {'statusCode': 200, 'body': json.dumps({k: v for k, v in h.items()\n"
+               "                                                    if k.startswith('x-amzn-oidc')})}\n")
     lb_arn, tg_arn, l_arn, _ = _alb_setup(elbv2, lam, name, f"{name}-fn", fn_code)
     try:
-        elbv2.modify_listener(
-            ListenerArn=l_arn,
-            DefaultActions=[
-                {"Type": "authenticate-cognito", "Order": 1},
-                {"Type": "forward", "Order": 2, "TargetGroupArn": tg_arn},
-            ],
-        )
-        status, _, body = _oidc_get("/private", name)
-        assert status == 501
-        assert b"not implemented" in body
+        elbv2.delete_listener(ListenerArn=l_arn)
+        l_arn = elbv2.create_listener(
+            LoadBalancerArn=lb_arn, Protocol="HTTPS", Port=443,
+            DefaultActions=[_cognito_action(pool, client, domain),
+                            {"Type": "forward", "Order": 2, "TargetGroupArn": tg_arn}])["Listeners"][0]["ListenerArn"]
+        rule_cond = [{"Field": "path-pattern", "Values": ["/deny"]}]
+        elbv2.create_rule(ListenerArn=l_arn, Priority=1, Conditions=rule_cond, Actions=[
+            _cognito_action(pool, client, domain, OnUnauthenticatedRequest="deny"),
+            {"Type": "forward", "Order": 2, "TargetGroupArn": tg_arn}])
+        elbv2.create_rule(ListenerArn=l_arn, Priority=2, Conditions=[{"Field": "path-pattern", "Values": ["/extra"]}],
+                          Actions=[_cognito_action(pool, client, domain, Scope="openid email",
+                                                   AuthenticationRequestExtraParams={"prompt": "login"}),
+                                   {"Type": "forward", "Order": 2, "TargetGroupArn": tg_arn}])
+
+        status, headers, body = _oidc_get("/deny", name)
+        assert status == 401
+        assert body == (b"<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body>\r\n"
+                        b"<center><h1>401 Authorization Required</h1></center>\r\n</body>\r\n</html>\r\n")
+
+        status, headers, _ = _oidc_get("/extra", name)
+        query = urlparse(headers["Location"]).query
+        assert [k for k, _ in parse_qsl(query)] == [
+            "client_id", "redirect_uri", "response_type", "scope", "state", "prompt"]
+        assert parse_qs(query)["scope"] == ["openid email"]
+
+        status, headers, _ = _oidc_get("/hello?x=1", name)
+        assert status == 302
+        location = urlparse(headers["Location"])
+        assert f"{location.scheme}://{location.netloc}{location.path}" == (
+            f"https://{domain}.auth.us-east-1.amazoncognito.com/oauth2/authorize")
+        query = parse_qs(location.query)
+        assert query["client_id"] == [client["ClientId"]]
+        assert query["redirect_uri"] == [callback]
+        assert query["response_type"] == ["code"] and query["scope"] == ["openid"]
+
+        form = urlencode({"client_id": client["ClientId"], "redirect_uri": callback, "response_type": "code",
+                          "scope": "openid", "state": query["state"][0],
+                          "username": "albuser", "password": "Passw0rd!Passw0rd"}).encode()
+        # With the pool domain routed to MiniStack, as for iss: the gateway serves its authorize endpoint.
+        status, _, page = _oidc_get_url(f"{_endpoint}/oauth2/authorize?{location.query}", location.netloc)
+        assert status == 200 and b"<form" in page
+        try:
+            _oidc_opener.open(_req.Request(f"{_endpoint}/login", data=form, method="POST"))
+            raise AssertionError("login did not redirect")
+        except HTTPError as e:
+            assert e.code == 302
+            back = urlparse(e.headers["Location"])
+        assert f"{back.scheme}://{back.netloc}{back.path}" == callback
+
+        req = _req.Request(f"{_endpoint}/oauth2/idpresponse?{back.query}", method="GET")
+        req.add_header("Host", f"{host}:{_EXECUTE_PORT}")
+        try:
+            _oidc_opener.open(req)
+            raise AssertionError("idpresponse did not redirect")
+        except HTTPError as e:
+            assert e.code == 302
+            assert e.headers["Location"] == f"https://{host}:{_EXECUTE_PORT}/hello?x=1"
+            jar = "; ".join(c.split(";", 1)[0] for c in e.headers.get_all("Set-Cookie"))
+        assert jar.startswith("AWSELBAuthSessionCookie-0=")
+
+        before = int(time.time())
+        status, _, body = _oidc_get("/hello?x=1", name, {"Cookie": jar})
+        assert status == 200
+        seen = json.loads(body)
+        user = cognito_idp.admin_get_user(UserPoolId=pool["Id"], Username="albuser")
+        sub = next(a["Value"] for a in user["UserAttributes"] if a["Name"] == "sub")
+        issuer = f"https://cognito-idp.us-east-1.amazonaws.com/{pool['Id']}"
+        assert seen["x-amzn-oidc-identity"] == sub
+        access = _b64json(seen["x-amzn-oidc-accesstoken"].split(".")[1])
+        assert access["token_use"] == "access" and access["client_id"] == client["ClientId"]
+        header_seg, payload_seg, _ = seen["x-amzn-oidc-data"].split(".")
+        assert header_seg.endswith("=") or len(header_seg) % 4 == 0
+        header, payload = _b64json(header_seg), _b64json(payload_seg)
+        assert list(header) == ["typ", "kid", "alg", "iss", "client", "signer", "exp"]
+        assert (header["alg"], header["iss"], header["client"], header["signer"]) == (
+            "ES256", issuer, client["ClientId"], lb_arn)
+        assert before + 120 <= header["exp"] <= int(time.time()) + 120
+        assert list(payload)[-2:] == ["exp", "iss"]
+        assert (payload["sub"], payload["email"], payload["exp"], payload["iss"]) == (
+            sub, "albuser@example.com", header["exp"], issuer)
     finally:
         _alb_teardown(elbv2, lam, lb_arn, tg_arn, l_arn, f"{name}-fn")
+        cognito_idp.delete_user_pool_domain(Domain=domain, UserPoolId=pool["Id"])
+        cognito_idp.delete_user_pool(UserPoolId=pool["Id"])
 
 
 def test_modify_listener_updates_the_serving_default_rule(elbv2, lam):
@@ -2101,6 +2399,76 @@ def test_oidc_data_is_an_alb_format_claims_jwt(elbv2, lam):
         assert header["iss"] == "https://idp.example.com"
         assert header["client"] == "client-abc"
         assert claims == {"sub": "user-77", "email": "x@example.com"}
+    finally:
+        _alb_teardown(elbv2, lam, lb_arn, tg_arn, l_arn, f"{name}-fn")
+
+
+def test_oidc_data_verifies_against_served_public_key(elbv2, lam):
+    """The kid in x-amzn-oidc-data resolves to a PEM key on the AWS key host and
+    /_ministack/elb/public-keys/; the raw r||s ES256 signature verifies. An
+    unknown kid gets AWS's 403 AccessDenied XML."""
+    import base64
+
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+    def fetch(kid, aws_host):
+        if aws_host:
+            req = _req.Request(f"{_endpoint}/{kid}", method="GET")
+            req.add_header("Host", "public-keys.auth.elb.us-east-1.amazonaws.com")
+        else:
+            req = _req.Request(f"{_endpoint}/_ministack/elb/public-keys/{kid}", method="GET")
+        try:
+            with _req.urlopen(req) as resp:
+                return resp.status, resp.headers.get("Content-Type"), resp.read()
+        except HTTPError as e:
+            return e.code, e.headers.get("Content-Type"), e.read()
+
+    name = "oidc-dp-key"
+    fn_code = (
+        "import json\n"
+        "def handler(event, context):\n"
+        "    h = {k.lower(): v for k, v in (event.get('headers') or {}).items()}\n"
+        "    return {'statusCode': 200, 'headers': {'Content-Type': 'application/json'},\n"
+        "            'body': json.dumps({'data': h.get('x-amzn-oidc-data')})}\n"
+    )
+    lb_arn, tg_arn, l_arn, _ = _alb_setup(elbv2, lam, name, f"{name}-fn", fn_code)
+    try:
+        elbv2.modify_listener(
+            ListenerArn=l_arn,
+            DefaultActions=[
+                _oidc_action(order=1),
+                {"Type": "forward", "Order": 2, "TargetGroupArn": tg_arn},
+            ],
+        )
+        from ministack.services import alb
+
+        session = {"claims": {"sub": "user-78"}, "access_token": "at", "exp": int(time.time()) + 600}
+        cookies = alb._oidc_session_cookies("AWSELBAuthSessionCookie", session, 600, False)
+        jar = "; ".join(c.split(";", 1)[0] for c in cookies)
+        status, _, body = _oidc_get("/private", name, {"Cookie": jar})
+        assert status == 200
+        head, payload, sig = json.loads(body)["data"].split(".")
+        kid = json.loads(base64.urlsafe_b64decode(head))["kid"]
+
+        status, _, pem = fetch(kid, aws_host=True)
+        assert status == 200
+        assert pem.startswith(b"-----BEGIN PUBLIC KEY-----")
+        assert fetch(kid, aws_host=False)[2] == pem
+
+        raw = base64.urlsafe_b64decode(sig)
+        assert len(raw) == 64
+        der = utils.encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+        serialization.load_pem_public_key(pem).verify(der, f"{head}.{payload}".encode(), ec.ECDSA(hashes.SHA256()))
+
+        unknown = str(_uuid_mod.uuid4())
+        for aws_host in (True, False):
+            assert fetch(unknown, aws_host) == (
+                403,
+                "application/xml",
+                b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+            )
     finally:
         _alb_teardown(elbv2, lam, lb_arn, tg_arn, l_arn, f"{name}-fn")
 
@@ -3425,3 +3793,40 @@ def test_elbv2_dataplane_name_in_two_tenants_resolves_in_the_default_tenant_firs
         assert _dataplane_get(f"/_alb/{name}/x") == (200, b"other")
     finally:
         other_teardown()
+
+
+def test_elbv2_xml_special_characters_are_escaped(elbv2):
+    lb_arn = elbv2.create_load_balancer(Name=f"qa-alb-esc-{_uuid_mod.uuid4().hex[:6]}")["LoadBalancers"][0][
+        "LoadBalancerArn"]
+    body = "<h1>R&D</h1>"
+    l_arn = elbv2.create_listener(
+        LoadBalancerArn=lb_arn, Protocol="HTTP", Port=8081,
+        DefaultActions=[{"Type": "fixed-response",
+                         "FixedResponseConfig": {"StatusCode": "200", "ContentType": "text/html",
+                                                 "MessageBody": body}}],
+    )["Listeners"][0]["ListenerArn"]
+    try:
+        listener = elbv2.describe_listeners(ListenerArns=[l_arn])["Listeners"][0]
+        assert listener["DefaultActions"][0]["FixedResponseConfig"]["MessageBody"] == body
+        rule = elbv2.create_rule(
+            ListenerArn=l_arn, Priority=5,
+            Conditions=[{"Field": "path-pattern", "Values": ["/r&d/<x>"]}],
+            Actions=[{"Type": "authenticate-oidc", "Order": 1,
+                      "AuthenticateOidcConfig": {"Issuer": "https://idp.example.com",
+                                                 "AuthorizationEndpoint": "https://idp.example.com/auth?a=1&b=2",
+                                                 "TokenEndpoint": "https://idp.example.com/token?a=1&b=2",
+                                                 "UserInfoEndpoint": "https://idp.example.com/me?a=1&b=2",
+                                                 "ClientId": "client", "ClientSecret": "secret"}},
+                     {"Type": "fixed-response", "Order": 2,
+                      "FixedResponseConfig": {"StatusCode": "200", "MessageBody": body}}],
+        )["Rules"][0]
+        assert rule["Conditions"][0]["Values"] == ["/r&d/<x>"]
+        oidc = rule["Actions"][0]["AuthenticateOidcConfig"]
+        assert oidc["AuthorizationEndpoint"] == "https://idp.example.com/auth?a=1&b=2"
+        assert oidc["UserInfoEndpoint"] == "https://idp.example.com/me?a=1&b=2"
+        elbv2.add_tags(ResourceArns=[lb_arn], Tags=[{"Key": "team", "Value": "R&D <ops>"}])
+        tags = elbv2.describe_tags(ResourceArns=[lb_arn])["TagDescriptions"][0]["Tags"]
+        assert {"Key": "team", "Value": "R&D <ops>"} in tags
+    finally:
+        elbv2.delete_listener(ListenerArn=l_arn)
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)

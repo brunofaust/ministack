@@ -963,6 +963,10 @@ def closed_stream(stream_arn: str) -> dict | None:
     return closed
 
 
+def _stream_enabled(table_or_request):
+    return bool((table_or_request.get("StreamSpecification") or {}).get("StreamEnabled"))
+
+
 def drop_stream_records(table_name: str, table: dict | None = None) -> None:
     """Detach the table's current stream; an enabled one stays readable as closed."""
     records = _stream_records.pop(table_name, None) or []
@@ -991,7 +995,8 @@ def _next_stream_seq():
         return f"{int(time.time() * 1000):020d}{_stream_seq_counter:010d}"
 
 
-def _build_change_record(table: dict, event_name: str, old_item: dict | None, new_item: dict | None, view_type: str) -> dict:
+def _build_change_record(table: dict, event_name: str, old_item: dict | None, new_item: dict | None, view_type: str,
+                         ttl: bool = False) -> dict:
     """Build a DynamoDB Streams-shaped change record. ``view_type`` controls
     whether OldImage / NewImage are populated."""
     record: dict = {
@@ -1022,12 +1027,14 @@ def _build_change_record(table: dict, event_name: str, old_item: dict | None, ne
         record["dynamodb"]["OldImage"] = old_item
     if view_type in ("NEW_AND_OLD_IMAGES", "NEW_IMAGE") and new_item:
         record["dynamodb"]["NewImage"] = new_item
+    if ttl:
+        record["userIdentity"] = {"PrincipalId": "dynamodb.amazonaws.com", "Type": "Service"}
 
     return record
 
 
 def _emit_stream_event(table_name: str, event_name: str, old_item: dict | None, new_item: dict | None,
-                       replicate: bool = True):
+                       replicate: bool = True, ttl: bool = False):
     """Emit a change to DynamoDB Streams (if enabled) and to any ACTIVE Kinesis
     streaming destinations registered for this table.
 
@@ -1050,7 +1057,7 @@ def _emit_stream_event(table_name: str, event_name: str, old_item: dict | None, 
     # A PutItem/UpdateItem that changes no data writes no stream record.
     if streams_enabled and not (event_name == "MODIFY" and old_item == new_item):
         view_type = spec.get("StreamViewType", "NEW_AND_OLD_IMAGES")
-        record = _build_change_record(table, event_name, old_item, new_item, view_type)
+        record = _build_change_record(table, event_name, old_item, new_item, view_type, ttl=ttl)
         if table_name not in _stream_records:
             _stream_records[table_name] = []
         _stream_records[table_name].append(record)
@@ -1095,34 +1102,42 @@ def _fan_out_to_kinesis(table_name: str, record: dict) -> None:
 # TTL background reaper
 # ---------------------------------------------------------------------------
 
+def _reap_expired_items(now: float) -> None:
+    """Delete the items whose TTL attribute has expired, each with a TTL REMOVE stream record."""
+    with _lock:
+        for (account_id, region, table_name), setting in list(_ttl_settings.all_items()):
+            if setting.get("TimeToLiveStatus") != "ENABLED":
+                continue
+            attr = setting.get("AttributeName", "")
+            if not attr:
+                continue
+            table = _tables.get_scoped(account_id, region, table_name)
+            if not table:
+                continue
+            for pk_val, sk_map in list(table["items"].items()):
+                for sk_val, item in list(sk_map.items()):
+                    ttl_attr = item.get(attr)
+                    if ttl_attr is None:
+                        continue
+                    try:
+                        expired = float(_extract_key_val(ttl_attr)) <= now
+                    except (ValueError, TypeError):
+                        continue
+                    if not expired:
+                        continue
+                    old_item = _remove_item(table, pk_val, sk_val)
+                    # Only the region that expired it marks the record; replicas get a plain REMOVE.
+                    with request_scope(account_id, region):
+                        _emit_stream_event(table_name, "REMOVE", old_item, None, ttl=True)
+                    logger.debug("TTL expired item %s/%s from %s", pk_val, sk_val, table_name)
+
+
 def _ttl_reaper():
     """Periodically delete items whose TTL attribute has expired."""
     while True:
         time.sleep(60)
-        now = time.time()
         try:
-            with _lock:
-                for (account_id, region, table_name), setting in list(_ttl_settings.all_items()):
-                    if setting.get("TimeToLiveStatus") != "ENABLED":
-                        continue
-                    attr = setting.get("AttributeName", "")
-                    if not attr:
-                        continue
-                    table = _tables.get_scoped(account_id, region, table_name)
-                    if not table:
-                        continue
-                    for pk_val, sk_map in list(table["items"].items()):
-                        for sk_val, item in list(sk_map.items()):
-                            ttl_attr = item.get(attr)
-                            if ttl_attr is None:
-                                continue
-                            ttl_val = _extract_key_val(ttl_attr)
-                            try:
-                                if float(ttl_val) <= now:
-                                    _remove_item(table, pk_val, sk_val)
-                                    logger.debug("TTL expired item %s/%s from %s", pk_val, sk_val, table_name)
-                            except (ValueError, TypeError):
-                                pass
+            _reap_expired_items(time.time())
         except Exception as exc:
             logger.error("TTL reaper error: %s", exc)
 
@@ -1195,7 +1210,12 @@ async def handle_request(method: str, path: str, headers: dict, body: bytes, que
     handler = handlers.get(action)
     if not handler:
         return error_response_json("UnknownOperationException", f"Unknown operation: {action}", 400)
-    status, resp_headers, resp_body = handler(data)
+    owner = _foreign_item_owner(action, data)
+    if owner:
+        with request_scope(owner, get_region()):
+            status, resp_headers, resp_body = handler(data)
+    else:
+        status, resp_headers, resp_body = handler(data)
     # Add CRC32 checksum — Go SDK v2 DynamoDB client validates this on Close()
     import zlib
     body_bytes = resp_body if isinstance(resp_body, bytes) else resp_body.encode("utf-8")
@@ -1244,7 +1264,41 @@ def _sse_description_from_spec(spec: dict | None) -> dict | None:
     return desc
 
 
-def _validate_data_plane_table_name(name) -> tuple | None:
+_EXPR_IDENT = re.compile(r"[A-Za-z0-9_#:]")
+
+
+def _leading_underscore_error(data, fields, envelope):
+    """A bare name starting with "_" is a syntax error in every expression; `near` is the token
+    before it, the underscore and the name after it, as written."""
+    for field in fields:
+        expr = data.get(field)
+        if not isinstance(expr, str):
+            continue
+        for i, ch in enumerate(expr):
+            if ch != "_" or (i and _EXPR_IDENT.match(expr[i - 1])) or (i and expr[i - 1] == "."):
+                continue
+            end = i + 1
+            while end < len(expr) and re.match(r"[A-Za-z0-9]", expr[end]):
+                end += 1
+            start = i
+            j = i
+            while j and expr[j - 1].isspace():
+                j -= 1
+            if j:
+                k = j - 1
+                if _EXPR_IDENT.match(expr[k]):
+                    while k and _EXPR_IDENT.match(expr[k - 1]):
+                        k -= 1
+                elif k and expr[k - 1:j] in ("<=", ">=", "<>"):
+                    k -= 1
+                start = k
+            message = f'Invalid {field}: Syntax error; token: "_", near: "{expr[start:end]}"'
+            return error_response_json("ValidationException",
+                ("1 validation error detected: " if envelope else "") + message, 400)
+    return None
+
+
+def _validate_data_plane_table_name(name, both: bool = False) -> tuple | None:
     """Used by PutItem/GetItem/DeleteItem/UpdateItem/Query/Scan: returns a
     ValidationException for null, empty, too-long, or pattern-violating
     table names — BEFORE any other validators fire so the conformance
@@ -1261,21 +1315,31 @@ def _validate_data_plane_table_name(name) -> tuple | None:
             f"1 validation error detected: Value '{name}' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 1", 400)
     if name.startswith("arn:"):
         return None  # A table ARN not in this account and region answers ResourceNotFoundException.
-    if len(name) > 255:
+    # Measured in characters; the first broken constraint alone, except UpdateItem lists the pattern then the length.
+    prefix = f"Value '{name}' at 'tableName' failed to satisfy constraint: Member must "
+    length = ("have length greater than or equal to 3" if len(name) < 3
+              else "have length less than or equal to 255" if len(name) > 255 else None)
+    pattern = None if re.fullmatch(r"[A-Za-z0-9_.\-]+", name) else "satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+    broken = [r for r in ((pattern, length) if both else (length, pattern)) if r]
+    if not both:
+        broken = broken[:1]
+    if broken:
         return error_response_json("ValidationException",
-            f"1 validation error detected: Value '{name}' at 'tableName' failed to satisfy constraint: Member must have length less than or equal to 255", 400)
-    if not re.match(r"^[A-Za-z0-9_.\-]+$", name):
-        return error_response_json("ValidationException",
-            f"1 validation error detected: Value '{name}' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+", 400)
+            f"{len(broken)} validation error{'s' if len(broken) > 1 else ''} detected: "
+            + "; ".join(prefix + r for r in broken), 400)
     return None
 
 
-# Regions that answer differently from the rest, per the paritysuite.org split registry (2026-10-22).
+# Regions that answer differently from the rest, per the paritysuite.org split registry.
 _OLDER_VALIDATION_REGIONS = frozenset(("eu-south-2", "me-central-1"))
 _OLDER_BATCH_GET_REGIONS = frozenset(("me-central-1",))
-_ECHOING_SCAN_REGIONS = frozenset((
-    "ap-northeast-1", "ap-south-2", "ap-southeast-6", "ap-southeast-7", "ca-central-1", "eu-central-2",
-    "eu-south-1", "eu-south-2", "eu-west-1", "me-central-1", "us-east-1", "us-east-2", "us-west-2"))
+_ECHOING_SCAN_REGIONS = frozenset(("me-central-1",))  # paritysuite.org split registry, 2026-11-14
+# Regions where UpdateItem accepts a 32-level ExpressionAttributeValue (same registry, 2026-11-14).
+_DEEP_EAV_REGIONS = frozenset((
+    "af-south-1", "ap-east-2", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1", "ap-south-2",
+    "ap-southeast-1", "ap-southeast-3", "ap-southeast-4", "ap-southeast-5", "ap-southeast-6", "ap-southeast-7",
+    "ca-central-1", "eu-central-1", "eu-central-2", "eu-north-1", "eu-south-1", "eu-west-1", "eu-west-2",
+    "il-central-1", "sa-east-1", "us-east-2"))
 
 
 def _older_validation_region() -> bool:
@@ -1316,25 +1380,50 @@ def _older_layer_error(data, op: str) -> tuple | None:
     key_missing = op != "put" and "Key" not in data
     if not key_missing and max((_nesting_level(v) for v in _request_values(data)), default=0) <= _DDB_SECOND_NESTING_LEVEL:
         return None
-    pieces = []
-    rcc = data.get("ReturnConsumedCapacity")
-    if rcc is not None and rcc not in _RETURN_CONSUMED_CAPACITY_VALUES:
-        pieces.append(f"Value '{rcc}' at 'returnConsumedCapacity' failed to satisfy constraint: "
-                      "Member must satisfy enum value set: [INDEXES, TOTAL, NONE]")
-    if data.get("TableName") == "":
-        pieces.append("Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 1")
-    rv = data.get("ReturnValues")
-    if rv is not None and rv not in _UPDATE_RV_VALUES:
-        pieces.append(f"Value '{rv}' at 'returnValues' failed to satisfy constraint: {_OLDER_RV_ENUM}")
-    co = data.get("ConditionalOperator")
-    if co is not None and co not in ("AND", "OR"):
-        pieces.append(f"Value '{co}' at 'conditionalOperator' failed to satisfy constraint: "
-                      "Member must satisfy enum value set: [OR, AND]")
-    if key_missing:
-        pieces.append("Value null at 'key' failed to satisfy constraint: Member must not be null")
+    def enum(member, wire, allowed, listed):
+        value = data.get(member)
+        if value is not None and value not in allowed:
+            return f"Value '{value}' at '{wire}' failed to satisfy constraint: Member must satisfy enum value set: [{listed}]"
+        return None
+
+    def absent(member, wire):
+        return f"Value null at '{wire}' failed to satisfy constraint: Member must not be null" if data.get(member) is None else None
+
+    name = data.get("TableName")
+    checks = {
+        "rv": lambda: enum("ReturnValues", "returnValues", _UPDATE_RV_VALUES, "ALL_NEW, UPDATED_OLD, ALL_OLD, NONE, UPDATED_NEW"),
+        "co": lambda: enum("ConditionalOperator", "conditionalOperator", ("AND", "OR"), "OR, AND"),
+        "rvoccf": lambda: enum("ReturnValuesOnConditionCheckFailure", "returnValuesOnConditionCheckFailure",
+                               ("ALL_OLD", "NONE"), "ALL_OLD, NONE"),
+        "rcc": lambda: enum("ReturnConsumedCapacity", "returnConsumedCapacity", _RETURN_CONSUMED_CAPACITY_VALUES,
+                            "INDEXES, TOTAL, NONE"),
+        "ricm": lambda: enum("ReturnItemCollectionMetrics", "returnItemCollectionMetrics", ("SIZE", "NONE"), "SIZE, NONE"),
+        "item": lambda: absent("Item", "item"),
+        "key": lambda: absent("Key", "key"),
+        "name": lambda: (absent("TableName", "tableName") if name is None else
+                         "Value '' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 1"
+                         if name == "" else None),
+    }
+    order = {
+        "put": ("rv", "co", "item", "rvoccf", "rcc", "ricm", "name"),
+        "update": ("rcc", "name", "rv", "co", "rvoccf", "ricm", "key"),
+        "delete": ("rv", "co", "rvoccf", "rcc", "ricm", "key", "name"),
+    }[op]
+    pieces = [p for p in (checks[c]() for c in order) if p]
+    if not pieces and isinstance(name, str) and not name.startswith("arn:"):
+        # The name's length (in UTF-16 units) and pattern are checked once every member passes.
+        units = len(name.encode("utf-16-le")) // 2
+        if units < 3:
+            pieces.append(f"Value '{name}' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3")
+        elif units > 255:
+            pieces.append(f"Value '{name}' at 'tableName' failed to satisfy constraint: Member must have length less than or equal to 255")
+        if not re.fullmatch(r"[A-Za-z0-9_.\-]+", name):
+            pieces.append(f"Value '{name}' at 'tableName' failed to satisfy constraint: "
+                          "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+")
     if pieces:
         return error_response_json("ValidationException",
             f"{len(pieces)} validation error{'s' if len(pieces) > 1 else ''} detected: " + "; ".join(pieces), 400)
+    rv = data.get("ReturnValues")
     if op == "delete" and rv in _UPDATE_RV_VALUES - _PUT_DELETE_RV_VALUES:
         return error_response_json("ValidationException", "ReturnValues can only be ALL_OLD or NONE", 400)
     return None
@@ -1432,6 +1521,27 @@ _VALID_TABLE_CLASSES = {"STANDARD", "STANDARD_INFREQUENT_ACCESS"}
 _VALID_PROJECTION_TYPES = {"ALL", "KEYS_ONLY", "INCLUDE"}
 
 
+def _name_constraint_errors(name, at, utf16):
+    """Every broken length and pattern constraint on a table or index name, length first.
+    Table names are measured in UTF-16 units; index names and ExclusiveStartTableName in characters."""
+    size = len(name.encode("utf-16-le")) // 2 if utf16 else len(name)
+    out = []
+    if size < 3:
+        out.append((name, at, "Member must have length greater than or equal to 3"))
+    elif size > 255:
+        out.append((name, at, "Member must have length less than or equal to 255"))
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]+", name):
+        out.append((name, at, "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"))
+    return out
+
+
+def _control_plane_name_error(raw):
+    """DescribeTable, DeleteTable and UpdateTable check a plain table name before looking it up."""
+    if not isinstance(raw, str) or raw.startswith("arn:") or not raw:
+        return None
+    return _multi_validation_error(_name_constraint_errors(raw, "tableName", True))
+
+
 def _validate_table_name(name: str) -> tuple | None:
     """Per AWS DynamoDB Developer Guide: 3-255 chars, pattern [A-Za-z0-9_.-].
     Used by CreateTable; data-plane uses a wider 1..255 range via
@@ -1439,16 +1549,7 @@ def _validate_table_name(name: str) -> tuple | None:
     if not isinstance(name, str) or not name:
         return error_response_json("ValidationException",
             "1 validation error detected: Value null at 'tableName' failed to satisfy constraint: Member must not be null", 400)
-    if len(name) < 3:
-        return error_response_json("ValidationException",
-            f"1 validation error detected: Value '{name}' at 'tableName' failed to satisfy constraint: Member must have length greater than or equal to 3", 400)
-    if len(name) > 255:
-        return error_response_json("ValidationException",
-            f"1 validation error detected: Value '{name}' at 'tableName' failed to satisfy constraint: Member must have length less than or equal to 255", 400)
-    if not _TABLE_NAME_RE.match(name):
-        return error_response_json("ValidationException",
-            f"1 validation error detected: Value '{name}' at 'tableName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+", 400)
-    return None
+    return _multi_validation_error(_name_constraint_errors(name, "tableName", True))
 
 
 def _validate_key_schema(key_schema: list, attr_defs: list, context: str = "tableName") -> tuple | None:
@@ -1525,13 +1626,7 @@ def _create_table(data):
             iname = index.get("IndexName") if isinstance(index, dict) else None
             if not isinstance(iname, str):
                 continue
-            path = f"{member}.{position}.member.indexName"
-            if len(iname) < 3:
-                failures.append((iname, path, "Member must have length greater than or equal to 3"))
-            elif len(iname) > 255:
-                failures.append((iname, path, "Member must have length less than or equal to 255"))
-            elif not _INDEX_NAME_RE.match(iname):
-                failures.append((iname, path, "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"))
+            failures.extend(_name_constraint_errors(iname, f"{member}.{position}.member.indexName", False))
     err = _multi_validation_error(failures)
     if err:
         return err
@@ -1698,7 +1793,8 @@ def _create_table(data):
             if billing_mode == "PAY_PER_REQUEST"
             else data.get("ProvisionedThroughput", {"ReadCapacityUnits": 5, "WriteCapacityUnits": 5}),
         "BillingModeSummary": {"BillingMode": billing_mode},
-        "StreamSpecification": data.get("StreamSpecification"),
+        # Captured: a disabled stream at creation leaves no StreamSpecification, label or ARN.
+        "StreamSpecification": data.get("StreamSpecification") if _stream_enabled(data) else None,
         "SSEDescription": _sse_description_from_spec(data.get("SSESpecification")),
         "DeletionProtectionEnabled": data.get("DeletionProtectionEnabled", False),
     }
@@ -1718,17 +1814,24 @@ def _create_table(data):
             "MaxReadRequestUnits": int(on_demand.get("MaxReadRequestUnits", -1)),
             "MaxWriteRequestUnits": int(on_demand.get("MaxWriteRequestUnits", -1)),
         }
-    if data.get("StreamSpecification"):
+    if data.get("WarmThroughput"):
+        _tables[name]["WarmThroughput"] = _warm_throughput_description(data["WarmThroughput"])
+    if _stream_enabled(data):
         stream_label = _stream_label()
         _tables[name]["LatestStreamLabel"] = stream_label
         _tables[name]["LatestStreamArn"] = f"{_tables[name]['TableArn']}/stream/{stream_label}"
     if data.get("Tags"):
         _tags[_tables[name]["TableArn"]] = data["Tags"]
+    if data.get("ResourcePolicy"):
+        _resource_policies[_tables[name]["TableArn"]] = {"Policy": data["ResourcePolicy"], "RevisionId": new_uuid()}
     logger.info("DynamoDB table created: %s", name)
     return json_response({"TableDescription": _table_description(name)})
 
 
 def _delete_table(data):
+    err = _control_plane_name_error(data.get("TableName"))
+    if err:
+        return err
     name = _normalize_table_name(data.get("TableName"))
     if name not in _tables:
         return error_response_json("ResourceNotFoundException", f"Requested resource not found: Table: {name} not found", 400)
@@ -1754,6 +1857,9 @@ def _delete_table(data):
 
 
 def _describe_table(data):
+    err = _control_plane_name_error(data.get("TableName"))
+    if err:
+        return err
     name = _normalize_table_name(data.get("TableName"))
     if name not in _tables:
         return error_response_json("ResourceNotFoundException", f"Requested resource not found: Table: {name} not found", 400)
@@ -1763,6 +1869,10 @@ def _describe_table(data):
 def _list_tables(data):
     limit = data.get("Limit", 100)
     start = data.get("ExclusiveStartTableName", "")
+    if isinstance(start, str) and start:
+        err = _multi_validation_error(_name_constraint_errors(start, "exclusiveStartTableName", False))
+        if err:
+            return err
     names = sorted(_tables.keys())
     if start:
         names = [n for n in names if n > start]
@@ -1879,7 +1989,28 @@ def _replicate_write(table, event_name, old_item, new_item):
                                copy.deepcopy(new_item) if new_item is not None else None, replicate=False)
 
 
+def _warm_throughput_description(requested, current=None):
+    desc = dict(current or {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0})
+    for key in ("ReadUnitsPerSecond", "WriteUnitsPerSecond"):
+        if requested.get(key) is not None:
+            desc[key] = int(requested[key])
+    desc["Status"] = "ACTIVE"
+    return desc
+
+
 def _update_table(data):
+    err = _control_plane_name_error(data.get("TableName"))
+    if err:
+        return err
+    failures = []
+    for position, update in enumerate(data.get("GlobalSecondaryIndexUpdates") or [], start=1):
+        iname = ((update or {}).get("Create") or {}).get("IndexName") if isinstance(update, dict) else None
+        if isinstance(iname, str):
+            failures.extend(_name_constraint_errors(
+                iname, f"globalSecondaryIndexUpdates.{position}.member.create.indexName", False))
+    err = _multi_validation_error(failures)
+    if err:
+        return err
     name = _normalize_table_name(data.get("TableName"))
     if name not in _tables:
         return error_response_json("ResourceNotFoundException", f"Requested resource not found: Table: {name} not found", 400)
@@ -1898,6 +2029,9 @@ def _update_table(data):
             "At least one of ProvisionedThroughput, BillingMode, UpdateStreamEnabled, "
             "GlobalSecondaryIndexUpdates, SSESpecification, ReplicaUpdates or TableClass "
             "is required", 400)
+
+    if "StreamSpecification" in data and not _stream_enabled(data) and not _stream_enabled(table):
+        return error_response_json("ValidationException", f"Table has no stream to disable: TableName: {name}", 400)
 
     current_billing = table.get("BillingModeSummary", {}).get("BillingMode", "PROVISIONED")
     new_billing = data.get("BillingMode")
@@ -1945,11 +2079,12 @@ def _update_table(data):
             existing_ad.setdefault(ad["AttributeName"], ad)
         table["AttributeDefinitions"] = list(existing_ad.values())
     if "StreamSpecification" in data:
-        stream_spec = data["StreamSpecification"]
-        stream_was_enabled = bool((table.get("StreamSpecification") or {}).get("StreamEnabled"))
+        stream_spec = data["StreamSpecification"] or {}
+        stream_was_enabled = _stream_enabled(table)
         if stream_was_enabled and not stream_spec.get("StreamEnabled"):
             drop_stream_records(name, table)
-        table["StreamSpecification"] = stream_spec
+        # Captured: disabling drops StreamSpecification; the last label and ARN stay.
+        table["StreamSpecification"] = stream_spec if stream_spec.get("StreamEnabled") else None
         if stream_spec.get("StreamEnabled") and not stream_was_enabled:
             stream_label = _stream_label()
             table["LatestStreamLabel"] = stream_label
@@ -1976,6 +2111,8 @@ def _update_table(data):
             "MaxReadRequestUnits": int(odt.get("MaxReadRequestUnits", -1)),
             "MaxWriteRequestUnits": int(odt.get("MaxWriteRequestUnits", -1)),
         }
+    if data.get("WarmThroughput"):
+        table["WarmThroughput"] = _warm_throughput_description(data["WarmThroughput"], table.get("WarmThroughput"))
 
     existing_idx_names = {g["IndexName"] for g in table.get("GlobalSecondaryIndexes", [])}
     # A new index's key attributes must all appear in the REQUEST's own
@@ -2073,10 +2210,11 @@ def _table_description(name):
         desc["VectorIndexes"] = [_vector_index_description(v) for v in t["VectorIndexes"]]
         if desc["TableStatus"] == "ACTIVE" and any(_vector_phase(v) == "allocating" for v in t["VectorIndexes"]):
             desc["TableStatus"] = "UPDATING"
-    if t.get("StreamSpecification"):
+    if _stream_enabled(t):
         desc["StreamSpecification"] = t["StreamSpecification"]
+    if t.get("LatestStreamArn"):
         desc["LatestStreamLabel"] = t.get("LatestStreamLabel", "")
-        desc["LatestStreamArn"] = t.get("LatestStreamArn", "")
+        desc["LatestStreamArn"] = t["LatestStreamArn"]
     if t.get("SSEDescription"):
         desc["SSEDescription"] = t["SSEDescription"]
     if t.get("TableClassSummary"):
@@ -2284,6 +2422,9 @@ def _put_item(data):
     err = _validate_data_plane_table_name(name)
     if err:
         return err
+    err = _leading_underscore_error(data, ('ConditionExpression',), True)
+    if err:
+        return err
     err = _check_per_op_param_enums(data, _PUT_DELETE_RV_VALUES)
     if err:
         return err
@@ -2360,6 +2501,9 @@ def _get_item(data):
     err = _validate_data_plane_table_name(name)
     if err:
         return err
+    err = _leading_underscore_error(data, ('ProjectionExpression',), False)
+    if err:
+        return err
     err = _check_per_op_param_enums(data, None)
     if err:
         return err
@@ -2404,6 +2548,9 @@ def _delete_item(data):
         return err
     name = _normalize_table_name(data.get("TableName"))
     err = _validate_data_plane_table_name(name)
+    if err:
+        return err
+    err = _leading_underscore_error(data, ('ConditionExpression',), True)
     if err:
         return err
     if data.get("ReturnValues") in _UPDATE_RV_VALUES - _PUT_DELETE_RV_VALUES:
@@ -2471,7 +2618,10 @@ def _update_item(data):
     if err:
         return err
     name = _normalize_table_name(data.get("TableName"))
-    err = _validate_data_plane_table_name(name)
+    err = _validate_data_plane_table_name(name, both=True)
+    if err:
+        return err
+    err = _leading_underscore_error(data, ('UpdateExpression', 'ConditionExpression'), True)
     if err:
         return err
     # UpdateItem stops at the first invalid enum, unlike the other writes.
@@ -2496,10 +2646,12 @@ def _update_item(data):
             _near = " ".join(_ue_tokens[:2])
             return error_response_json("ValidationException",
                 f'Invalid UpdateExpression: Syntax error; token: "{_ue_tokens[0]}", near: "{_near}"', 400)
+        if syntax := _update_syntax_error(_ue_pre):
+            return error_response_json("ValidationException", "1 validation error detected: " + syntax, 400)
     err = _envelope_condition_refs(_validate_expression_attrs(data, ("ConditionExpression", "UpdateExpression"), "envelope"))
     if err:
         return err
-    first_limit = _DDB_SECOND_NESTING_LEVEL if _older_validation_region() else _DDB_MAX_NESTING_DEPTH
+    first_limit = _DDB_MAX_NESTING_DEPTH + 1 if get_region() in _DEEP_EAV_REGIONS else _DDB_MAX_NESTING_DEPTH
     err = _value_nesting_error(data.get("ExpressionAttributeValues") or {}, first_limit)
     if err:
         return err
@@ -2679,12 +2831,16 @@ def _query(data):
     err = _validate_data_plane_table_name(name)
     if err:
         return err
+    err = _leading_underscore_error(data, ('KeyConditionExpression', 'FilterExpression', 'ProjectionExpression'), False)
+    if err:
+        return err
     err = _check_per_op_param_enums(data, None)
     if err:
         return err
     if data.get("ConditionalOperator") is not None and data["ConditionalOperator"] not in ("AND", "OR"):
         return error_response_json("ValidationException",
-            "Failed to satisfy constraint: Member must satisfy enum value set: [ALL, OR]", 400)
+            f"Value '{data['ConditionalOperator']}' at 'conditionalOperator' failed to satisfy constraint: "
+            "Member must satisfy enum value set: [AND, OR]", 400)
     if data.get("KeyConditionExpression"):
         err = _key_condition_operand_error(data["KeyConditionExpression"], data.get("ExpressionAttributeValues"))
         if err:
@@ -3017,6 +3173,9 @@ def _scan(data):
     err = _validate_data_plane_table_name(name)
     if err:
         return err
+    err = _leading_underscore_error(data, ('FilterExpression', 'ProjectionExpression'), False)
+    if err:
+        return err
     err = _check_per_op_param_enums(data, None)
     if err:
         return err
@@ -3252,6 +3411,13 @@ def _execute_statement(data):
 
     if not statement or not statement.strip():
         return error_response_json("ValidationException", "Statement must not be null or empty", 400)
+    limit = data.get("Limit")
+    if isinstance(limit, str):
+        return error_response_json("SerializationException", "STRING_VALUE cannot be converted to Integer", 400)
+    if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit < 1:
+        return error_response_json("ValidationException",
+            f"1 validation error detected: Value '{limit}' at 'limit' failed to satisfy constraint: "
+            "Member must have value greater than or equal to 1", 400)
 
     try:
         parsed = _parse_partiql(statement, parameters)
@@ -3274,7 +3440,7 @@ def _execute_statement(data):
             overlap = _pq_overlap_error(table, parsed.get("where"))
             if overlap:
                 return error_response_json("ValidationException", overlap, 400)
-            status, headers, body = _partiql_select(table, parsed)
+            status, headers, body = _partiql_select_paged(table, parsed, data)
     elif op == "INSERT":
         status, headers, body = _partiql_insert(table, parsed)
     elif op == "UPDATE":
@@ -3296,6 +3462,45 @@ def _execute_statement(data):
             new_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             return status, headers, new_body
     return status, headers, body
+
+
+def _pq_and_conjuncts(where):
+    out, stack = [], [where]
+    while stack:
+        node = stack.pop()
+        if node[0] == "and":
+            stack.extend((node[2], node[1]))
+        else:
+            out.append(node)
+    return out
+
+
+def _pq_path_roots(node):
+    roots, stack = [], [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, tuple) and n and n[0] == "path":
+            if n[1] and isinstance(n[1][0], str):
+                roots.append(n[1][0])
+        elif isinstance(n, (tuple, list)):
+            stack.extend(reversed([c for c in n if isinstance(c, (tuple, list))]))
+    return roots
+
+
+def _java_hash_set_order(names):
+    """Iteration order of a java.util.HashSet built from `names` (DynamoDB lists these that way)."""
+    names = list(dict.fromkeys(names))
+    capacity = 16
+    while len(names) > capacity * 0.75:
+        capacity *= 2
+
+    def bucket(name):
+        h = 0
+        for unit in struct.unpack(f">{len(name.encode('utf-16-be')) // 2}H", name.encode("utf-16-be")):
+            h = (31 * h + unit) & 0xFFFFFFFF
+        return (h ^ (h >> 16)) & (capacity - 1)
+
+    return sorted(names, key=lambda n: (bucket(n), names.index(n)))
 
 
 def _partiql_select_index(table, parsed, data):
@@ -3337,8 +3542,17 @@ def _partiql_select_index(table, parsed, data):
 
     conditions = parsed.get("conditions") or []
     keyed = any(attr in key_names for attr, _op, _v in conditions)
+    filter_attrs = [a for a, _op, _v in conditions]
+    if not conditions and parsed.get("where") is not None and parsed["where"][0] == "and":
+        # An OR beside the key condition stays a filter on what it names.
+        for conjunct in _pq_and_conjuncts(parsed["where"]):
+            atoms = _pq_conditions(conjunct)
+            if atoms and all(a in key_names for a, _op, _v in atoms):
+                keyed = True
+            else:
+                filter_attrs.extend(_pq_path_roots(conjunct))
     if keyed and view_attrs is not None:
-        unprojected_filters = list(dict.fromkeys(a for a, _op, _v in conditions if a not in view_attrs))
+        unprojected_filters = list(dict.fromkeys(a for a in filter_attrs if a not in view_attrs))
         if unprojected_filters:
             return error_response_json("ValidationException",
                 f"One or more parameter values were invalid: Secondary index {index_name} does not project "
@@ -3347,7 +3561,7 @@ def _partiql_select_index(table, parsed, data):
     projections = parsed.get("projections")
     reach_back = False
     if projections and view_attrs is not None:
-        unprojected = [a for a in projections if a not in view_attrs]
+        unprojected = _java_hash_set_order(a for a in projections if a not in view_attrs)
         if unprojected:
             if is_gsi:
                 return error_response_json("ValidationException",
@@ -3370,32 +3584,46 @@ def _partiql_select_index(table, parsed, data):
         return tuple(json.dumps(it.get(k), sort_keys=True) for k in key_names + table_keys)
     members.sort(key=_order_key)
 
-    # Rows walked = rows matching the key conditions (filters apply later).
-    key_conds = [(a, o, v) for a, o, v in conditions if a in key_names]
-    walked = [it for it in members
-              if all(_eval_partiql_pred(_index_view(it), a, o, v) for a, o, v in key_conds)]
+    # A set of index keys (an OR or IN) reads each key in turn, each charged on its own.
+    idx_pk = next((k.get("AttributeName") for k in idx.get("KeySchema") or [] if k.get("KeyType") == "HASH"), None)
+    idx_sk = next((k.get("AttributeName") for k in idx.get("KeySchema") or [] if k.get("KeyType") == "RANGE"), None)
+    plan, plan_err = _pq_read_plan(
+        {"pk_name": idx_pk, "sk_name": idx_sk, "AttributeDefinitions": table.get("AttributeDefinitions")}, parsed)
+    segmented = not plan_err and plan is not None and len(plan) > 1
 
-    # Pagination: tokens are bound to the index that minted them.
-    offset = 0
     token = data.get("NextToken")
+    state = {}
     if token:
         try:
             import base64 as _b64
-            tk = json.loads(_b64.b64decode(token).decode("utf-8"))
-            assert tk.get("t") == table.get("TableName") and tk.get("i") == index_name
-            offset = int(tk.get("o", 0))
+            state = json.loads(_b64.b64decode(token).decode("utf-8"))
+            assert state.get("t") == table.get("TableName") and state.get("i") == index_name
+            assert ("s" in state) == segmented
         except Exception:
             return error_response_json("ValidationException",
                 "The provided NextToken is invalid", 400)
-    limit = data.get("Limit")
-    page = walked[offset:]
+    limit = _pq_limit(data)
     next_token = None
-    if limit is not None and int(limit) < len(page):
-        page = page[: int(limit)]
-        import base64 as _b64
-        next_token = _b64.b64encode(json.dumps(
-            {"t": table.get("TableName"), "i": index_name, "o": offset + len(page)}
-        ).encode("utf-8")).decode("ascii")
+    index_units = None
+    if segmented:
+        def size_units(rows):
+            return rate * max(1, -(-sum(_item_size_bytes(_index_view(r)) for r in rows) // 4096))
+        descending = bool(parsed.get("order") and parsed["order"][1])
+        page, index_units, nxt = _pq_walk(
+            plan, lambda v: [m for m in members if _ddb_equals(m.get(idx_pk), v)], idx_sk, _order_key,
+            limit, state, descending, size_units, False)
+        if nxt is not None:
+            next_token = _pq_token(table, {"i": index_name, **nxt})
+    else:
+        # Rows walked = rows matching the key conditions (filters apply later).
+        key_conds = [(a, o, v) for a, o, v in conditions if a in key_names]
+        walked = [it for it in members
+                  if all(_eval_partiql_pred(_index_view(it), a, o, v) for a, o, v in key_conds)]
+        offset = int(state.get("o", 0))
+        page = walked[offset:]
+        if limit is not None and limit < len(page):
+            page = page[:limit]
+            next_token = _pq_token(table, {"i": index_name, "o": offset + len(page)})
 
     where_fn = parsed.get("where_fn")
     kept = [it for it in page if (where_fn is None or where_fn(_index_view(it)))]
@@ -3427,11 +3655,12 @@ def _partiql_select_index(table, parsed, data):
     rc = data.get("ReturnConsumedCapacity", "NONE")
     if rc != "NONE":
         table_units = rate * len(page) if reach_back else 0.0
-        total = rate + table_units
+        index_units = rate if index_units is None else index_units
+        total = index_units + table_units
         cap = {"TableName": table.get("TableName"), "CapacityUnits": total}
         if rc == "INDEXES":
             cap["Table"] = {"CapacityUnits": table_units}
-            arm = {"GlobalSecondaryIndexes" if is_gsi else "LocalSecondaryIndexes": {index_name: {"CapacityUnits": rate}}}
+            arm = {"GlobalSecondaryIndexes" if is_gsi else "LocalSecondaryIndexes": {index_name: {"CapacityUnits": index_units}}}
             cap.update(arm)
         payload["ConsumedCapacity"] = cap
     return 200, {"Content-Type": "application/x-amz-json-1.0"}, json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -3475,6 +3704,350 @@ def _partiql_select(table, parsed):
         filtered = projected
 
     return json_response({"Items": filtered})
+
+
+_PQ_RANGE_OPS = ("<", "<=", ">", ">=")
+_PQ_OVERLAPPING = "Overlapping conditions with range keys are not supported in where clause"
+
+
+def _pq_key_type(table, name):
+    for definition in table.get("AttributeDefinitions") or []:
+        if definition.get("AttributeName") == name:
+            return definition.get("AttributeType")
+    return None
+
+
+def _pq_key_dnf(node, keys, cap=512):
+    """The WHERE clause as OR-branches of key atoms (attr, op, value). A non-key or negated term reads as
+    true, so it adds nothing; a negated key term adds the marker ("~", attr). None when it grows too wide."""
+    kind = node[0]
+
+    def attr(n):
+        return n[1][0] if n[0] == "path" and len(n[1]) == 1 and n[1][0] in keys else None
+
+    if kind == "and":
+        left, right = _pq_key_dnf(node[1], keys, cap), _pq_key_dnf(node[2], keys, cap)
+        if left is None or right is None or len(left) * len(right) > cap:
+            return None
+        return [a + b for a in left for b in right]
+    if kind == "or":
+        left, right = _pq_key_dnf(node[1], keys, cap), _pq_key_dnf(node[2], keys, cap)
+        if left is None or right is None:
+            return None
+        if [] in left or [] in right:
+            return [[]]
+        return left + right if len(left) + len(right) <= cap else None
+    if kind == "not" or (kind == "cmp" and node[1] == "<>"):
+        names = set()
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, tuple) and n and n[0] == "path" and len(n[1]) == 1 and n[1][0] in keys:
+                names.add(n[1][0])
+            elif isinstance(n, (tuple, list)):
+                stack.extend(c for c in n if isinstance(c, (tuple, list)))
+        return [[(a, "~", None) for a in sorted(names)]]
+    flip = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "=": "="}
+    if kind == "cmp" and node[1] in flip:
+        if attr(node[2]) and node[3][0] == "lit":
+            return [[(attr(node[2]), node[1], node[3][1])]]
+        if attr(node[3]) and node[2][0] == "lit":
+            return [[(attr(node[3]), flip[node[1]], node[2][1])]]
+    if kind == "between" and attr(node[1]) and node[2][0] == node[3][0] == "lit":
+        return [[(attr(node[1]), ">=", node[2][1]), (attr(node[1]), "<=", node[3][1])]]
+    if kind == "in" and attr(node[1]) and node[2][0] == "options" and all(o[0] == "lit" for o in node[2][1]):
+        return [[(attr(node[1]), "=", o[1])] for o in node[2][1]] or [[]]
+    if kind == "call" and node[1] == "begins_with" and len(node[2]) == 2 and attr(node[2][0]) \
+            and node[2][1][0] == "lit":
+        return [[(attr(node[2][0]), "begins_with", node[2][1][1])]]
+    return [[]]
+
+
+def _pq_or_conjunct_errors(table, where):
+    """An OR inside the top-level AND: a negated sort-key term there stays in the filter, which may
+    not name a key; a lone OR mixing a sort-key branch with a non-key branch overlaps."""
+    sk = table.get("sk_name")
+    if not sk or where is None or where[0] != "and":
+        return None
+    conjuncts, stack = [], [where]
+    while stack:
+        node = stack.pop()
+        if node[0] == "and":
+            stack.extend((node[2], node[1]))
+        else:
+            conjuncts.append(node)
+    ors = [c for c in conjuncts if c[0] == "or"]
+    keys = {table.get("pk_name"), sk}
+    raws = [_pq_key_dnf_raw(group, keys) or [] for group in ors]
+    if any((sk, "~", None) in b for raw in raws for b in raw):
+        return f"Filter Expression can only contain non-primary key attributes: Primary key attribute: {sk}"
+    if len(raws) == 1:
+        positive = [any(a == sk and op != "~" for a, op, _ in b) for b in raws[0]]
+        if any(positive) and [] in raws[0]:
+            return _PQ_OVERLAPPING
+    return None
+
+
+def _pq_key_dnf_raw(node, keys):
+    """The branches of a single OR, without folding a branch that reads as true into the rest."""
+    if node[0] != "or":
+        return _pq_key_dnf(node, keys)
+    left, right = _pq_key_dnf_raw(node[1], keys), _pq_key_dnf_raw(node[2], keys)
+    return None if left is None or right is None else left + right
+
+
+def _pq_read_plan(table, parsed):
+    """How a base-table SELECT reads: a list of (pk value, segment) key reads in read order, or None
+    for a scan, or an error message. A segment is ("point", value) or ("range", lo, lo_inc, hi, hi_inc, prefix)."""
+    where = parsed.get("where")
+    pk, sk = table.get("pk_name"), table.get("sk_name")
+    err = _pq_or_conjunct_errors(table, where)
+    if err:
+        return None, err
+    if where is None:
+        return None, None
+    branches = _pq_key_dnf(where, {pk, sk} - {None})
+    if branches is None:
+        return None, None
+    pk_type = _pq_key_type(table, pk)
+    reads = []  # (pk value, segment, negated)
+    for branch in branches:
+        pk_atoms = [(op, v) for a, op, v in branch if a == pk]
+        if not pk_atoms or any(op != "=" for op, _ in pk_atoms):
+            return None, None
+        values = [v for _, v in pk_atoms]
+        sk_atoms = [(op, v) for a, op, v in branch if a == sk and op != "~"]
+        ranged = any(op in _PQ_RANGE_OPS or op == "begins_with" for op, _ in sk_atoms)
+        vtype = next(iter(values[0])) if isinstance(values[0], dict) and values[0] else None
+        if vtype not in ("S", "N", "B"):
+            if ranged:
+                return None, None
+            return None, f"Key value must be of type S, N, or B. Key name: {pk}, Key type: {vtype}"
+        if vtype != pk_type:
+            if ranged:
+                return None, None
+            return None, f"Key attribute's data type should match its data type in table's schema: Key {pk}"
+        if any(not _ddb_equals(values[0], v) for v in values[1:]):
+            continue
+        negated = any(a == sk and op == "~" for a, op, _ in branch)
+        points = [v for op, v in sk_atoms if op == "="]
+        lo = hi = prefix = None
+        lo_inc = hi_inc = True
+        for op, v in sk_atoms:
+            if op in (">", ">="):
+                if lo is None or _compare_ddb(v, ">", lo) or (_ddb_equals(v, lo) and op == ">"):
+                    lo, lo_inc = v, op == ">="
+            elif op in ("<", "<="):
+                if hi is None or _compare_ddb(v, "<", hi) or (_ddb_equals(v, hi) and op == "<"):
+                    hi, hi_inc = v, op == "<="
+            elif op == "begins_with":
+                prefix = v
+        if points:
+            point = points[0]
+            if any(not _ddb_equals(point, p) for p in points[1:]):
+                continue
+            if not _pq_in_segment(point, ("range", lo, lo_inc, hi, hi_inc, prefix)):
+                continue
+            reads.append((values[0], ("point", point), negated))
+        else:
+            reads.append((values[0], ("range", lo, lo_inc, hi, hi_inc, prefix), negated))
+    # Order: by partition, then by the segment's first sort key.
+    partitions = []
+    for value, _seg, _neg in reads:
+        if not any(_ddb_equals(value, p) for p in partitions):
+            partitions.append(value)
+    order = parsed.get("order")
+    descending = bool(order and order[1])
+    if order and len(partitions) > 1 and order[0] != [pk]:
+        return None, ("Must have hash key in ORDER BY clause when more than one hash key condition "
+                      "specified in WHERE clause.")
+    plan = []
+    for value in sorted(partitions, key=_ddb_comparable):
+        segs = [(seg, neg) for v, seg, neg in reads if _ddb_equals(v, value)]
+        unique = []
+        for seg, neg in segs:
+            if not any(seg[0] == "point" == u[0][0] and _ddb_equals(seg[1], u[0][1]) for u in unique):
+                unique.append((seg, neg))
+        for i, (a, a_neg) in enumerate(unique):
+            for b, b_neg in unique[i + 1:]:
+                if not (a_neg or b_neg) and _pq_segments_meet(a, b):
+                    return None, _PQ_OVERLAPPING
+        if any(seg[0] == "range" and seg[1:] == (None, True, None, True, None) for seg, _ in unique) \
+                or any(_pq_segments_meet(a, b) for i, (a, _) in enumerate(unique) for b, _ in unique[i + 1:]):
+            unique = [(("range", None, True, None, True, None), False)]
+        unique.sort(key=lambda s: _ddb_comparable(_pq_segment_start(s[0])) if _pq_segment_start(s[0]) else ("",))
+        if descending:
+            unique.reverse()
+        plan.extend((value, seg) for seg, _ in unique)
+    return plan, None
+
+
+def _pq_segment_start(seg):
+    return seg[1] if seg[0] == "point" else (seg[1] if seg[1] is not None else seg[5])
+
+
+def _pq_in_segment(value, seg):
+    if seg[0] == "point":
+        return _ddb_equals(value, seg[1])
+    _, lo, lo_inc, hi, hi_inc, prefix = seg
+    if lo is not None and not _compare_ddb(value, ">=" if lo_inc else ">", lo):
+        return False
+    if hi is not None and not _compare_ddb(value, "<=" if hi_inc else "<", hi):
+        return False
+    if prefix is not None:
+        return _pq_truthy(_pq_call("begins_with", [value, prefix], None))
+    return True
+
+
+def _pq_segments_meet(a, b):
+    if a[0] == "point":
+        return _pq_in_segment(a[1], b)
+    if b[0] == "point":
+        return _pq_in_segment(b[1], a)
+    def bounded(seg):
+        _, lo, lo_inc, hi, hi_inc, prefix = seg
+        if isinstance(prefix, dict) and "S" in prefix:
+            if lo is None or _compare_ddb(prefix, ">", lo):
+                lo, lo_inc = prefix, True
+            ceiling = {"S": prefix["S"] + "\U0010ffff"}
+            if hi is None or _compare_ddb(ceiling, "<", hi):
+                hi, hi_inc = ceiling, True
+        return lo, lo_inc, hi, hi_inc
+
+    alo, alo_inc, ahi, ahi_inc = bounded(a)
+    blo, blo_inc, bhi, bhi_inc = bounded(b)
+    def below(hi, hi_inc, lo, lo_inc):
+        if hi is None or lo is None:
+            return False
+        return _compare_ddb(hi, "<", lo) or (_ddb_equals(hi, lo) and not (hi_inc and lo_inc))
+    return not below(ahi, ahi_inc, blo, blo_inc) and not below(bhi, bhi_inc, alo, alo_inc)
+
+
+def _pq_limit(data):
+    limit = data.get("Limit")
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+        return None
+    return None if limit >= 2 ** 31 else int(limit)
+
+
+def _pq_token(table, payload):
+    return base64.b64encode(json.dumps({"t": table.get("TableName"), **payload}).encode()).decode("ascii")
+
+
+def _pq_read_token(table, token):
+    try:
+        decoded = json.loads(base64.b64decode(token).decode("utf-8"))
+        if decoded.get("t") != table.get("TableName") or "i" in decoded:
+            raise ValueError
+        return decoded
+    except Exception:
+        return None
+
+
+def _pq_walk(plan, partition_rows, sk, order_key, limit, state, descending, size_units, unique):
+    """Read the plan's segments in order from state {"s": segment, "n": rows already read in it}.
+    Each segment is charged on the page that reaches it. With a unique sort key, a page that ends
+    on a segment's closed bound moves on to the next segment, so the last one mints no token."""
+    index, skip = int(state.get("s", 0)), int(state.get("n", 0))
+    read, units, next_state = [], 0.0, None
+    while index < len(plan):
+        value, seg = plan[index]
+        rows = [r for r in partition_rows(value) if sk is None or (sk in r and _pq_in_segment(r[sk], seg))]
+        rows.sort(key=order_key or (lambda r: _ddb_comparable(r.get(sk)) if sk else 0))
+        if descending:
+            rows.reverse()
+        rows = rows[skip:]
+        room = None if limit is None else limit - len(read)
+        taken = rows if room is None else rows[:room]
+        read.extend(taken)
+        if taken or not skip:
+            units += size_units(taken)
+        if room is not None and len(taken) >= room:
+            last = taken[-1].get(sk) if taken and sk else None
+            if seg[0] == "point":
+                bound, inclusive = seg[1], True
+            else:
+                bound, inclusive = (seg[1], seg[2]) if descending else (seg[3], seg[4])
+            closed = unique and last is not None and bound is not None and inclusive and _ddb_equals(last, bound)
+            if closed or (unique and seg[0] == "point"):
+                if index + 1 < len(plan):
+                    next_state = {"s": index + 1}
+            else:
+                next_state = {"s": index, "n": skip + len(taken)}
+            break
+        index, skip = index + 1, 0
+    return read, units, next_state
+
+
+def _partiql_select_paged(table, parsed, data):
+    """ExecuteStatement's base-table SELECT: key reads in order, each branch charged on the page that
+    reaches it, Limit counting the items read and a page ending on a closed bound ending the read."""
+    plan, err = _pq_read_plan(table, parsed)
+    if err:
+        return error_response_json("ValidationException", err, 400)
+    consistent = bool(data.get("ConsistentRead"))
+    rate = 1.0 if consistent else 0.5
+    limit = _pq_limit(data)
+    state = {}
+    if data.get("NextToken"):
+        state = _pq_read_token(table, data["NextToken"])
+        if state is None:
+            return error_response_json("ValidationException", "The provided NextToken is invalid", 400)
+    pk, sk = table.get("pk_name"), table.get("sk_name")
+    where_fn = parsed.get("where_fn")
+    read, units, next_state = [], 0.0, None
+
+    def size_units(rows):
+        return rate * max(1, -(-sum(_item_size_bytes(r) for r in rows) // 4096))
+
+    if plan is None:
+        rows = [table["items"][p][s] for p in sorted(table["items"]) for s in sorted(table["items"][p])]
+        start = int(state.get("o", 0))
+        page = rows[start:] if limit is None else rows[start:start + limit]
+        read = page
+        if limit is not None and start + len(page) < len(rows):
+            next_state = {"o": start + len(page)}
+        units = rate * max(4, -(-sum(_item_size_bytes(r) for r in page) // 4096))
+    else:
+        descending = bool(parsed.get("order") and parsed["order"][1])
+        partitions = lambda value: (table["items"].get(_extract_key_val(value)) or {}).values()  # noqa: E731
+        read, units, next_state = _pq_walk(plan, partitions, sk, None, limit, state, descending, size_units, True)
+
+    items = [r for r in read if where_fn is None or where_fn(r)]
+    if plan is None and parsed.get("order"):
+        parts, desc = parsed["order"]
+        items.sort(key=lambda it: _ddb_comparable(_partiql_get_path(it, parts)) if _partiql_get_path(it, parts) else ("",),
+                   reverse=desc)
+    projections = parsed.get("projections")
+    if projections:
+        projected = []
+        for it in items:
+            row = {}
+            for attr in projections:
+                if attr in it:
+                    row[attr] = it[attr]
+                elif "." in attr or "[" in attr:
+                    try:
+                        parts = _partiql_parse_path(attr)
+                    except ValueError:
+                        continue
+                    leaf = _partiql_get_path(it, parts)
+                    if leaf is not None:
+                        row[next((seg for seg in reversed(parts) if isinstance(seg, str)), attr)] = leaf
+            projected.append(row)
+        items = projected
+    payload = {"Items": items}
+    if next_state is not None:
+        payload["NextToken"] = _pq_token(table, next_state)
+    rc = data.get("ReturnConsumedCapacity", "NONE")
+    if rc in ("TOTAL", "INDEXES"):
+        cap = {"TableName": table.get("TableName"), "CapacityUnits": units}
+        if rc == "INDEXES":
+            cap["Table"] = {"CapacityUnits": units}
+        payload["ConsumedCapacity"] = cap
+    return json_response(payload)
 
 
 def _partiql_insert(table, parsed):
@@ -5159,6 +5732,8 @@ def _describe_continuous_backups(data):
     pitr_desc: dict = {
         "PointInTimeRecoveryStatus": "ENABLED" if pitr_enabled else "DISABLED",
     }
+    if pitr_enabled:
+        pitr_desc["RecoveryPeriodInDays"] = 35 if pitr_enabled is True else pitr_enabled
     # AWS only meaningfully populates the restorable-date-time fields when PITR
     # is enabled; emitting `0` (Unix epoch 1970) misleads SDK consumers that
     # parse them into datetimes. Omit when disabled.
@@ -5180,13 +5755,15 @@ def _update_continuous_backups(data):
         return error_response_json("ResourceNotFoundException", f"Table {name} not found", 400)
     spec = data.get("PointInTimeRecoverySpecification", {})
     enabled = spec.get("PointInTimeRecoveryEnabled", False)
-    _pitr_settings[name] = enabled
+    # Stored as the recovery period in days when enabled, False when disabled.
+    _pitr_settings[name] = int(spec.get("RecoveryPeriodInDays") or 35) if enabled else False
+    pitr_desc = {"PointInTimeRecoveryStatus": "ENABLED" if enabled else "DISABLED"}
+    if enabled:
+        pitr_desc["RecoveryPeriodInDays"] = _pitr_settings[name]
     return json_response({
         "ContinuousBackupsDescription": {
             "ContinuousBackupsStatus": "ENABLED",
-            "PointInTimeRecoveryDescription": {
-                "PointInTimeRecoveryStatus": "ENABLED" if enabled else "DISABLED",
-            }
+            "PointInTimeRecoveryDescription": pitr_desc,
         }
     })
 
@@ -5515,17 +6092,22 @@ def _update_contributor_insights(data):
     # ENABLE moves through ENABLING; AWS reports ENABLING immediately and
     # transitions to ENABLED on the next describe. Match that.
     new_status = "ENABLING" if action == "ENABLE" else "DISABLING"
+    mode = data.get("ContributorInsightsMode") or (_contributor_insights.get(key) or {}).get("ContributorInsightsMode")
     _contributor_insights[key] = {
         "ContributorInsightsStatus": new_status,
         "LastUpdateDateTime": int(time.time()),
         "ContributorInsightsRuleList": [],
     }
+    if mode:
+        _contributor_insights[key]["ContributorInsightsMode"] = mode
     resp = {
         "TableName": name,
         "ContributorInsightsStatus": new_status,
     }
     if index_name:
         resp["IndexName"] = index_name
+    if mode:
+        resp["ContributorInsightsMode"] = mode
     return json_response(resp)
 
 
@@ -5573,6 +6155,8 @@ def _describe_contributor_insights(data):
         resp["IndexName"] = index_name
     if last_update is not None:
         resp["LastUpdateDateTime"] = last_update
+    if entry and entry.get("ContributorInsightsMode"):
+        resp["ContributorInsightsMode"] = entry["ContributorInsightsMode"]
     return json_response(resp)
 
 
@@ -5599,6 +6183,8 @@ def _list_contributor_insights(data):
         }
         if iname:
             summary["IndexName"] = iname
+        if entry.get("ContributorInsightsMode"):
+            summary["ContributorInsightsMode"] = entry["ContributorInsightsMode"]
         summaries.append(summary)
     # Simple offset-based pagination
     start = 0
@@ -5638,6 +6224,52 @@ def _table_name_from_arn(arn: str) -> str | None:
         return None
     # Strip /stream/... or /index/... suffixes.
     return after.split("/")[0]
+
+
+_ITEM_ACTIONS = frozenset({"GetItem", "PutItem", "UpdateItem", "DeleteItem", "Query", "Scan", "BatchGetItem",
+                           "BatchWriteItem", "TransactGetItems", "TransactWriteItems"})
+
+
+def _item_table_refs(action, data):
+    if not isinstance(data, dict):
+        return []
+    if action in ("BatchGetItem", "BatchWriteItem"):
+        items = data.get("RequestItems")
+        return list(items) if isinstance(items, dict) else []
+    if action in ("TransactGetItems", "TransactWriteItems"):
+        items = data.get("TransactItems")
+        return [detail.get("TableName") for item in (items if isinstance(items, list) else [])
+                if isinstance(item, dict) for detail in item.values() if isinstance(detail, dict)]
+    return [data.get("TableName")]
+
+
+def _foreign_item_owner(action, data) -> str | None:
+    """The other account whose tables an item call names by ARN in this region; None for the caller's own."""
+    if action not in _ITEM_ACTIONS:
+        return None
+    owners = set()
+    for ref in _item_table_refs(action, data):
+        spec = _dynamodb_arn_spec(ref) if isinstance(ref, str) and ref.startswith("arn:") else None
+        if spec is None or spec.region != get_region() or not spec.resource.startswith("table/"):
+            owners.add(get_account_id())
+        else:
+            owners.add(spec.account_id)
+    owner = owners.pop() if len(owners) == 1 else None
+    return owner if owner and owner != get_account_id() else None
+
+
+def table_policy_for_arn(arn: str) -> tuple[str, str] | None:
+    """The table's resource policy and owner account, for the identity check. A table ARN of another
+    account answers even for a table that does not exist there, as AWS refuses it like a missing grant."""
+    spec = _dynamodb_arn_spec(arn) if isinstance(arn, str) else None
+    if spec is None or spec.region != get_region() or not spec.resource.startswith("table/"):
+        return None
+    name = spec.resource[len("table/"):].split("/")[0]
+    table_arn = f"arn:{spec.partition}:dynamodb:{spec.region}:{spec.account_id}:table/{name}"
+    if spec.account_id == get_account_id():
+        return None
+    entry = _resource_policies.get_scoped(spec.account_id, spec.region, table_arn)
+    return (entry or {}).get("Policy") or "", spec.account_id
 
 
 def _resource_arn_exists(arn: str) -> bool:
@@ -5859,9 +6491,18 @@ def _validate_csv_import_options(data):
     return None
 
 
+def _drop_none(value):
+    """AWS omits unset members; it never sends null."""
+    if isinstance(value, dict):
+        return {k: _drop_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_drop_none(v) for v in value]
+    return value
+
+
 def _import_description(desc):
     """The stored import without the result the grace window still holds back."""
-    return {k: v for k, v in desc.items() if not k.startswith("_")}
+    return _drop_none({k: v for k, v in desc.items() if not k.startswith("_")})
 
 
 class _ImportFailed(Exception):
@@ -6234,7 +6875,7 @@ def _list_imports(data):
     for desc in _imports.values():
         if table_arn_filter and desc.get("TableArn") != table_arn_filter:
             continue
-        summaries.append({
+        summaries.append(_drop_none({
             "ImportArn": desc["ImportArn"],
             "ImportStatus": desc["ImportStatus"],
             "TableArn": desc.get("TableArn"),
@@ -6243,7 +6884,7 @@ def _list_imports(data):
             "InputFormat": desc.get("InputFormat"),
             "StartTime": desc.get("StartTime"),
             "EndTime": desc.get("EndTime"),
-        })
+        }))
     start = 0
     if next_token:
         try:
@@ -6332,7 +6973,7 @@ def _describe_backup(data):
         return error_response_json("BackupNotFoundException", f"Backup not found: {arn}", 400)
     # Strip the internal items snapshot from the wire response.
     public = {k: v for k, v in desc.items() if not k.startswith("_")}
-    return json_response({"BackupDescription": public})
+    return json_response({"BackupDescription": _drop_none(public)})
 
 
 def _delete_backup(data):
@@ -6344,7 +6985,7 @@ def _delete_backup(data):
     if not desc:
         return error_response_json("BackupNotFoundException", f"Backup not found: {arn}", 400)
     public = {k: v for k, v in desc.items() if not k.startswith("_")}
-    return json_response({"BackupDescription": public})
+    return json_response({"BackupDescription": _drop_none(public)})
 
 
 def _list_backups(data):
@@ -6951,6 +7592,117 @@ def _condition_syntax_error(expr: str, slot: str) -> str | None:
     except _ConditionSyntaxError as exc:
         return str(exc)
     return None
+
+
+_UPDATE_TOKEN_RE = re.compile(
+    r"\s*(?:(?P<op>[=(),.\[\]+-])|(?P<name>#?[A-Za-z0-9_]+)|(?P<value>:[A-Za-z0-9_]+)|(?P<other>\S))")
+_UPDATE_CLAUSES = {"SET", "REMOVE", "ADD", "DELETE"}
+
+
+def _update_syntax_error(expr: str) -> str | None:
+    """Grammar check of an UpdateExpression, reported as DynamoDB does: the token it stops at, and the text
+    from the token before it to the token after it (AWS capture, 2026-11-25). Other faults are left to the
+    evaluator."""
+    tokens = []
+    for m in _UPDATE_TOKEN_RE.finditer(expr):
+        if m.group("other"):
+            return None
+        group = "op" if m.group("op") else ("value" if m.group("value") else "name")
+        text = m.group(group)
+        kind = "clause" if group == "name" and text.upper() in _UPDATE_CLAUSES else group
+        tokens.append((kind, text, m.start(group), m.end(group)))
+    pos = 0
+
+    def peek(offset=0):
+        i = pos + offset
+        return tokens[i] if i < len(tokens) else ("EOF", "<EOF>", len(expr), len(expr))
+
+    def fail():
+        start = tokens[pos - 1][2] if pos > 0 else (tokens[pos][2] if pos < len(tokens) else len(expr))
+        end = tokens[pos + 1][3] if pos + 1 < len(tokens) else (tokens[pos][3] if pos < len(tokens) else len(expr))
+        raise _ConditionSyntaxError(f'Invalid UpdateExpression: Syntax error; token: "{peek()[1]}", near: "{expr[start:end]}"')
+
+    def take(kind=None, text=None):
+        nonlocal pos
+        tok = peek()
+        if (kind and tok[0] != kind) or (text and tok[1] != text):
+            fail()
+        pos += 1
+        return tok
+
+    def path():
+        if peek()[0] == "clause":
+            raise _UpdateSyntaxDeferred  # a keyword as a name is the reserved-word check's to report
+        if peek()[0] != "name" or peek()[1][0].isdigit():
+            fail()
+        take()
+        while peek()[1] in (".", "["):
+            if take()[1] == ".":
+                if peek()[0] != "name" or peek()[1][0].isdigit():
+                    fail()
+                take()
+            else:
+                if not peek()[1].isdigit():
+                    fail()
+                take()
+                take("op", "]")
+
+    def operand():
+        tok = peek()
+        if tok[0] == "value":
+            take()
+        elif tok[0] == "name" and peek(1)[1] == "(":
+            take()
+            take("op", "(")
+            operand()
+            while peek()[1] == ",":
+                take()
+                operand()
+            take("op", ")")
+        else:
+            path()
+
+    def term():
+        if peek()[1] == "(":
+            take()
+            value()
+            take("op", ")")
+        else:
+            operand()
+
+    def value():
+        term()
+        if peek()[1] in ("+", "-"):
+            take()
+            term()
+
+    def action(clause):
+        path()
+        if clause == "SET":
+            take("op", "=")
+            value()
+        elif clause in ("ADD", "DELETE"):
+            take("value")
+
+    try:
+        while True:
+            clause = take("clause")[1].upper()
+            action(clause)
+            while peek()[1] == ",":
+                take()
+                action(clause)
+            if peek()[0] == "EOF":
+                return None
+            if peek()[0] != "clause":
+                fail()
+    except _ConditionSyntaxError as exc:
+        return str(exc)
+    except _UpdateSyntaxDeferred:
+        return None
+
+
+class _UpdateSyntaxDeferred(Exception):
+    pass
 
 
 def _evaluate_condition(expr, item, attr_values, attr_names,

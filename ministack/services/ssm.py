@@ -313,6 +313,12 @@ async def handle_request(method, path, headers, body, query_params):
     handler = handlers.get(action)
     if not handler:
         return error_response_json("InvalidAction", f"Unknown action: {action}", 400)
+    if action in ("GetParameter", "GetParameters"):
+        from ministack.app import AUTH
+        from ministack.core.router import extract_access_key_id
+
+        access_key = (extract_access_key_id(headers, query_params) or "") if AUTH else None
+        return handler(data, access_key)
     return handler(data)
 
 
@@ -413,7 +419,7 @@ def _put_parameter(data):
         "Description": data.get("Description", existing.get("Description", "") if existing else ""),
         "Tier": data.get("Tier") or _default_tier(data, value, existing),
         "AllowedPattern": data.get("AllowedPattern", ""),
-        "Policies": data.get("Policies", []),
+        "Policies": data["Policies"] if "Policies" in data else (existing.get("Policies", []) if existing else []),
         "Labels": [],
     }
 
@@ -502,6 +508,51 @@ def _public_parameter(name):
             "ARN": f"arn:aws:ssm:{get_region()}::parameter{name}"}
 
 
+_SECRET_REFERENCE_PREFIX = "/aws/reference/secretsmanager/"
+
+
+def _secret_reference(name):
+    """The Parameter AWS returns for a Secrets Manager reference: the secret's AWSCURRENT version, or None."""
+    from ministack.services import secretsmanager
+
+    secret = secretsmanager.find_secret(name[len(_SECRET_REFERENCE_PREFIX):])
+    if not secret or secret.get("DeletedDate"):
+        return None
+    version_id, version = next(
+        ((vid, ver) for vid, ver in secret["Versions"].items() if "AWSCURRENT" in ver["Stages"]), (None, None)
+    )
+    if not version or version.get("SecretString") is None:
+        return None
+    created = datetime.fromtimestamp(version["CreatedDate"], tz=timezone.utc)
+    source = {
+        "ARN": secret["ARN"],
+        "name": secret["Name"],
+        "versionId": version_id,
+        "secretString": version["SecretString"],
+        "versionStages": list(version["Stages"]),
+        "createdDate": f"{created:%b} {created.day}, {created.year}, {created.hour % 12 or 12}:{created:%M:%S %p}",
+    }
+    return {
+        "Name": name,
+        "Type": "SecureString",
+        "Value": version["SecretString"],
+        "Version": 0,
+        "SourceResult": json.dumps(source, separators=(",", ":")),
+        "LastModifiedDate": version["CreatedDate"],
+        "ARN": secret["ARN"],
+    }
+
+
+def _secret_reference_denial(reference, access_key):
+    """Under AUTH=true, Parameter Store honours the caller's access to the secret."""
+    if access_key is None:
+        return None
+    from ministack.core.iam_evaluator import enforce
+
+    return enforce(access_key, "secretsmanager:GetSecretValue", "secretsmanager", get_region(),
+                   resource_arn=reference["ARN"])
+
+
 def _select_parameter(name_or_arn):
     """(param, error) for GetParameter / GetParameters, honouring name:version and name:label."""
     base, selector = _split_selector(name_or_arn)
@@ -522,8 +573,30 @@ def _select_parameter(name_or_arn):
     return {**entry, "Name": param["Name"], "ARN": param["ARN"], "Selector": f":{selector}"}, None
 
 
-def _get_parameter(data):
+def _get_parameter(data, access_key=None):
     name = data.get("Name")
+    with_decryption = data.get("WithDecryption", False)
+    if name and name.startswith(_SECRET_REFERENCE_PREFIX):
+        if not with_decryption:
+            return error_response_json(
+                "ValidationException", "WithDecryption flag must be True for retrieving a Secret Manager secret.", 400
+            )
+        reference = _secret_reference(name)
+        if not reference:
+            message = (
+                f"An error occurred (ParameterNotFound) when referencing Secrets Manager: Secret {name[1:]} not found. "
+                "Secrets Manager can't find the specified secret."
+            )
+            return error_response_json("ParameterNotFound", message, 400)
+        denied = _secret_reference_denial(reference, access_key)
+        if denied:
+            from ministack.core.iam_actions import access_denied_response
+
+            return access_denied_response("ssm", "secretsmanager:GetSecretValue",
+                                          getattr(denied, "principal_arn", ""), new_uuid(),
+                                          resource_arn=reference["ARN"],
+                                          explicit_deny=getattr(denied, "decision", "") == "Deny")
+        return json_response({"Parameter": reference})
     param, error = _select_parameter(name)
     if error == "ParameterVersionNotFound":
         return error_response_json(
@@ -533,16 +606,22 @@ def _get_parameter(data):
         )
     if not param:
         return error_response_json("ParameterNotFound", f"Parameter {name} not found", 400)
-    with_decryption = data.get("WithDecryption", False)
     return json_response({"Parameter": _param_out(param, with_decryption)})
 
 
-def _get_parameters(data):
+def _get_parameters(data, access_key=None):
     names = data.get("Names", [])
     with_decryption = data.get("WithDecryption", False)
     params = []
     invalid = []
     for name in names:
+        if name.startswith(_SECRET_REFERENCE_PREFIX):
+            reference = _secret_reference(name) if with_decryption else None
+            if reference and not _secret_reference_denial(reference, access_key):
+                params.append(reference)
+            else:
+                invalid.append(name)
+            continue
         p, _ = _select_parameter(name)
         if p:
             params.append(_param_out(p, with_decryption))
@@ -628,6 +707,20 @@ def _delete_parameters(data):
     return json_response({"DeletedParameters": deleted, "InvalidParameters": invalid})
 
 
+def _inline_policies(raw):
+    """Stored Policies (the JSON text sent) as ParameterInlinePolicy entries, one per policy."""
+    if not raw:
+        return []
+    try:
+        policies = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return []
+    if isinstance(policies, dict):
+        policies = [policies]
+    return [{"PolicyText": json.dumps(pol), "PolicyType": pol.get("Type", ""), "PolicyStatus": "Pending"}
+            for pol in policies if isinstance(pol, dict)]
+
+
 def _describe_parameters(data):
     filters = data.get("ParameterFilters", [])
     string_filters = data.get("Filters", [])
@@ -679,7 +772,7 @@ def _describe_parameters(data):
         if param.get("KeyId"):
             desc["KeyId"] = param["KeyId"]
         if param.get("Policies"):
-            desc["Policies"] = param["Policies"]
+            desc["Policies"] = _inline_policies(param["Policies"])
         results.append(desc)
 
     resp = {"Parameters": results}
@@ -750,7 +843,7 @@ def _get_parameter_history(data):
             "DataType": entry.get("DataType", "text"),
             "Tier": entry.get("Tier", "Standard"),
             "Labels": entry.get("Labels", []),
-            "Policies": entry.get("Policies", []),
+            "Policies": _inline_policies(entry.get("Policies")),
         }
         # ParameterHistory carries the same member as ParameterMetadata.
         if entry.get("KeyId"):
@@ -1029,6 +1122,8 @@ def _send_command(data):
         "DeliveryTimedOutCount": 0,
         "ServiceRole": data.get("ServiceRoleArn", ""),
         "TimeoutSeconds": data.get("TimeoutSeconds", 3600),
+        **{k: data[k] for k in ("NotificationConfig", "CloudWatchOutputConfig", "AlarmConfiguration")
+           if data.get(k)},
         "Invocations": {
             instance_id: {
                 "CommandId": command_id,
@@ -1297,6 +1392,9 @@ def _document_description(doc, for_describe=False):
         desc["Parameters"] = doc["Parameters"]
     if doc.get("AssumeRole"):
         desc["AssumeRole"] = doc["AssumeRole"]
+    for key in ("DisplayName", "VersionName", "TargetType", "Requires"):
+        if doc.get(key):
+            desc[key] = doc[key]
     if for_describe:
         desc["DocumentId"] = doc["DocumentId"]
         desc["Category"] = []
@@ -1377,6 +1475,7 @@ def _create_document(data):
         "PlatformTypes": parsed.get("platformTypes") or ["Windows", "Linux", "MacOS"],
         "AssumeRole": parsed.get("assumeRole", ""),
         "Tags": data.get("Tags", []),
+        **{k: data[k] for k in ("DisplayName", "VersionName", "TargetType", "Requires") if data.get(k)},
     }
     _documents[name] = doc
     spawn_background(_activate_document, name)
@@ -1462,7 +1561,19 @@ def _list_documents(data):
         for d in _documents.values()
         if owner_self and (names is None or d["Name"] in names)
     ]
-    return json_response({"DocumentIdentifiers": items})
+    items, token = _offset_token_page(data, items)
+    resp = {"DocumentIdentifiers": items}
+    if token:
+        resp["NextToken"] = token
+    return json_response(resp)
+
+
+def _offset_token_page(data, items):
+    """MaxResults / NextToken over a list; no MaxResults returns the rest."""
+    start = _decode_next_token(data.get("NextToken") or "")
+    limit = data.get("MaxResults") or len(items)
+    end = start + limit
+    return items[start:end], (_encode_next_token(end) if end < len(items) else None)
 
 
 # ── Automation executions ─────────────────────────────────
@@ -1665,6 +1776,10 @@ def _automation_execution_out(record):
         out["ExecutionEndTime"] = record["ExecutionEndTime"]
     if record.get("FailureMessage"):
         out["FailureMessage"] = record["FailureMessage"]
+    for key in ("TargetParameterName", "TargetMaps", "TargetLocations", "TargetLocationsURL",
+                "AlarmConfiguration", "MaxConcurrency", "MaxErrors"):
+        if record.get(key):
+            out[key] = record[key]
     return out
 
 
@@ -1733,7 +1848,12 @@ def _start_automation_execution(data, caller):
         "Mode": data.get("Mode", "Auto"),
         "Targets": data.get("Targets", []),
         "StepExecutions": steps,
+        **{k: data[k] for k in ("TargetParameterName", "TargetMaps", "TargetLocations",
+                                "TargetLocationsURL", "AlarmConfiguration", "MaxConcurrency", "MaxErrors")
+           if data.get(k)},
     }
+    if (data.get("Targets") or data.get("TargetMaps")) and not data.get("MaxConcurrency"):
+        _automation_executions[execution_id]["MaxConcurrency"] = "10"
     spawn_background(_run_automation, execution_id)
     return json_response({"AutomationExecutionId": execution_id})
 
@@ -1788,7 +1908,11 @@ def _describe_automation_executions(data):
         if r.get("FailureMessage"):
             meta["FailureMessage"] = r["FailureMessage"]
         items.append(meta)
-    return json_response({"AutomationExecutionMetadataList": items})
+    items, token = _offset_token_page(data, items)
+    resp = {"AutomationExecutionMetadataList": items}
+    if token:
+        resp["NextToken"] = token
+    return json_response(resp)
 
 
 def _stop_automation_execution(data):

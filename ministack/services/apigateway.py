@@ -437,7 +437,7 @@ async def handle_request(method, path, headers, body, query_params):
             if method == "POST":
                 return _create_api(data)
             if method == "GET":
-                return _get_apis()
+                return _get_apis(query_params)
 
         # /v2/apis/{apiId}
         if api_id and not sub:
@@ -460,13 +460,13 @@ async def handle_request(method, path, headers, body, query_params):
                 if method == "POST":
                     return _create_route(api_id, data)
                 if method == "GET":
-                    return _get_routes(api_id)
+                    return _get_routes(api_id, query_params)
             elif rr_segment == "routeresponses":
                 if not rr_id:
                     if method == "POST":
                         return _create_route_response(api_id, sub_id, data)
                     if method == "GET":
-                        return _get_route_responses(api_id, sub_id)
+                        return _get_route_responses(api_id, sub_id, query_params)
                 else:
                     if method == "GET":
                         return _get_route_response(api_id, sub_id, rr_id)
@@ -490,13 +490,13 @@ async def handle_request(method, path, headers, body, query_params):
                 if method == "POST":
                     return _create_integration(api_id, data)
                 if method == "GET":
-                    return _get_integrations(api_id)
+                    return _get_integrations(api_id, query_params)
             elif ir_segment == "integrationresponses":
                 if not ir_id:
                     if method == "POST":
                         return _create_integration_response(api_id, sub_id, data)
                     if method == "GET":
-                        return _get_integration_responses(api_id, sub_id)
+                        return _get_integration_responses(api_id, sub_id, query_params)
                 else:
                     if method == "GET":
                         return _get_integration_response(api_id, sub_id, ir_id)
@@ -518,7 +518,7 @@ async def handle_request(method, path, headers, body, query_params):
                 if method == "POST":
                     return _create_stage(api_id, data)
                 if method == "GET":
-                    return _get_stages(api_id)
+                    return _get_stages(api_id, query_params)
             else:
                 if method == "GET":
                     return _get_stage(api_id, sub_id)
@@ -533,7 +533,7 @@ async def handle_request(method, path, headers, body, query_params):
                 if method == "POST":
                     return _create_deployment(api_id, data)
                 if method == "GET":
-                    return _get_deployments(api_id)
+                    return _get_deployments(api_id, query_params)
             else:
                 if method == "GET":
                     return _get_deployment(api_id, sub_id)
@@ -546,7 +546,7 @@ async def handle_request(method, path, headers, body, query_params):
                 if method == "POST":
                     return _create_authorizer(api_id, data)
                 if method == "GET":
-                    return _get_authorizers(api_id)
+                    return _get_authorizers(api_id, query_params)
             else:
                 if method == "GET":
                     return _get_authorizer(api_id, sub_id)
@@ -736,6 +736,12 @@ async def _resolve_jwks_url(authorizer: dict) -> str | None:
 
 
 async def _fetch_jwks(url: str) -> dict:
+    local = f"http://{_HOST}:{_PORT}/"
+    if url.startswith(local) and url.endswith("/.well-known/jwks.json"):
+        # A MiniStack pool's keys are read in-process, so a TLS-only gateway does not refuse the fetch.
+        from ministack.services import cognito
+
+        return json.loads(cognito.well_known_jwks(url[len(local):-len("/.well-known/jwks.json")])[2])
     cached = _jwks_cache.get(url)
     now = time.time()
     if cached and cached.get("expiresAt", 0) > now:
@@ -1111,6 +1117,7 @@ async def _authorize_request_v2(
                 "accountId": owner_account_id,
                 "apiId": api_id,
                 "domainName": f"{api_id}.execute-api.{_HOST}",
+                "domainPrefix": api_id,
                 "http": {
                     "method": method,
                     "path": path,
@@ -1686,6 +1693,7 @@ async def _invoke_lambda_proxy(
             "accountId": get_account_id(),
             "apiId": api_id,
             "domainName": f"{api_id}.execute-api.{_HOST}",
+            "domainPrefix": api_id,
             "http": {
                 "method": method,
                 "path": path,
@@ -1904,13 +1912,37 @@ def _create_api(data):
     }
     if data.get("corsConfiguration"):
         api["corsConfiguration"] = data["corsConfiguration"]
+    if data.get("ipAddressType"):
+        api["ipAddressType"] = data["ipAddressType"]
     _apis[api_id] = api
     _routes[api_id] = {}
     _integrations[api_id] = {}
     _stages[api_id] = {}
     _deployments[api_id] = {}
     _api_tags[_api_arn(api_id)] = dict(data.get("tags", {}))
+    if data.get("target") and protocol == "HTTP":
+        _quick_create(api_id, data)
     return _apigw_response(api, 201)
+
+
+def _quick_create(api_id, data):
+    """Quick create: an integration with the target, a route to it and an auto-deployed $default stage, each
+    marked apiGatewayManaged (AWS capture)."""
+    target = data["target"]
+    spec = {"integrationType": "AWS_PROXY", "integrationUri": target}
+    if target.startswith(("http://", "https://")):
+        spec = {"integrationType": "HTTP_PROXY", "integrationUri": target, "integrationMethod": "ANY",
+                "payloadFormatVersion": "1.0"}
+    if data.get("credentialsArn"):
+        spec["credentialsArn"] = data["credentialsArn"]
+    integration = json.loads(_create_integration(api_id, spec)[2])
+    route = json.loads(_create_route(api_id, {"routeKey": data.get("routeKey", "$default"),
+                                              "target": f"integrations/{integration['integrationId']}"})[2])
+    _create_stage(api_id, {"stageName": "$default", "autoDeploy": True,
+                           "defaultRouteSettings": {"detailedMetricsEnabled": False}})
+    _integrations[api_id][integration["integrationId"]]["apiGatewayManaged"] = True
+    _routes[api_id][route["routeId"]]["apiGatewayManaged"] = True
+    _stages[api_id]["$default"]["apiGatewayManaged"] = True
 
 
 def _get_api(api_id):
@@ -1920,8 +1952,8 @@ def _get_api(api_id):
     return _apigw_response(api)
 
 
-def _get_apis():
-    return _apigw_response({"items": list(_apis.values())})
+def _get_apis(query_params=None):
+    return _page(list(_apis.values()), query_params)
 
 
 def _api_not_found(api_id):
@@ -1952,7 +1984,7 @@ def _update_api(api_id, data):
         return _apigw_error("NotFoundException", f"API {api_id} not found", 404)
     for k in ("name", "routeSelectionExpression", "apiKeySelectionExpression",
               "disableSchemaValidation", "disableExecuteApiEndpoint", "version",
-              "description"):
+              "description", "ipAddressType"):
         if k in data:
             api[k] = data[k]
     # A CORS configuration is replaced wholesale, never removed here: the API
@@ -2037,10 +2069,10 @@ def _create_route(api_id, data):
     return _apigw_response(route, 201)
 
 
-def _get_routes(api_id):
+def _get_routes(api_id, query_params=None):
     if err := _require_api(api_id):
         return err
-    return _apigw_response({"items": list(_routes.get(api_id, {}).values())})
+    return _page(list(_routes.get(api_id, {}).values()), query_params)
 
 
 def _get_route(api_id, route_id):
@@ -2107,20 +2139,33 @@ def _delete_route(api_id, route_id):
 
 # ---- Control plane: Integrations ----
 
+_INTEGRATION_OPTIONAL_FIELDS = (
+    "connectionId", "credentialsArn", "integrationSubtype", "passthroughBehavior",
+    "templateSelectionExpression", "tlsConfig",
+)
+
+
 def _create_integration(api_id, data):
     if api_id not in _apis:
         return _api_not_found(api_id)
     int_id = new_uuid()[:8]
+    websocket = _apis[api_id].get("protocolType") == "WEBSOCKET"
+    integration_type = data.get("integrationType", "AWS_PROXY")
+    # Lambda proxy on an HTTP API takes 1.0 or 2.0; every other integration only 1.0.
+    default_pfv = "2.0" if integration_type == "AWS_PROXY" and not websocket else "1.0"
     integration = {
         "integrationId": int_id,
-        "integrationType": data.get("integrationType", "AWS_PROXY"),
+        "integrationType": integration_type,
         "integrationUri": data.get("integrationUri", ""),
         "integrationMethod": data.get("integrationMethod", "POST"),
-        "payloadFormatVersion": data.get("payloadFormatVersion", "2.0"),
-        "timeoutInMillis": data.get("timeoutInMillis", 30000),
+        "payloadFormatVersion": data.get("payloadFormatVersion", default_pfv),
+        "timeoutInMillis": data.get("timeoutInMillis", 29000 if websocket else 30000),
         "connectionType": data.get("connectionType", "INTERNET"),
         "description": data.get("description", ""),
     }
+    for k in _INTEGRATION_OPTIONAL_FIELDS:
+        if data.get(k):
+            integration[k] = data[k]
     if data.get("requestParameters"):
         integration["requestParameters"] = data["requestParameters"]
     if data.get("requestTemplates"):
@@ -2136,10 +2181,10 @@ def _create_integration(api_id, data):
     return _apigw_response(integration, 201)
 
 
-def _get_integrations(api_id):
+def _get_integrations(api_id, query_params=None):
     if err := _require_api(api_id):
         return err
-    return _apigw_response({"items": list(_integrations.get(api_id, {}).values())})
+    return _page(list(_integrations.get(api_id, {}).values()), query_params)
 
 
 def _get_integration(api_id, int_id):
@@ -2160,11 +2205,12 @@ def _update_integration(api_id, int_id, data):
     for k in ("integrationType", "integrationUri", "integrationMethod",
               "payloadFormatVersion", "timeoutInMillis", "connectionType",
               "description", "requestParameters", "requestTemplates", "responseParameters",
-              "contentHandlingStrategy"):
+              "contentHandlingStrategy", *_INTEGRATION_OPTIONAL_FIELDS):
         if k not in data:
             continue
         v = data[k]
-        if k in ("requestParameters", "requestTemplates", "responseParameters"):
+        if k in ("requestParameters", "requestTemplates", "responseParameters",
+                 *_INTEGRATION_OPTIONAL_FIELDS):
             if v:
                 integration[k] = v
             else:
@@ -2211,10 +2257,10 @@ def _create_stage(api_id, data):
     return _apigw_response(stage, 201)
 
 
-def _get_stages(api_id):
+def _get_stages(api_id, query_params=None):
     if err := _require_api(api_id):
         return err
-    return _apigw_response({"items": list(_stages.get(api_id, {}).values())})
+    return _page(list(_stages.get(api_id, {}).values()), query_params)
 
 
 def _get_stage(api_id, stage_name):
@@ -2271,10 +2317,10 @@ def _create_deployment(api_id, data):
     return _apigw_response(deployment, 201)
 
 
-def _get_deployments(api_id):
+def _get_deployments(api_id, query_params=None):
     if err := _require_api(api_id):
         return err
-    return _apigw_response({"items": list(_deployments.get(api_id, {}).values())})
+    return _page(list(_deployments.get(api_id, {}).values()), query_params)
 
 
 def _get_deployment(api_id, deployment_id):
@@ -2670,14 +2716,16 @@ def _create_authorizer(api_id, data):
         "enableSimpleResponses": data.get("enableSimpleResponses", False),
         "authorizerCredentialsArn": data.get("authorizerCredentialsArn", ""),
     }
+    if data.get("identityValidationExpression"):
+        authorizer["identityValidationExpression"] = data["identityValidationExpression"]
     _authorizers.setdefault(api_id, {})[auth_id] = authorizer
     return _apigw_response(authorizer, 201)
 
 
-def _get_authorizers(api_id):
+def _get_authorizers(api_id, query_params=None):
     if err := _require_api(api_id):
         return err
-    return _apigw_response({"items": list(_authorizers.get(api_id, {}).values())})
+    return _page(list(_authorizers.get(api_id, {}).values()), query_params)
 
 
 def _get_authorizer(api_id, auth_id):
@@ -2697,7 +2745,7 @@ def _update_authorizer(api_id, auth_id, data):
         return _apigw_error("NotFoundException", f"Authorizer {auth_id} not found", 404)
     for k in ("name", "identitySource", "jwtConfiguration", "authorizerUri",
               "authorizerPayloadFormatVersion", "authorizerResultTtlInSeconds",
-              "enableSimpleResponses", "authorizerCredentialsArn"):
+              "enableSimpleResponses", "authorizerCredentialsArn", "identityValidationExpression"):
         if k in data:
             authorizer[k] = data[k]
     return _apigw_response(authorizer)
@@ -2756,13 +2804,13 @@ def _create_route_response(api_id, route_id, data):
     return _apigw_response(rr, 201)
 
 
-def _get_route_responses(api_id, route_id):
+def _get_route_responses(api_id, route_id, query_params=None):
     if err := _require_api(api_id):
         return err
     if route_id not in _routes.get(api_id, {}):
         return _apigw_error("NotFoundException", f"Route {route_id} not found", 404)
     items = list(_route_responses.get(api_id, {}).get(route_id, {}).values())
-    return _apigw_response({"items": items})
+    return _page(items, query_params)
 
 
 def _get_route_response(api_id, route_id, rr_id):
@@ -2823,13 +2871,13 @@ def _create_integration_response(api_id, integration_id, data):
     return _apigw_response(ir, 201)
 
 
-def _get_integration_responses(api_id, integration_id):
+def _get_integration_responses(api_id, integration_id, query_params=None):
     if err := _require_api(api_id):
         return err
     if integration_id not in _integrations.get(api_id, {}):
         return _apigw_error("NotFoundException", f"Integration {integration_id} not found", 404)
     items = list(_integration_responses.get(api_id, {}).get(integration_id, {}).values())
-    return _apigw_response({"items": items})
+    return _page(items, query_params)
 
 
 def _get_integration_response(api_id, integration_id, ir_id):

@@ -111,9 +111,15 @@ EXPECTED_AURORA_MYSQL_ENGINE_VERSIONS = {
     "8.0.mysql_aurora.3.10.2": "aurora-mysql8.0",
     "8.0.mysql_aurora.3.10.3": "aurora-mysql8.0",
     "8.0.mysql_aurora.3.10.4": "aurora-mysql8.0",
+    "8.0.mysql_aurora.3.10.5": "aurora-mysql8.0",
+    "8.0.mysql_aurora.3.10.6": "aurora-mysql8.0",
     "8.0.mysql_aurora.3.11.1": "aurora-mysql8.0",
     "8.0.mysql_aurora.3.12.0": "aurora-mysql8.0",
+    "8.0.mysql_aurora.3.13.0": "aurora-mysql8.0",
+    "8.0.mysql_aurora.3.14.0": "aurora-mysql8.0",
     "8.4.mysql_aurora.8.4.7": "aurora-mysql8.4",
+    "8.4.mysql_aurora.8.4.8": "aurora-mysql8.4",
+    "8.4.mysql_aurora.8.4.10": "aurora-mysql8.4",
 }
 
 
@@ -160,8 +166,42 @@ def test_rds_create_duplicate_instance(rds):
                 AllocatedStorage=20,
             )
         assert exc.value.response["Error"]["Code"] == "DBInstanceAlreadyExists"
+        # As captured on AWS: the message does not name the instance.
+        assert exc.value.response["Error"]["Message"] == "DB instance already exists"
     finally:
         rds.delete_db_instance(DBInstanceIdentifier="dup-create-db", SkipFinalSnapshot=True)
+
+
+def test_rds_concurrent_duplicate_create_accepts_exactly_one(rds):
+    """As on AWS: of several concurrent creates of one identifier, exactly one
+    succeeds and the others get DBInstanceAlreadyExists."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_id = f"race-create-{uuid.uuid4().hex[:8]}"
+
+    def create_once(_):
+        try:
+            rds.create_db_instance(
+                DBInstanceIdentifier=db_id,
+                DBInstanceClass="db.t3.micro",
+                Engine="mysql",
+                MasterUsername="admin",
+                MasterUserPassword="password123",
+                AllocatedStorage=20,
+            )
+            return None
+        except ClientError as exc:
+            return exc.response["Error"]["Code"], exc.response["Error"]["Message"]
+
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(create_once, range(6)))
+        assert results.count(None) == 1, results
+        assert [r for r in results if r is not None] == [
+            ("DBInstanceAlreadyExists", "DB instance already exists")
+        ] * 5
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
 
 def test_rds_create_rejects_unknown_parameter_group(rds):
     """CreateDBInstance / CreateDBCluster reject a reference to a parameter group
@@ -242,7 +282,7 @@ def test_rds_create_instance_v2(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass123",
+        MasterUserPassword="password123",
         AllocatedStorage=20,
         DBName="mydb",
     )
@@ -265,7 +305,7 @@ def test_rds_describe_instances_v2(rds):
         DBInstanceClass="db.t3.micro",
         Engine="mysql",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=10,
     )
     rds.create_db_instance(
@@ -273,7 +313,7 @@ def test_rds_describe_instances_v2(rds):
         DBInstanceClass="db.t3.small",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=20,
     )
     resp = rds.describe_db_instances()
@@ -321,7 +361,7 @@ def test_rds_delete_instance_v2(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=10,
     )
     rds.delete_db_instance(DBInstanceIdentifier="rds-del-v2", SkipFinalSnapshot=True)
@@ -335,7 +375,7 @@ def test_rds_modify_instance_v2(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=20,
     )
     rds.modify_db_instance(
@@ -356,7 +396,7 @@ def test_rds_modify_instance_iam_database_authentication(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=20,
     )
     inst = rds.modify_db_instance(
@@ -383,7 +423,7 @@ def test_rds_create_instance_honors_preferred_maintenance_window(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=20,
         PreferredMaintenanceWindow="tue:03:00-tue:04:00",
     )
@@ -397,7 +437,7 @@ def test_rds_create_instance_default_preferred_maintenance_window(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=20,
     )
     resp = rds.describe_db_instances(DBInstanceIdentifier="rds-pmw-default-v2")
@@ -437,7 +477,7 @@ def test_rds_create_cluster_v2(rds):
     )
     cluster = resp["DBCluster"]
     assert cluster["DBClusterIdentifier"] == "rds-cc-v2"
-    assert cluster["Status"] == "available"
+    assert cluster["Status"] == "creating"
     assert cluster["Engine"] == "aurora-postgresql"
     assert "DBClusterArn" in cluster
 
@@ -459,7 +499,7 @@ def test_rds_snapshot_v2(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=10,
     )
     resp = rds.create_db_snapshot(
@@ -484,7 +524,7 @@ def test_rds_tags_v2(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=10,
         Tags=[{"Key": "env", "Value": "dev"}],
     )
@@ -714,6 +754,145 @@ def test_rds_create_subnet_group_rejects_invalid_subnets(rds, ec2, failure):
         "The requested subnet is invalid, or multiple subnets were requested that "
         "are not all in a common VPC."
     )
+
+
+_AURORA_MEMBER_ABSENT_LISTS = (
+    "EnabledCloudwatchLogsExports",
+    "ProcessorFeatures",
+    "ReadReplicaDBClusterIdentifiers",
+    "StatusInfos",
+)
+
+
+def test_rds_aurora_member_lifecycle_response_shapes(rds, ec2):
+    """As captured on AWS (us-east-1, Aurora MySQL): the cluster carries
+    ReadReplicaIdentifiers and DomainMemberships as empty lists; a member instance
+    reports the cluster's DB subnet group and VPC security groups, leaves out four
+    empty lists, CreateDBInstance has no Endpoint yet, and DeleteDBInstance (deleting) carries no CertificateDetails."""
+    suffix = uuid.uuid4().hex[:8]
+    vpc_id = ec2.create_vpc(CidrBlock="10.75.0.0/16")["Vpc"]["VpcId"]
+    subnets = [
+        ec2.create_subnet(VpcId=vpc_id, CidrBlock=f"10.75.{i}.0/24",
+                          AvailabilityZone=f"us-east-1{az}")["Subnet"]["SubnetId"]
+        for i, az in ((1, "a"), (2, "c"))
+    ]
+    sg_id = ec2.create_security_group(GroupName=f"shape-{suffix}", Description="shape",
+                                      VpcId=vpc_id)["GroupId"]
+    subnet_group = f"shape-sng-{suffix}"
+    rds.create_db_subnet_group(DBSubnetGroupName=subnet_group, DBSubnetGroupDescription="shape",
+                               SubnetIds=subnets)
+    cluster_id, instance_id = f"shape-cl-{suffix}", f"shape-in-{suffix}"
+    try:
+        responses = [rds.create_db_cluster(
+            DBClusterIdentifier=cluster_id, Engine="aurora-mysql", MasterUsername="admin",
+            MasterUserPassword="password123", DBSubnetGroupName=subnet_group,
+            VpcSecurityGroupIds=[sg_id],
+        )["DBCluster"]]
+        responses.append(rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0])
+        responses.append(rds.modify_db_cluster(DBClusterIdentifier=cluster_id, BackupRetentionPeriod=2,
+                                               ApplyImmediately=True)["DBCluster"])
+        for cluster in responses:
+            assert cluster["ReadReplicaIdentifiers"] == []
+            assert cluster["DomainMemberships"] == []
+
+        instances = [rds.create_db_instance(
+            DBInstanceIdentifier=instance_id, DBClusterIdentifier=cluster_id,
+            Engine="aurora-mysql", DBInstanceClass="db.r6g.large",
+        )["DBInstance"]]
+        assert "Endpoint" not in instances[0]
+        instances.append(rds.describe_db_instances(DBInstanceIdentifier=instance_id)["DBInstances"][0])
+        instances.append(rds.modify_db_instance(DBInstanceIdentifier=instance_id,
+                                                AutoMinorVersionUpgrade=False)["DBInstance"])
+        deleted = rds.delete_db_instance(DBInstanceIdentifier=instance_id, SkipFinalSnapshot=True)["DBInstance"]
+        instances.append(deleted)
+        for inst in instances:
+            for field in _AURORA_MEMBER_ABSENT_LISTS:
+                assert field not in inst, field
+            group = inst["DBSubnetGroup"]
+            assert group["DBSubnetGroupName"] == subnet_group
+            assert group["VpcId"] == vpc_id
+            assert sorted(sn["SubnetIdentifier"] for sn in group["Subnets"]) == sorted(subnets)
+            assert all(sn["SubnetStatus"] == "Active" and sn["SubnetAvailabilityZone"]["Name"]
+                       for sn in group["Subnets"])
+            assert inst["VpcSecurityGroups"] == [{"VpcSecurityGroupId": sg_id, "Status": "active"}]
+        assert deleted["DBInstanceStatus"] == "deleting"
+        assert "CertificateDetails" not in deleted
+    finally:
+        _delete_instance(rds, instance_id)
+        _delete_cluster(rds, cluster_id)
+
+
+def test_rds_instance_xml_aurora_member_create_response_has_no_endpoint():
+    """As captured on AWS: the CreateDBInstance response for an Aurora member (creating)
+    has no Endpoint yet. This holds when MiniStack already reports the member available
+    (no Docker). Describe calls and standalone instances keep their rendering."""
+    from ministack.services import rds as rds_service
+
+    base = {
+        "DBInstanceIdentifier": "unit", "DBInstanceClass": "db.r6g.large", "EngineVersion": "8.0",
+        "MasterUsername": "admin", "AllocatedStorage": 1, "DBInstanceArn": "arn",
+        "Endpoint": {"Address": "unit.example", "Port": 3306},
+    }
+    creating_member = {**base, "Engine": "aurora-mysql", "DBClusterIdentifier": "c",
+                       "DBInstanceStatus": "creating"}
+    assert "<Endpoint>" not in rds_service._instance_xml(creating_member, create_response=True)
+    assert "<Endpoint>" in rds_service._instance_xml(creating_member)
+    assert "<Endpoint>" not in rds_service._instance_xml(
+        {**creating_member, "DBInstanceStatus": "available"}, create_response=True)
+    standalone = {**base, "Engine": "mysql", "DBInstanceStatus": "creating"}
+    xml = rds_service._instance_xml(standalone, create_response=True)
+    assert "<Endpoint>" in xml
+    assert "<StatusInfos/>" in xml
+    assert "<ProcessorFeatures></ProcessorFeatures>" in xml
+def test_rds_create_db_cluster_rejects_missing_subnet_group(rds):
+    """As captured on AWS (us-east-1): CreateDBCluster with a DB subnet group that
+    does not exist answers 404 DBSubnetGroupNotFoundFault and creates nothing."""
+    cluster_id = f"missing-sng-{uuid.uuid4().hex[:8]}"
+    subnet_group = f"missing-sng-{uuid.uuid4().hex[:8]}"
+    with pytest.raises(ClientError) as exc:
+        rds.create_db_cluster(
+            DBClusterIdentifier=cluster_id,
+            Engine="aurora-mysql",
+            MasterUsername="admin",
+            MasterUserPassword="password123",
+            DBSubnetGroupName=subnet_group,
+        )
+    assert exc.value.response["Error"]["Code"] == "DBSubnetGroupNotFoundFault"
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+    assert exc.value.response["Error"]["Message"] == (
+        f"DB subnet group '{subnet_group}' does not exist."
+    )
+    with pytest.raises(ClientError) as described:
+        rds.describe_db_clusters(DBClusterIdentifier=cluster_id)
+    assert described.value.response["Error"]["Code"] == "DBClusterNotFoundFault"
+
+
+def test_rds_create_db_cluster_accepts_existing_subnet_group(rds, ec2):
+    vpc_id = ec2.create_vpc(CidrBlock="10.74.0.0/16")["Vpc"]["VpcId"]
+    subnets = [
+        ec2.create_subnet(VpcId=vpc_id, CidrBlock=f"10.74.{i}.0/24",
+                          AvailabilityZone=f"us-east-1{az}")["Subnet"]["SubnetId"]
+        for i, az in ((1, "a"), (2, "b"))
+    ]
+    subnet_group = f"present-sng-{uuid.uuid4().hex[:8]}"
+    rds.create_db_subnet_group(
+        DBSubnetGroupName=subnet_group,
+        DBSubnetGroupDescription="present",
+        SubnetIds=subnets,
+    )
+    cluster_id = f"present-sng-{uuid.uuid4().hex[:8]}"
+    try:
+        cluster = rds.create_db_cluster(
+            DBClusterIdentifier=cluster_id,
+            Engine="aurora-mysql",
+            MasterUsername="admin",
+            MasterUserPassword="password123",
+            DBSubnetGroupName=subnet_group,
+        )["DBCluster"]
+        assert cluster["DBSubnetGroup"] == subnet_group
+    finally:
+        _delete_cluster(rds, cluster_id)
+        rds.delete_db_subnet_group(DBSubnetGroupName=subnet_group)
 
 
 def test_rds_modify_subnet_group(rds, ec2):
@@ -1062,7 +1241,7 @@ def test_rds_global_cluster_with_source(rds):
         # Remove the member, then delete
         rds.remove_from_global_cluster(
             GlobalClusterIdentifier="test-global-src",
-            DbClusterIdentifier="gc-source-cluster",
+            DbClusterIdentifier=source["DBClusterArn"],
         )
         resp2 = rds.describe_global_clusters(GlobalClusterIdentifier="test-global-src")
         assert len(resp2["GlobalClusters"][0]["GlobalClusterMembers"]) == 0
@@ -1073,12 +1252,12 @@ def test_rds_global_cluster_with_source(rds):
 
 def test_rds_global_cluster_delete_with_members_fails(rds):
     """DeleteGlobalCluster fails when writer members still attached."""
-    rds.create_db_cluster(
+    member_arn = rds.create_db_cluster(
         DBClusterIdentifier="gc-member-cluster",
         Engine="aurora-postgresql",
         MasterUsername="admin",
         MasterUserPassword="password123",
-    )
+    )["DBCluster"]["DBClusterArn"]
     rds.create_global_cluster(
         GlobalClusterIdentifier="test-global-members",
         SourceDBClusterIdentifier="gc-member-cluster",
@@ -1090,7 +1269,7 @@ def test_rds_global_cluster_delete_with_members_fails(rds):
     finally:
         rds.remove_from_global_cluster(
             GlobalClusterIdentifier="test-global-members",
-            DbClusterIdentifier="gc-member-cluster",
+            DbClusterIdentifier=member_arn,
         )
         rds.delete_global_cluster(GlobalClusterIdentifier="test-global-members")
         rds.delete_db_cluster(DBClusterIdentifier="gc-member-cluster", SkipFinalSnapshot=True)
@@ -1252,6 +1431,22 @@ def test_rds_default_cluster_parameter_groups_exist_for_aurora_families(rds):
     with pytest.raises(ClientError) as exc:
         rds.describe_db_cluster_parameter_groups(DBClusterParameterGroupName="default.not-a-family")
     assert exc.value.response["Error"]["Code"] == "DBParameterGroupNotFound"
+
+def test_rds_default_aurora_db_parameter_group_parameters_readable(rds):
+    """As captured on AWS (us-east-1): DescribeDBParameters on the default DB
+    parameter group of an Aurora family, here default.aurora-mysql8.0, with
+    Source=user answers an empty list. Nobody can modify a default group."""
+    response = rds.describe_db_parameters(
+        DBParameterGroupName="default.aurora-mysql8.0", Source="user", MaxRecords=100,
+    )
+    assert response["Parameters"] == []
+    with pytest.raises(ClientError) as exc:
+        rds.describe_db_parameters(DBParameterGroupName="default.not-a-family")
+    assert exc.value.response["Error"]["Code"] == "DBParameterGroupNotFound"
+    # The group is answered, not stored: listings stay as before.
+    names = {g["DBParameterGroupName"] for g in rds.describe_db_parameter_groups()["DBParameterGroups"]}
+    assert "default.aurora-mysql8.0" not in names
+
 
 def _settled_cluster(client, cid):
     """Describe a cluster until its major upgrade has finished (it takes two describes)."""
@@ -1651,6 +1846,105 @@ def test_rds_describe_aurora_postgresql_engine_version_status(rds):
     assert all(version["Status"] == "available" for version in default_versions)
 
 
+@pytest.mark.parametrize(
+    "engine, default_version, family, major",
+    [
+        ("postgres", "18.3", "postgres18", "18"),
+        ("mysql", "8.4.11", "mysql8.4", "8.4"),
+        ("mariadb", "11.8.9", "mariadb11.8", "11.8"),
+        ("aurora-mysql", "8.0.mysql_aurora.3.10.3", "aurora-mysql8.0", "8.0"),
+        ("aurora-postgresql", "17.9", "aurora-postgresql17", "17"),
+    ],
+)
+def test_rds_describe_engine_versions_default_and_families(
+    rds, engine, default_version, family, major
+):
+    """As on AWS: the family is the engine name plus the major version, and
+    MajorEngineVersion is that major version."""
+    versions = rds.describe_db_engine_versions(Engine=engine, MaxRecords=100)["DBEngineVersions"]
+    assert versions
+    assert all(
+        v["DBParameterGroupFamily"] == f"{engine}{v['MajorEngineVersion']}" for v in versions
+    )
+
+    default = rds.describe_db_engine_versions(Engine=engine, DefaultOnly=True)["DBEngineVersions"]
+    assert [(v["EngineVersion"], v["DBParameterGroupFamily"], v["MajorEngineVersion"])
+            for v in default] == [(default_version, family, major)]
+
+
+def _engine_version(rds, engine, version):
+    versions = rds.describe_db_engine_versions(
+        Engine=engine, EngineVersion=version
+    )["DBEngineVersions"]
+    assert len(versions) == 1, versions
+    return versions[0]
+
+
+def test_rds_describe_engine_versions_aurora_capability_fields(rds):
+    all_cas = ["rds-ca-ecc384-g1", "rds-ca-rsa4096-g1", "rds-ca-rsa2048-g1"]
+    v = _engine_version(rds, "aurora-mysql", "8.0.mysql_aurora.3.10.3")
+    assert v["SupportedEngineModes"] == ["provisioned"]
+    assert v["ServerlessV2FeaturesSupport"] == {"MinCapacity": 0.0, "MaxCapacity": 256.0}
+    assert v["ExportableLogTypes"] == [
+        "audit", "error", "general", "iam-db-auth-error", "instance", "slowquery",
+    ]
+    assert v["SupportedCACertificateIdentifiers"] == all_cas
+    assert v["SupportsLogExportsToCloudwatchLogs"] is True
+    assert v["SupportsReadReplica"] is False
+    assert v["SupportsGlobalDatabases"] is True
+
+    v = _engine_version(rds, "aurora-mysql", "5.7.mysql_aurora.2.12.6")
+    assert "ServerlessV2FeaturesSupport" not in v
+    assert "instance" not in v["ExportableLogTypes"]
+
+    v = _engine_version(rds, "aurora-mysql", "8.0.mysql_aurora.3.14.0")
+    assert v["ServerlessV2FeaturesSupport"] == {"MinCapacity": 0.0, "MaxCapacity": 384.0}
+
+    v = _engine_version(rds, "aurora-postgresql", "13.9")
+    assert v["ServerlessV2FeaturesSupport"] == {"MinCapacity": 0.5, "MaxCapacity": 128.0}
+    assert v["ExportableLogTypes"] == ["iam-db-auth-error", "instance", "postgresql"]
+
+    v = _engine_version(rds, "aurora-postgresql", "12.22")
+    assert "ServerlessV2FeaturesSupport" not in v
+
+
+def test_rds_describe_engine_versions_non_aurora_capability_fields(rds):
+    v = _engine_version(rds, "postgres", "16.15")
+    assert v["DBParameterGroupFamily"] == "postgres16"
+    assert "SupportedEngineModes" not in v
+    assert "ServerlessV2FeaturesSupport" not in v
+    assert v["ExportableLogTypes"] == ["iam-db-auth-error", "postgresql", "upgrade"]
+    assert v["SupportedCACertificateIdentifiers"] == [
+        "rds-ca-ecc384-g1", "rds-ca-rsa4096-g1", "rds-ca-rsa2048-g1",
+    ]
+    assert v["SupportsLogExportsToCloudwatchLogs"] is True
+    assert v["SupportsReadReplica"] is True
+    assert v["SupportsGlobalDatabases"] is False
+
+    v = _engine_version(rds, "mysql", "5.7.44-rds.20260902")
+    assert v["SupportedCACertificateIdentifiers"] == ["rds-ca-rsa4096-g1", "rds-ca-rsa2048-g1"]
+    assert v["ExportableLogTypes"] == ["audit", "error", "general", "iam-db-auth-error", "slowquery"]
+
+
+def test_rds_describe_engine_versions_rejects_unrecognized_engine(rds):
+    with pytest.raises(ClientError) as exc:
+        rds.describe_db_engine_versions(Engine="no-such-engine", MaxRecords=20)
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+    assert exc.value.response["Error"]["Message"] == "Unrecognized engine name: no-such-engine"
+
+    # A real RDS engine without a MiniStack catalog is not rejected.
+    rds.describe_db_engine_versions(Engine="oracle-ee")
+
+
+def test_rds_describe_engine_versions_max_records_range(rds):
+    with pytest.raises(ClientError) as exc:
+        rds.describe_db_engine_versions(Engine="mysql", MaxRecords=1000)
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+    assert exc.value.response["Error"]["Message"] == (
+        "Invalid value 1000 for MaxRecords. Must be between 20 and 100"
+    )
+
+
 def test_rds_aurora_mysql_create_rejects_unsupported_explicit_engine_version(rds):
     with pytest.raises(ClientError) as cluster_exc:
         rds.create_db_cluster(
@@ -1955,16 +2249,15 @@ def test_rds_modify_global_cluster_applies_version_to_members(rds):
         Engine="aurora-postgresql",
         EngineVersion="16.8",
     )
-    member_created = False
+    member_arn = None
     try:
-        rds.create_db_cluster(
+        member_arn = rds.create_db_cluster(
             DBClusterIdentifier=member_id,
             Engine="aurora-postgresql",
             GlobalClusterIdentifier=global_id,
             MasterUsername="admin",
             MasterUserPassword="password123",
-        )
-        member_created = True
+        )["DBCluster"]["DBClusterArn"]
 
         gc = rds.modify_global_cluster(
             GlobalClusterIdentifier=global_id,
@@ -1996,10 +2289,10 @@ def test_rds_modify_global_cluster_applies_version_to_members(rds):
         )["DBCluster"]
         assert modified["EngineVersion"] == "16.10"
     finally:
-        if member_created:
+        if member_arn:
             rds.remove_from_global_cluster(
                 GlobalClusterIdentifier=global_id,
-                DbClusterIdentifier=member_id,
+                DbClusterIdentifier=member_arn,
             )
             rds.delete_db_cluster(
                 DBClusterIdentifier=member_id, SkipFinalSnapshot=True
@@ -2243,7 +2536,7 @@ def test_rds_handle_request_describe_with_json_body():
         "DBInstanceClass": ["db.t3.micro"],
         "Engine": ["postgres"],
         "MasterUsername": ["admin"],
-        "MasterUserPassword": ["pw"],
+        "MasterUserPassword": ["password"],
         "AllocatedStorage": ["20"],
     })
 
@@ -2953,6 +3246,117 @@ def test_rds_last_member_delete_wins_after_readiness_epoch_check(monkeypatch):
         assert container.status == "exited"
     finally:
         release_grant.set()
+        m._instances.clear()
+        m._clusters.clear()
+
+
+def test_rds_concurrent_cluster_instance_creates_start_one_shared_container(monkeypatch):
+    """Two concurrent CreateDBInstance calls into one new cluster start its container once; neither is `failed`."""
+    import threading
+
+    from ministack.services import rds as m
+
+    second_run = threading.Event()
+    cluster_runs = []
+    restarts = []
+
+    class FakeContainer:
+        id = "concurrent-create-shared-container"
+        attrs = {"NetworkSettings": {"Networks": {}}}
+        status = "running"
+
+        def reload(self):
+            pass
+
+        def start(self):
+            restarts.append(self.id)
+
+    container = FakeContainer()
+
+    class FakeContainers:
+        def run(self, **kwargs):
+            if kwargs.get("name") != m._rds_cluster_docker_name("concurrent-create-cluster"):
+                return container
+            cluster_runs.append(kwargs["name"])
+            if len(cluster_runs) > 1:
+                second_run.set()
+                raise Exception(
+                    '409 Client Error: Conflict ("The container name "/%s" is already in use")'
+                    % kwargs["name"],
+                )
+            # Let an unserialised second create reach Docker too.
+            second_run.wait(timeout=0.5)
+            return container
+
+        def get(self, identifier):
+            if identifier == container.id:
+                return container
+            raise Exception("not found")
+
+    class FakeDocker:
+        def __init__(self):
+            self.containers = FakeContainers()
+
+    monkeypatch.setattr(m, "_get_docker", lambda: FakeDocker())
+    monkeypatch.setattr(m, "_get_ministack_network", lambda _client: None)
+    monkeypatch.setattr(m, "_next_port", lambda: 16030)
+    monkeypatch.setattr(m, "_is_host_port_free", lambda _port: True)
+    monkeypatch.setattr(m, "_wait_for_database_ready", lambda *_args, **_kwargs: True)
+
+    register = m._register_instance_in_cluster
+
+    def _slow_register(instance):
+        # Widen the start-to-registration gap a second create could restart in.
+        time.sleep(0.2)
+        register(instance)
+
+    monkeypatch.setattr(m, "_register_instance_in_cluster", _slow_register)
+
+    m._instances.clear()
+    m._clusters.clear()
+    try:
+        m._create_db_cluster({
+            "DBClusterIdentifier": "concurrent-create-cluster",
+            "Engine": "aurora-postgresql",
+            "MasterUsername": "postgres",
+            "MasterUserPassword": "password123",
+        })
+        ids = ["concurrent-create-0", "concurrent-create-1"]
+        barrier = threading.Barrier(len(ids))
+        statuses = {}
+
+        def _create(db_id):
+            barrier.wait()
+            m._create_db_instance({
+                "DBInstanceIdentifier": db_id,
+                "DBClusterIdentifier": "concurrent-create-cluster",
+                "DBInstanceClass": "db.r6g.large",
+                "Engine": "aurora-postgresql",
+            })
+            statuses[db_id] = m._instances[db_id]["DBInstanceStatus"]
+
+        threads = [threading.Thread(target=_create, args=(i,)) for i in ids]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        assert len(cluster_runs) == 1
+        assert restarts == []
+        assert sorted(statuses) == ids
+        assert "failed" not in statuses.values(), statuses
+        members = {
+            mbr["DBInstanceIdentifier"]
+            for mbr in m._clusters["concurrent-create-cluster"]["DBClusterMembers"]
+        }
+        assert members == set(ids)
+        writers = [
+            mbr["DBInstanceIdentifier"]
+            for mbr in m._clusters["concurrent-create-cluster"]["DBClusterMembers"]
+            if mbr["IsClusterWriter"]
+        ]
+        assert len(writers) == 1, writers
+    finally:
         m._instances.clear()
         m._clusters.clear()
 
@@ -4891,7 +5295,7 @@ def test_rds_create_db_instance_returns_before_container_is_ready(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="secret",
+        MasterUserPassword="password",
         AllocatedStorage=20,
     )
     elapsed = time.time() - t0
@@ -5071,7 +5475,7 @@ def test_rds_create_read_replica(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass123",
+        MasterUserPassword="password123",
         AllocatedStorage=20,
     )
     try:
@@ -5144,7 +5548,7 @@ def test_rds_reboot_db_instance(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=10,
     )
     try:
@@ -5319,6 +5723,107 @@ def test_rds_reboot_does_not_resurrect_a_replaced_instance(monkeypatch, reboot_i
     assert reboot_instance["DBInstanceStatus"] == "rebooting"
 
 
+def test_rds_reboot_authenticates_cluster_member_with_rotated_password(monkeypatch, reboot_instance):
+    """A member keeps its attach-time password copy; ModifyDBCluster rotates only the cluster's."""
+    cluster = {"DBClusterIdentifier": "reboot-cluster", "MasterUsername": "admin", "_MasterUserPassword": "rotated"}
+    reboot_instance.update({"_shared_cluster_id": "reboot-cluster", "_MasterUserPassword": "stale"})
+    seen = []
+
+    def ready(host, port, engine, user, password, db_name, alive):
+        seen.append((user, password))
+        return True
+
+    container = types.SimpleNamespace(stop=lambda **kw: None, start=lambda: None, reload=lambda: None, status="running")
+    monkeypatch.setattr(_imm_rds, "_get_docker",
+                        lambda: types.SimpleNamespace(containers=types.SimpleNamespace(get=lambda ident: container)))
+    monkeypatch.setattr(_imm_rds, "_wait_for_database_ready", ready)
+    monkeypatch.setattr(_imm_rds, "_end_mysql_global_instance_mutation", lambda cluster: None)
+    monkeypatch.setattr(_imm_rds, "_apply_deferred_global_writer_alias", lambda cluster: None)
+
+    reboot_instance["DBInstanceStatus"] = "rebooting"
+    _imm_rds._finish_instance_reboot(reboot_instance, cluster)
+    assert seen == [("admin", "rotated")]
+    assert reboot_instance["DBInstanceStatus"] == "available"
+
+    # A rotation parked while compute was down has not reached the database yet.
+    cluster["_pending_master_password_rotation"] = {"old_password": "previous"}
+    reboot_instance["DBInstanceStatus"] = "rebooting"
+    _imm_rds._finish_instance_reboot(reboot_instance, cluster)
+    assert seen[-1] == ("admin", "previous")
+
+
+def test_rds_reboot_keeps_cluster_status_when_another_cluster_loses_a_member(monkeypatch, reboot_instance):
+    """Deleting another cluster's instance mid-reboot must not leave this cluster ``creating``."""
+    cluster = {"DBClusterIdentifier": "reboot-cluster", "Status": "available", "MasterUsername": "admin",
+               "DBClusterMembers": [{"DBInstanceIdentifier": reboot_instance["DBInstanceIdentifier"]}]}
+    other = {"DBClusterIdentifier": "other-cluster", "Status": "available",
+             "DBClusterMembers": [{"DBInstanceIdentifier": "other-instance"}]}
+    monkeypatch.setitem(_imm_rds._clusters, "reboot-cluster", cluster)
+    monkeypatch.setitem(_imm_rds._clusters, "other-cluster", other)
+    reboot_instance["_shared_cluster_id"] = "reboot-cluster"
+
+    container = types.SimpleNamespace(stop=lambda **kw: None, start=lambda: None, reload=lambda: None, status="running")
+    monkeypatch.setattr(_imm_rds, "_get_docker",
+                        lambda: types.SimpleNamespace(containers=types.SimpleNamespace(get=lambda ident: container)))
+    monkeypatch.setattr(_imm_rds, "_end_mysql_global_instance_mutation", lambda cluster: None)
+    monkeypatch.setattr(_imm_rds, "_apply_deferred_global_writer_alias", lambda cluster: None)
+
+    def ready(host, port, engine, user, password, db_name, alive):
+        _imm_rds._unregister_instance_from_clusters("other-instance")
+        assert cluster["Status"] == "available"
+        cluster["Status"] = "creating"  # any other refresh while the member is rebooting
+        return True
+
+    monkeypatch.setattr(_imm_rds, "_wait_for_database_ready", ready)
+    reboot_instance["DBInstanceStatus"] = "rebooting"
+    _imm_rds._finish_instance_reboot(reboot_instance, cluster)
+    assert reboot_instance["DBInstanceStatus"] == "available"
+    assert cluster["Status"] == "available"
+    assert other["DBClusterMembers"] == []
+
+
+def test_rds_reboot_follows_container_to_its_new_address(monkeypatch, reboot_instance):
+    """Docker may give a restarted container a new IP; readiness and endpoints must follow it."""
+    cluster = {"DBClusterIdentifier": "reboot-cluster", "MasterUsername": "admin", "_MasterUserPassword": "pw",
+               "_shared_internal_address": "10.0.0.7", "_shared_internal_port": 3306,
+               "_shared_endpoint": {"Address": "10.0.0.7", "Port": 3306}}
+    reboot_instance.update({"_shared_cluster_id": "reboot-cluster", "_internal_address": "10.0.0.7",
+                            "_internal_port": 3306, "Endpoint": {"Address": "10.0.0.7", "Port": 3306}})
+    sibling = {"DBInstanceIdentifier": "reboot-sibling", "_docker_container_id": "owned",
+               "_internal_address": "10.0.0.7", "Endpoint": {"Address": "10.0.0.7", "Port": 3306}}
+    monkeypatch.setitem(_imm_rds._instances, "reboot-sibling", sibling)
+    # Another cluster's container that restarted at the same time and took the
+    # old address keeps it.
+    neighbour = {"DBInstanceIdentifier": "reboot-neighbour", "_docker_container_id": "other",
+                 "_internal_address": "10.0.0.7", "Endpoint": {"Address": "10.0.0.7", "Port": 3306}}
+    monkeypatch.setitem(_imm_rds._instances, "reboot-neighbour", neighbour)
+    monkeypatch.setattr(_imm_rds, "_ministack_network", "ms-net")
+    seen = []
+
+    def ready(host, port, engine, user, password, db_name, alive):
+        seen.append((host, port))
+        return True
+
+    container = types.SimpleNamespace(stop=lambda **kw: None, start=lambda: None, reload=lambda: None, status="running",
+                                      attrs={"NetworkSettings": {"Networks": {"ms-net": {"IPAddress": "10.0.0.4"}}}})
+    monkeypatch.setattr(_imm_rds, "_get_docker",
+                        lambda: types.SimpleNamespace(containers=types.SimpleNamespace(get=lambda ident: container)))
+    monkeypatch.setattr(_imm_rds, "_wait_for_database_ready", ready)
+    monkeypatch.setattr(_imm_rds, "_end_mysql_global_instance_mutation", lambda cluster: None)
+    monkeypatch.setattr(_imm_rds, "_apply_deferred_global_writer_alias", lambda cluster: None)
+
+    reboot_instance["DBInstanceStatus"] = "rebooting"
+    _imm_rds._finish_instance_reboot(reboot_instance, cluster)
+    assert seen == [("10.0.0.4", 3306)]
+    assert reboot_instance["DBInstanceStatus"] == "available"
+    assert reboot_instance["Endpoint"]["Address"] == "10.0.0.4"
+    assert sibling["_internal_address"] == "10.0.0.4" and sibling["Endpoint"]["Address"] == "10.0.0.4"
+    assert neighbour["_internal_address"] == "10.0.0.7" and neighbour["Endpoint"]["Address"] == "10.0.0.7"
+    assert cluster["_shared_internal_address"] == "10.0.0.4"
+    assert cluster["_shared_endpoint"]["Address"] == "10.0.0.4"
+    assert cluster["Endpoint"] == "10.0.0.4"
+
+
 @pytest.fixture
 def clean_rds_events():
     saved = dict(_imm_rds._events.items())
@@ -5424,7 +5929,7 @@ def test_rds_restore_from_snapshot(rds):
         DBInstanceClass="db.t3.micro",
         Engine="postgres",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=20,
         DBName="srcdb",
     )
@@ -5493,7 +5998,7 @@ def test_rds_start_db_instance(rds):
         DBInstanceClass="db.t3.micro",
         Engine="mysql",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=10,
     )
     try:
@@ -5526,7 +6031,7 @@ def test_rds_stop_db_instance(rds):
         DBInstanceClass="db.t3.micro",
         Engine="mysql",
         MasterUsername="admin",
-        MasterUserPassword="pass",
+        MasterUserPassword="password",
         AllocatedStorage=10,
     )
     try:
@@ -5635,7 +6140,12 @@ def test_rds_enable_http_endpoint_not_found(rds):
         rds.enable_http_endpoint(
             ResourceArn="arn:aws:rds:us-east-1:123456789012:cluster:no-such-cluster"
         )
-    assert exc.value.response["Error"]["Code"] == "DBClusterNotFoundFault"
+    # As captured on AWS.
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundFault"
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+    assert exc.value.response["Error"]["Message"] == (
+        "The DB cluster arn:aws:rds:us-east-1:123456789012:cluster:no-such-cluster wasn't found."
+    )
 
 
 def test_rds_disable_http_endpoint(rds):
@@ -5829,7 +6339,8 @@ def test_rds_describe_postgres_18_engine_version(rds):
     versions = resp["DBEngineVersions"]
     assert len(versions) == 1
     assert versions[0]["EngineVersion"] == "18.3"
-    assert versions[0]["DBParameterGroupFamily"] == "18"
+    assert versions[0]["DBParameterGroupFamily"] == "postgres18"
+    assert versions[0]["MajorEngineVersion"] == "18"
 
 
 def test_rds_create_db_instance_postgres_18(rds):
@@ -7574,6 +8085,9 @@ def _delete_instance(client, instance_id):
 
 def _remove_global_member(client, global_id, cluster_id):
     try:
+        if not cluster_id.startswith("arn:"):
+            cluster_id = client.describe_db_clusters(
+                DBClusterIdentifier=cluster_id)["DBClusters"][0]["DBClusterArn"]
         client.remove_from_global_cluster(
             GlobalClusterIdentifier=global_id,
             DbClusterIdentifier=cluster_id,
@@ -7725,7 +8239,7 @@ def test_rds_regional_cluster_apis_reject_foreign_region_arns():
                 DBInstanceClass="db.t3.micro",
                 Engine="aurora-mysql",
             )
-        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["Error"]["Code"] == "DBClusterNotFoundFault"
 
         with pytest.raises(ClientError) as exc:
             east.create_global_cluster(
@@ -7754,7 +8268,7 @@ def test_rds_instances_are_region_scoped():
             DBInstanceClass="db.t3.micro",
             Engine="postgres",
             MasterUsername="admin",
-            MasterUserPassword="pass",
+            MasterUserPassword="password",
             AllocatedStorage=10,
         )
         west.create_db_instance(
@@ -7762,7 +8276,7 @@ def test_rds_instances_are_region_scoped():
             DBInstanceClass="db.t3.small",
             Engine="postgres",
             MasterUsername="admin",
-            MasterUserPassword="pass",
+            MasterUserPassword="password",
             AllocatedStorage=20,
         )
 
@@ -7790,7 +8304,7 @@ def test_rds_regional_instance_apis_reject_foreign_region_arns():
             DBInstanceClass="db.t3.micro",
             Engine="postgres",
             MasterUsername="admin",
-            MasterUserPassword="pass",
+            MasterUserPassword="password",
             AllocatedStorage=10,
         )["DBInstance"]
         instance_arn = instance["DBInstanceArn"]
@@ -8199,8 +8713,14 @@ def test_failover_global_cluster_allows_data_loss_promotes_target():
                 AllowDataLoss=True,
                 Switchover=True,
             )
-        assert exc.value.response["Error"]["Code"] == "InvalidParameterCombination"
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["Error"]["Message"] == (
+            "Parameter combination isn't valid. For a global switchover, specify "
+            "Switchover. For a global failover, specify AllowDataLoss."
+        )
 
+        # As captured on AWS (us-east-1): a flag set to false counts as absent, so
+        # this is a plain switchover and not the parameter-combination error.
         with pytest.raises(ClientError) as exc:
             east.failover_global_cluster(
                 GlobalClusterIdentifier=global_id,
@@ -8208,7 +8728,7 @@ def test_failover_global_cluster_allows_data_loss_promotes_target():
                 AllowDataLoss=False,
                 Switchover=True,
             )
-        assert exc.value.response["Error"]["Code"] == "InvalidParameterCombination"
+        assert exc.value.response["Error"]["Code"] != "InvalidParameterValue"
     finally:
         _cleanup_two_member_global(east, global_id, primary_arn, secondary_arn)
         _delete_cluster(west, secondary_id)
@@ -8223,6 +8743,182 @@ def test_failover_global_cluster_missing_global_validated_before_parameter_combo
             TargetDbClusterIdentifier="arn:aws:rds:us-east-1:000000000000:cluster:missing-secondary",
             AllowDataLoss=True,
             Switchover=True,
+        )
+    assert exc.value.response["Error"]["Code"] == "GlobalClusterNotFoundFault"
+
+
+def test_failover_global_cluster_parameter_combo_checked_before_target():
+    """As captured on AWS (us-east-1): an existing, empty global cluster and a
+    target that does not exist answer InvalidParameterValue for the parameter
+    combination, not a not-found fault for the target."""
+    east = _regional_rds("us-east-1")
+    global_id = f"failover-combo-{uuid.uuid4().hex[:8]}"
+    east.create_global_cluster(GlobalClusterIdentifier=global_id, Engine="aurora-mysql")
+    try:
+        with pytest.raises(ClientError) as exc:
+            east.failover_global_cluster(
+                GlobalClusterIdentifier=global_id,
+                TargetDbClusterIdentifier=(
+                    f"arn:aws:rds:us-east-1:000000000000:cluster:{global_id}-missing-cluster"
+                ),
+                AllowDataLoss=True,
+                Switchover=True,
+            )
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert exc.value.response["Error"]["Message"] == (
+            "Parameter combination isn't valid. For a global switchover, specify "
+            "Switchover. For a global failover, specify AllowDataLoss."
+        )
+    finally:
+        _delete_global_cluster(east, global_id)
+
+
+@pytest.mark.parametrize("allow_data_loss, switchover", [(False, True), (True, False)],
+                         ids=["switchover", "failover"])
+def test_failover_global_cluster_flag_set_false_counts_as_absent(allow_data_loss, switchover):
+    """As captured on AWS (us-east-1): with one flag true and the other explicitly
+    false, the call is a plain switchover or failover, so a target that does not
+    exist answers 404 DBClusterNotFoundFault, not the parameter-combination error."""
+    east = _regional_rds("us-east-1")
+    global_id = f"failover-flag-{uuid.uuid4().hex[:8]}"
+    east.create_global_cluster(GlobalClusterIdentifier=global_id, Engine="aurora-mysql")
+    try:
+        with pytest.raises(ClientError) as exc:
+            east.failover_global_cluster(
+                GlobalClusterIdentifier=global_id,
+                TargetDbClusterIdentifier=f"arn:aws:rds:us-east-1:000000000000:cluster:{global_id}-missing",
+                AllowDataLoss=allow_data_loss,
+                Switchover=switchover,
+            )
+        assert exc.value.response["Error"]["Code"] == "DBClusterNotFoundFault"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+    finally:
+        _delete_global_cluster(east, global_id)
+
+
+def test_remove_from_global_cluster_missing_member_arn_is_invalid_parameter():
+    """As captured on AWS (us-east-1): RemoveFromGlobalCluster with a well-formed
+    ARN of a cluster that does not exist, against an existing global cluster,
+    answers 400 InvalidParameterValue. The global cluster is unchanged."""
+    east = _regional_rds("us-east-1")
+    global_id = f"remove-missing-{uuid.uuid4().hex[:8]}"
+    east.create_global_cluster(GlobalClusterIdentifier=global_id, Engine="aurora-mysql")
+    missing_arn = f"arn:aws:rds:us-east-1:000000000000:cluster:{global_id}-missing-cluster"
+    try:
+        with pytest.raises(ClientError) as exc:
+            east.remove_from_global_cluster(
+                GlobalClusterIdentifier=global_id,
+                DbClusterIdentifier=missing_arn,
+            )
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert exc.value.response["Error"]["Message"] == (
+            f"Cluster {missing_arn} is not found in global cluster {global_id}"
+        )
+        described = east.describe_global_clusters(GlobalClusterIdentifier=global_id)
+        assert described["GlobalClusters"][0]["GlobalClusterMembers"] == []
+    finally:
+        _delete_global_cluster(east, global_id)
+
+
+def test_remove_from_global_cluster_missing_member_arn_in_another_region_is_invalid_parameter():
+    """As captured on AWS (us-east-2): the ARN of a cluster that does not exist in another
+    region answers the same 400 InvalidParameterValue as one in the request's region."""
+    east = _regional_rds("us-east-1")
+    global_id = f"remove-missing-far-{uuid.uuid4().hex[:8]}"
+    east.create_global_cluster(GlobalClusterIdentifier=global_id, Engine="aurora-mysql")
+    missing_arn = f"arn:aws:rds:us-west-2:000000000000:cluster:{global_id}-missing-cluster"
+    try:
+        with pytest.raises(ClientError) as exc:
+            east.remove_from_global_cluster(
+                GlobalClusterIdentifier=global_id,
+                DbClusterIdentifier=missing_arn,
+            )
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert exc.value.response["Error"]["Message"] == (
+            f"Cluster {missing_arn} is not found in global cluster {global_id}"
+        )
+    finally:
+        _delete_global_cluster(east, global_id)
+
+
+@pytest.mark.parametrize("global_exists", [False, True], ids=["missing-global", "existing-global"])
+def test_remove_from_global_cluster_rejects_overlong_member_identifier(global_exists):
+    """As captured on AWS (us-east-1): a member ARN whose cluster identifier is
+    longer than 63 characters answers 400 InvalidParameterValue, checked before
+    the global cluster is looked up."""
+    east = _regional_rds("us-east-1")
+    global_id = f"remove-long-{uuid.uuid4().hex[:8]}"
+    if global_exists:
+        east.create_global_cluster(GlobalClusterIdentifier=global_id, Engine="aurora-mysql")
+    member_arn = f"arn:aws:rds:us-east-1:000000000000:cluster:{'m' * 64}"
+    try:
+        with pytest.raises(ClientError) as exc:
+            east.remove_from_global_cluster(
+                GlobalClusterIdentifier=global_id,
+                DbClusterIdentifier=member_arn,
+            )
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert exc.value.response["Error"]["Message"] == (
+            f"Invalid database cluster identifier:  {member_arn}"
+        )
+    finally:
+        if global_exists:
+            _delete_global_cluster(east, global_id)
+
+
+@pytest.mark.parametrize("global_exists", [False, True], ids=["missing-global", "existing-global"])
+def test_remove_from_global_cluster_rejects_bare_name_member(global_exists):
+    """As captured on AWS (us-east-1): a member that is not an ARN answers 400
+    InvalidParameterValue "Malformed db cluster arn <name>", checked before the
+    global cluster is looked up. With an existing global, the named member stays."""
+    east = _regional_rds("us-east-1")
+    suffix = uuid.uuid4().hex[:8]
+    global_id = f"remove-bare-{suffix}"
+    member_id = f"remove-bare-member-{suffix}"
+    if global_exists:
+        east.create_db_cluster(
+            DBClusterIdentifier=member_id,
+            Engine="aurora-mysql",
+            MasterUsername="admin",
+            MasterUserPassword="password123",
+        )
+        east.create_global_cluster(
+            GlobalClusterIdentifier=global_id, SourceDBClusterIdentifier=member_id,
+        )
+    try:
+        with pytest.raises(ClientError) as exc:
+            east.remove_from_global_cluster(
+                GlobalClusterIdentifier=global_id,
+                DbClusterIdentifier=member_id,
+            )
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert exc.value.response["Error"]["Message"] == f"Malformed db cluster arn {member_id}"
+        if global_exists:
+            members = east.describe_global_clusters(
+                GlobalClusterIdentifier=global_id
+            )["GlobalClusters"][0]["GlobalClusterMembers"]
+            assert [m["DBClusterArn"].rsplit(":", 1)[1] for m in members] == [member_id]
+    finally:
+        if global_exists:
+            arn = east.describe_db_clusters(
+                DBClusterIdentifier=member_id
+            )["DBClusters"][0]["DBClusterArn"]
+            east.remove_from_global_cluster(GlobalClusterIdentifier=global_id, DbClusterIdentifier=arn)
+            _delete_global_cluster(east, global_id)
+            east.delete_db_cluster(DBClusterIdentifier=member_id, SkipFinalSnapshot=True)
+
+
+def test_remove_from_global_cluster_63_character_member_identifier_reaches_lookup():
+    east = _regional_rds("us-east-1")
+    with pytest.raises(ClientError) as exc:
+        east.remove_from_global_cluster(
+            GlobalClusterIdentifier=f"remove-long-{uuid.uuid4().hex[:8]}",
+            DbClusterIdentifier=f"arn:aws:rds:us-east-1:000000000000:cluster:{'m' * 63}",
         )
     assert exc.value.response["Error"]["Code"] == "GlobalClusterNotFoundFault"
 
@@ -8351,7 +9047,7 @@ def test_rds_same_region_arn_lookup_requires_stored_resource_arn_match():
             DBInstanceClass="db.t3.micro",
             Engine="postgres",
             MasterUsername="admin",
-            MasterUserPassword="pass",
+            MasterUserPassword="password",
             AllocatedStorage=10,
         )["DBInstance"]
 
@@ -8382,7 +9078,7 @@ def test_rds_db_snapshot_filter_by_instance_arn_survives_source_deletion():
             DBInstanceClass="db.t3.micro",
             Engine="postgres",
             MasterUsername="admin",
-            MasterUserPassword="pass",
+            MasterUserPassword="password",
             AllocatedStorage=10,
         )["DBInstance"]
         east.create_db_snapshot(
@@ -8403,7 +9099,26 @@ def test_rds_db_snapshot_filter_by_instance_arn_survives_source_deletion():
         _delete_instance(east, instance_id)
 
 
-def test_rds_create_instance_with_cluster_arn_stores_canonical_cluster_id():
+def _assert_create_instance_cluster_not_found(client, instance_id, cluster_value):
+    # AWS answer captured in us-east-2 (ministackorg/ministack#2633).
+    with pytest.raises(ClientError) as exc:
+        client.create_db_instance(
+            DBInstanceIdentifier=instance_id,
+            DBClusterIdentifier=cluster_value,
+            DBInstanceClass="db.t3.micro",
+            Engine="aurora-mysql",
+        )
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+    assert exc.value.response["Error"]["Code"] == "DBClusterNotFoundFault"
+    assert exc.value.response["Error"]["Message"] == (
+        f"The source cluster could not be found or cannot be accessed: {cluster_value}"
+    )
+    with pytest.raises(ClientError) as exc:
+        client.describe_db_instances(DBInstanceIdentifier=instance_id)
+    assert exc.value.response["Error"]["Code"] == "DBInstanceNotFound"
+
+
+def test_rds_create_instance_with_cluster_arn_is_rejected():
     east = _regional_rds("us-east-1")
     suffix = uuid.uuid4().hex[:8]
     cluster_id = f"rds-inst-cluster-arn-{suffix}"
@@ -8416,22 +9131,28 @@ def test_rds_create_instance_with_cluster_arn_stores_canonical_cluster_id():
             MasterUsername="admin",
             MasterUserPassword="password123",
         )["DBCluster"]
-        east.create_db_instance(
-            DBInstanceIdentifier=instance_id,
-            DBClusterIdentifier=cluster["DBClusterArn"],
-            DBInstanceClass="db.t3.micro",
-            Engine="aurora-mysql",
+        _assert_create_instance_cluster_not_found(east, instance_id, cluster["DBClusterArn"])
+        _assert_create_instance_cluster_not_found(
+            east, instance_id, cluster["DBClusterArn"].replace(cluster_id, f"{cluster_id}-never")
         )
 
-        instance = east.describe_db_instances(DBInstanceIdentifier=instance_id)["DBInstances"][0]
-        assert instance["DBClusterIdentifier"] == cluster_id
-
         cluster = east.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
-        members = cluster["DBClusterMembers"]
-        assert any(member["DBInstanceIdentifier"] == instance_id for member in members)
+        assert cluster["DBClusterMembers"] == []
     finally:
         _delete_instance(east, instance_id)
         _delete_cluster(east, cluster_id)
+
+
+def test_rds_create_instance_with_unknown_cluster_id_is_rejected():
+    east = _regional_rds("us-east-1")
+    suffix = uuid.uuid4().hex[:8]
+    instance_id = f"rds-inst-missing-cluster-{suffix}"
+    try:
+        _assert_create_instance_cluster_not_found(
+            east, instance_id, f"rds-missing-cluster-{suffix}"
+        )
+    finally:
+        _delete_instance(east, instance_id)
 
 
 def test_rds_protected_cluster_member_delete_preserves_membership():
@@ -8449,7 +9170,7 @@ def test_rds_protected_cluster_member_delete_preserves_membership():
         )["DBCluster"]
         instance = east.create_db_instance(
             DBInstanceIdentifier=instance_id,
-            DBClusterIdentifier=cluster["DBClusterArn"],
+            DBClusterIdentifier=cluster_id,
             DBInstanceClass="db.t3.micro",
             Engine="aurora-mysql",
             DeletionProtection=True,
@@ -8496,7 +9217,7 @@ def test_rds_read_replica_from_instance_arn_stores_canonical_source_id():
             DBInstanceClass="db.t3.micro",
             Engine="postgres",
             MasterUsername="admin",
-            MasterUserPassword="pass",
+            MasterUserPassword="password",
             AllocatedStorage=10,
         )["DBInstance"]
         replica = east.create_db_instance_read_replica(
@@ -12896,7 +13617,7 @@ def test_rds_active_switchover_rejects_mutation(monkeypatch, mutation):
     elif mutation == "topology":
         result = m._remove_from_global_cluster({
             "GlobalClusterIdentifier": "global-repl",
-            "DbClusterIdentifier": "secondary",
+            "DbClusterIdentifier": target["DBClusterArn"],
         })
     else:
         result = m._failover_global_cluster({
@@ -15993,6 +16714,42 @@ def _pg_connect(endpoint, user="admin", password=PASSWORD, database=DATABASE):
     )
 
 
+@pytest.mark.skipif(
+    not os.environ.get("DOCKER_NETWORK"),
+    reason="DOCKER_NETWORK not set -- live PostgreSQL",
+)
+def test_postgres_iam_auth_rds_iam_member_logs_in_with_token(rds):
+    import psycopg2
+
+    db_id = f"pgiam-{uuid.uuid4().hex[:8]}"
+    rds.create_db_instance(
+        DBInstanceIdentifier=db_id, Engine="postgres", DBInstanceClass="db.t3.micro",
+        MasterUsername="admin", MasterUserPassword=PASSWORD, DBName=DATABASE,
+        AllocatedStorage=20, EnableIAMDatabaseAuthentication=True,
+    )
+    try:
+        endpoint = _wait_for_instance(rds, db_id, timeout=180)["Endpoint"]
+        with _pg_connect(endpoint) as conn, conn.cursor() as cursor:
+            conn.autocommit = True
+            cursor.execute("CREATE USER iam_user; GRANT rds_iam TO iam_user")
+        token = rds.generate_db_auth_token(
+            DBHostname=endpoint["Address"], Port=endpoint["Port"], DBUsername="iam_user",
+        )
+        with _pg_connect(endpoint, user="iam_user", password=token) as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            assert cursor.fetchone() == ("iam_user",)
+
+        rds.modify_db_instance(DBInstanceIdentifier=db_id,
+                               EnableIAMDatabaseAuthentication=False, ApplyImmediately=True)
+        with pytest.raises(psycopg2.OperationalError, match="authentication failed"):
+            _pg_connect(endpoint, user="iam_user", password=token)
+        with _pg_connect(endpoint) as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            assert cursor.fetchone() == ("admin",)
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
 @contextlib.contextmanager
 def _live_pg_cluster(rds):
     suffix = uuid.uuid4().hex[:10]
@@ -17604,9 +18361,8 @@ def test_rds_global_endpoint_resolves_to_the_writer_until_removed(rds):
         except (ClientError, AssertionError):
             pass
         for call, kwargs in (
-            *((rds.remove_from_global_cluster, {
-                "GlobalClusterIdentifier": g,
-                "DbClusterIdentifier": cid}) for g in (gid, renamed)),
+            *((_remove_global_member, {"client": rds, "global_id": g, "cluster_id": cid})
+              for g in (gid, renamed)),
             (rds.delete_db_instance, {"DBInstanceIdentifier": did, "SkipFinalSnapshot": True}),
             (_wait_instance_gone, {"rds": rds, "instance_id": did}),
             (rds.delete_db_cluster, {"DBClusterIdentifier": cid, "SkipFinalSnapshot": True}),
@@ -17652,7 +18408,7 @@ def test_rds_global_endpoint_verifies_against_the_server_certificate(rds, tmp_pa
             connection.close()
     finally:
         for call, kwargs in (
-            (rds.remove_from_global_cluster, {"GlobalClusterIdentifier": gid, "DbClusterIdentifier": cid}),
+            (_remove_global_member, {"client": rds, "global_id": gid, "cluster_id": cid}),
             (rds.delete_db_instance, {"DBInstanceIdentifier": did, "SkipFinalSnapshot": True}),
             (_wait_instance_gone, {"rds": rds, "instance_id": did}),
             (rds.delete_db_cluster, {"DBClusterIdentifier": cid, "SkipFinalSnapshot": True}),
@@ -17756,6 +18512,80 @@ def test_rds_postgres_serves_verified_tls(rds, tmp_path, engine):
         except ClientError:
             pass
         if engine == "aurora-postgresql":
+            try:
+                rds.delete_db_cluster(DBClusterIdentifier=cluster_id, SkipFinalSnapshot=True)
+            except ClientError:
+                pass
+
+
+@pytest.mark.data_plane
+@pytest.mark.parametrize("engine", ("mysql", "aurora-mysql"))
+def test_rds_mysql_serves_verified_tls(rds, tmp_path, engine):
+    """Real AWS (us-east-1, RDS MySQL 8.4 and Aurora MySQL 3): the server
+    certificate chains to the regional RDS root and names the endpoint, so a
+    client verifying the server and its hostname with our CA connects."""
+    pymysql = pytest.importorskip("pymysql")
+    db_id = f"tls-{engine.split('-')[-1]}-{_uuid_mod.uuid4().hex[:8]}"
+    cluster_id = f"{db_id}-c"
+    try:
+        if engine == "aurora-mysql":
+            rds.create_db_cluster(
+                DBClusterIdentifier=cluster_id, Engine=engine,
+                MasterUsername="admin", MasterUserPassword="password",
+                DatabaseName="appdb",
+            )
+            rds.create_db_instance(
+                DBInstanceIdentifier=db_id, DBClusterIdentifier=cluster_id,
+                DBInstanceClass="db.r6g.large", Engine=engine,
+            )
+        else:
+            rds.create_db_instance(
+                DBInstanceIdentifier=db_id, DBInstanceClass="db.t3.micro",
+                Engine="mysql", MasterUsername="admin",
+                MasterUserPassword="password", DBName="appdb",
+                AllocatedStorage=20,
+            )
+        endpoint = None
+        for _ in range(90):
+            detail = rds.describe_db_instances(DBInstanceIdentifier=db_id)["DBInstances"][0]
+            if detail["DBInstanceStatus"] == "available" and detail.get("Endpoint"):
+                endpoint = detail["Endpoint"]
+                break
+            time.sleep(2)
+        if endpoint is None:
+            pytest.skip("no backing container available in this environment")
+
+        dial_host, dial_port = _host_dialable(endpoint)
+        # pymysql checks the host it dials, which differs from the advertised name
+        # for an alias and is not on the certificate for a container IP; the name
+        # is checked against the certificate below.
+        name = endpoint["Address"]
+        try:
+            ipaddress.ip_address(name)
+            name = "localhost"
+        except ValueError:
+            pass
+        context = ssl.create_default_context(cafile=_rds_ca_pem(tmp_path))
+        context.check_hostname = False
+        connection = pymysql.connect(
+            host=dial_host, port=dial_port, user="admin", password="password",
+            database="appdb", ssl=context, connect_timeout=15,
+        )
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SHOW SESSION STATUS LIKE 'Ssl_version'")
+                assert cursor.fetchone()[1].startswith("TLSv1.")
+            leaf = connection._sock.getpeercert()
+        finally:
+            connection.close()
+        sans = [value for kind, value in leaf["subjectAltName"] if kind == "DNS"]
+        assert name in sans
+    finally:
+        try:
+            rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+        except ClientError:
+            pass
+        if engine == "aurora-mysql":
             try:
                 rds.delete_db_cluster(DBClusterIdentifier=cluster_id, SkipFinalSnapshot=True)
             except ClientError:
@@ -18374,6 +19204,36 @@ def test_rds_cluster_member_settings_also_apply_immediately(imm_state, membershi
     assert instance["PendingModifiedValues"] == {}
 
 
+def test_rds_modify_to_current_class_withdraws_deferred_class_change(rds):
+    """As on AWS: asking again for the current class with ApplyImmediately=False
+    drops the deferred class change, and the instance keeps its class."""
+    db_id = f"pending-class-{uuid.uuid4().hex[:8]}"
+    rds.create_db_instance(
+        DBInstanceIdentifier=db_id,
+        DBInstanceClass="db.t3.micro",
+        Engine="postgres",
+        MasterUsername="admin",
+        MasterUserPassword="password123",
+        AllocatedStorage=20,
+    )
+    try:
+        rds.modify_db_instance(
+            DBInstanceIdentifier=db_id, DBInstanceClass="db.t3.small", ApplyImmediately=False,
+        )
+        inst = rds.describe_db_instances(DBInstanceIdentifier=db_id)["DBInstances"][0]
+        assert inst["PendingModifiedValues"] == {"DBInstanceClass": "db.t3.small"}
+        assert inst["DBInstanceClass"] == "db.t3.micro"
+
+        rds.modify_db_instance(
+            DBInstanceIdentifier=db_id, DBInstanceClass="db.t3.micro", ApplyImmediately=False,
+        )
+        inst = rds.describe_db_instances(DBInstanceIdentifier=db_id)["DBInstances"][0]
+        assert "DBInstanceClass" not in inst.get("PendingModifiedValues", {})
+        assert inst["DBInstanceClass"] == "db.t3.micro"
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
 @pytest.mark.parametrize("param, value, stored", [
     ("PreferredBackupWindow", "03:00-04:00", "03:00-04:00"),
     ("PreferredMaintenanceWindow", "sun:05:00-sun:06:00", "sun:05:00-sun:06:00"),
@@ -18494,3 +19354,317 @@ def test_rds_aurora_postgresql_lists_the_current_minors(rds, version):
     listed = rds.describe_db_engine_versions(Engine="aurora-postgresql", EngineVersion=version)["DBEngineVersions"]
     assert [(v["EngineVersion"], v["DBParameterGroupFamily"]) for v in listed] == [
         (version, f"aurora-postgresql{version.split('.')[0]}")]
+
+
+def test_host_port_probe_sees_ports_the_daemon_publishes(monkeypatch):
+    """Inside MiniStack's container a bind probe can't see another container's published port; the daemon can."""
+    import types
+
+    from ministack.services import rds as m
+
+    fake = types.SimpleNamespace(api=types.SimpleNamespace(containers=lambda: [
+        {"Ports": [{"PrivatePort": 6379, "PublicPort": 16381, "Type": "tcp"}]}, {"Ports": []}]))
+    monkeypatch.setattr(m, "_get_docker", lambda: fake)
+    monkeypatch.setattr(m, "_published_cache", [0.0, frozenset()])
+    assert not m._is_host_port_free(16381)
+    assert m._is_host_port_free(16382)
+
+
+@pytest.mark.skipif(not os.environ.get("DOCKER_NETWORK"), reason="needs a live PostgreSQL container")
+@pytest.mark.data_plane
+def test_rds_aurora_postgresql_has_builtin_roles(rds):
+    """The master user is a member of rds_superuser, and rds_iam exists to grant."""
+    cluster_id = f"pgroles-{uuid.uuid4().hex[:8]}"
+    rds.create_db_cluster(DBClusterIdentifier=cluster_id, Engine="aurora-postgresql",
+                          MasterUsername="admin", MasterUserPassword=PASSWORD, DatabaseName=DATABASE)
+    rds.create_db_instance(DBInstanceIdentifier=f"{cluster_id}-1", DBClusterIdentifier=cluster_id,
+                           DBInstanceClass="db.r6g.large", Engine="aurora-postgresql")
+    try:
+        writer = _wait_for_instance(rds, f"{cluster_id}-1", timeout=180)
+        conn = _pg_connect(writer["Endpoint"])
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT pg_has_role('admin', 'rds_superuser', 'member')")
+            assert cur.fetchone() == (True,)
+            cur.execute("SELECT r.rolname, a.admin_option FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid "
+                        "JOIN pg_roles m ON m.oid = a.member WHERE m.rolname = 'rds_superuser' ORDER BY 1")
+            assert cur.fetchall() == [("rds_password", True), ("rds_replication", True)]
+            cur.execute("CREATE USER app_user; GRANT rds_iam TO app_user")
+            cur.execute("SELECT pg_has_role('app_user', 'rds_iam', 'member')")
+            assert cur.fetchone() == (True,)
+        finally:
+            conn.close()
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=f"{cluster_id}-1", SkipFinalSnapshot=True)
+        rds.delete_db_cluster(DBClusterIdentifier=cluster_id, SkipFinalSnapshot=True)
+
+
+def test_rds_create_db_cluster_reads_maintenance_window_back_in_lower_case(rds):
+    """CreateDBCluster stores the maintenance window day names in lower case, as AWS reads them back."""
+    cluster_id = f"window-case-{_uuid_mod.uuid4().hex[:8]}"
+    created = rds.create_db_cluster(
+        DBClusterIdentifier=cluster_id, Engine="aurora-postgresql", MasterUsername="admin",
+        MasterUserPassword="password123", BackupRetentionPeriod=1,
+        PreferredBackupWindow="07:00-07:30", PreferredMaintenanceWindow="Mon:00:00-Mon:03:00",
+    )["DBCluster"]
+    try:
+        assert created["PreferredMaintenanceWindow"] == "mon:00:00-mon:03:00"
+        described = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
+        assert described["PreferredMaintenanceWindow"] == "mon:00:00-mon:03:00"
+        assert described["PreferredBackupWindow"] == "07:00-07:30"
+        assert described["BackupRetentionPeriod"] == 1
+    finally:
+        rds.delete_db_cluster(DBClusterIdentifier=cluster_id, SkipFinalSnapshot=True)
+
+
+@pytest.mark.parametrize("retention", [36, 40])
+def test_rds_create_db_cluster_rejects_backup_retention_out_of_range(rds, retention):
+    """CreateDBCluster refuses a BackupRetentionPeriod outside 1-35 and creates nothing."""
+    cluster_id = f"bad-retention-{_uuid_mod.uuid4().hex[:8]}"
+    with pytest.raises(ClientError) as exc:
+        rds.create_db_cluster(
+            DBClusterIdentifier=cluster_id, Engine="aurora-postgresql", MasterUsername="admin",
+            MasterUserPassword="password123", BackupRetentionPeriod=retention,
+        )
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+    assert exc.value.response["Error"]["Message"] == (
+        f"Invalid backup retention period: {retention}. Retention period must be between 1 and 35."
+    )
+    with pytest.raises(ClientError) as missing:
+        rds.describe_db_clusters(DBClusterIdentifier=cluster_id)
+    assert missing.value.response["Error"]["Code"] == "DBClusterNotFoundFault"
+
+
+def test_rds_modify_db_cluster_rejects_inverted_serverless_v2_range(rds):
+    """ModifyDBCluster refuses a Serverless v2 minimum above the maximum and keeps the old range."""
+    cluster_id = f"inverted-acu-{_uuid_mod.uuid4().hex[:8]}"
+    initial = {"MinCapacity": 0.5, "MaxCapacity": 1.0}
+    created = rds.create_db_cluster(
+        DBClusterIdentifier=cluster_id, Engine="aurora-postgresql", MasterUsername="admin",
+        MasterUserPassword="password123", ServerlessV2ScalingConfiguration=initial,
+    )["DBCluster"]
+    try:
+        assert created["ServerlessV2ScalingConfiguration"] == initial
+        for change in ({"MinCapacity": 2.0, "MaxCapacity": 1.0}, {"MinCapacity": 2.0}):
+            with pytest.raises(ClientError) as exc:
+                rds.modify_db_cluster(
+                    DBClusterIdentifier=cluster_id, ApplyImmediately=True,
+                    ServerlessV2ScalingConfiguration=change,
+                )
+            assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+            assert exc.value.response["Error"]["Message"] == (
+                "Serverless v2 minimum capacity must be less than or equal to maximum capacity"
+            )
+            still = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
+            assert still["ServerlessV2ScalingConfiguration"] == initial
+
+        raised = {"MinCapacity": 1.0, "MaxCapacity": 2.0}
+        rds.modify_db_cluster(
+            DBClusterIdentifier=cluster_id, ApplyImmediately=True,
+            ServerlessV2ScalingConfiguration=raised,
+        )
+        cluster = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
+        assert cluster["ServerlessV2ScalingConfiguration"] == raised
+    finally:
+        rds.delete_db_cluster(DBClusterIdentifier=cluster_id, SkipFinalSnapshot=True)
+
+
+def test_rds_add_tags_rejects_reserved_aws_prefix(rds):
+    """AddTagsToResource refuses a key with the reserved aws: prefix and adds no tag."""
+    db_id = f"reserved-tag-{_uuid_mod.uuid4().hex[:8]}"
+    arn = rds.create_db_instance(
+        DBInstanceIdentifier=db_id, DBInstanceClass="db.t3.micro", Engine="postgres",
+        MasterUsername="admin", MasterUserPassword="password123", AllocatedStorage=20,
+    )["DBInstance"]["DBInstanceArn"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            rds.add_tags_to_resource(
+                ResourceName=arn,
+                Tags=[{"Key": "ok-first", "Value": "1"}, {"Key": "aws:sim2real-reserved", "Value": "x"}],
+            )
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["Error"]["Message"] == (
+            'Tag keys cannot start with the reserved prefix "aws:".'
+        )
+        assert rds.list_tags_for_resource(ResourceName=arn)["TagList"] == []
+
+        rds.add_tags_to_resource(ResourceName=arn, Tags=[{"Key": "sim2real-ok-tag", "Value": "yes"}])
+        assert rds.list_tags_for_resource(ResourceName=arn)["TagList"] == [
+            {"Key": "sim2real-ok-tag", "Value": "yes"}
+        ]
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
+_PI_RETENTION_VALID = (
+    "7, 31, 62, 93, 124, 155, 186, 217, 248, 279, 310, 341, 372, 403, 434, 465, 496, "
+    "527, 558, 589, 620, 651, 682, 713, 731"
+)
+
+
+@pytest.mark.parametrize("overrides, code, message", [
+    ({"Engine": "not-a-real-rds-engine"}, "InvalidParameterValue", "Invalid DB engine"),
+    ({"VpcSecurityGroupIds": ["sg-00000000000000bad"]}, "InvalidParameterValue",
+     "Invalid security group , groupId= sg-00000000000000bad, groupName=."),
+    ({"StorageType": "turbo-ssd-9000"}, "StorageTypeNotSupported",
+     "Invalid storage type: turbo-ssd-9000"),
+    ({"StorageType": "standard"}, "InvalidParameterCombination",
+     "RDS can't create the DB instance because magnetic storage is deprecated. "
+     "Set StorageType to gp2, gp3, or io2."),
+    ({"StorageType": "gp3", "AllocatedStorage": 5}, "InvalidParameterCombination",
+     "Invalid storage size for engine name postgres and storage type gp3: 5"),
+    ({"MaxAllocatedStorage": 21}, "InvalidParameterCombination",
+     "The maximum allocated storage must be increased by at least 10 percent."),
+    ({"MasterUsername": "a" + "b" * 63}, "InvalidParameterValue", "Invalid master user name"),
+    ({"MasterUsername": "rdsadmin"}, "InvalidParameterValue",
+     "MasterUsername rdsadmin cannot be used as it is a reserved word used by the engine"),
+    ({"MasterUserPassword": "Sh0rt"}, "InvalidParameterValue",
+     "The parameter MasterUserPassword is not a valid password because it is shorter "
+     "than 8 characters."),
+    ({"EnablePerformanceInsights": True, "PerformanceInsightsRetentionPeriod": 94},
+     "InvalidParameterValue",
+     f"Invalid Performance Insights retention period. Valid values are: [{_PI_RETENTION_VALID}]"),
+], ids=["engine", "security-group", "storage-type", "magnetic-storage", "gp3-size", "max-storage",
+        "username-length", "username-reserved", "password-length", "pi-retention"])
+def test_rds_create_db_instance_rejects_invalid_input(rds, overrides, code, message):
+    """CreateDBInstance refuses each invalid field with the AWS error and creates nothing."""
+    db_id = f"bad-input-{_uuid_mod.uuid4().hex[:8]}"
+    params = {
+        "DBInstanceIdentifier": db_id, "DBInstanceClass": "db.t3.micro", "Engine": "postgres",
+        "MasterUsername": "admin", "MasterUserPassword": "password123", "AllocatedStorage": 20,
+        **overrides,
+    }
+    with pytest.raises(ClientError) as exc:
+        rds.create_db_instance(**params)
+    assert exc.value.response["Error"]["Code"] == code
+    assert exc.value.response["Error"]["Message"] == message
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    with pytest.raises(ClientError) as missing:
+        rds.describe_db_instances(DBInstanceIdentifier=db_id)
+    assert missing.value.response["Error"]["Code"] == "DBInstanceNotFound"
+
+
+def test_rds_create_db_instance_accepts_valid_boundary_input(rds, ec2):
+    """The values next to each refused one are accepted."""
+    sg_id = ec2.create_security_group(
+        GroupName=f"rds-input-{_uuid_mod.uuid4().hex[:8]}", Description="rds input",
+    )["GroupId"]
+    db_id = f"good-input-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        created = rds.create_db_instance(
+            DBInstanceIdentifier=db_id, DBInstanceClass="db.t3.micro", Engine="postgres",
+            MasterUsername="application_db_admin_user", MasterUserPassword="Aa1!-_xyz",
+            AllocatedStorage=20, StorageType="gp3", MaxAllocatedStorage=22,
+            VpcSecurityGroupIds=[sg_id], EnablePerformanceInsights=True,
+            PerformanceInsightsRetentionPeriod=31,
+        )["DBInstance"]
+        assert created["MasterUsername"] == "application_db_admin_user"
+        assert created["StorageType"] == "gp3"
+        assert created["MaxAllocatedStorage"] == 22
+        assert created["PerformanceInsightsRetentionPeriod"] == 31
+        assert [g["VpcSecurityGroupId"] for g in created["VpcSecurityGroups"]] == [sg_id]
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
+def test_rds_create_db_instance_accepts_listed_engine_and_unlisted_class(rds):
+    """db2-ce is in the botocore Engine list; instance classes are not checked against a list."""
+    db_id = f"db2ce-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        created = rds.create_db_instance(
+            DBInstanceIdentifier=db_id, DBInstanceClass="db.q9.large", Engine="db2-ce",
+            MasterUsername="admin", MasterUserPassword="password123", AllocatedStorage=20,
+        )["DBInstance"]
+        assert created["Engine"] == "db2-ce"
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
+@pytest.mark.parametrize("source, target", [
+    ("oracle-ee", "oracle-ee-cdb"), ("oracle-se2", "oracle-se2-cdb"),
+])
+def test_rds_modify_db_instance_allows_oracle_cdb_conversion(rds, source, target):
+    """ModifyDBInstance Engine converts an Oracle non-CDB to a CDB (botocore Engine doc)."""
+    db_id = f"cdb-{_uuid_mod.uuid4().hex[:8]}"
+    rds.create_db_instance(
+        DBInstanceIdentifier=db_id, DBInstanceClass="db.m5.large", Engine=source,
+        MasterUsername="admin", MasterUserPassword="password123", AllocatedStorage=20,
+    )
+    try:
+        rds.modify_db_instance(DBInstanceIdentifier=db_id, Engine=target, ApplyImmediately=True)
+        with pytest.raises(ClientError) as exc:
+            rds.modify_db_instance(DBInstanceIdentifier=db_id, Engine="postgres", ApplyImmediately=True)
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterCombination"
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
+@pytest.mark.parametrize("engine, storage_type, changes, code, message", [
+    ("postgres", None, {"AllocatedStorage": 10}, "InvalidParameterCombination",
+     "Invalid storage size for engine name postgres and storage type gp2: 10"),
+    ("mysql", "gp2", {"AllocatedStorage": 10}, "InvalidParameterCombination",
+     "Invalid storage size for engine name mysql and storage type gp2: 10"),
+    ("mysql", None, {"Engine": "postgres"}, "InvalidParameterCombination",
+     "Modification of database from engine mysql to engine postgres is not supported."),
+    ("postgres", None, {"MasterUserPassword": "weak1"}, "InvalidParameterValue",
+     "The parameter MasterUserPassword is not a valid password because it is shorter "
+     "than 8 characters."),
+], ids=["postgres-storage-decrease", "mysql-storage-decrease", "engine-change", "weak-password"])
+def test_rds_modify_db_instance_rejects_invalid_input(rds, engine, storage_type, changes, code, message):
+    """ModifyDBInstance refuses each invalid change and leaves the instance as it was."""
+    db_id = f"bad-modify-{_uuid_mod.uuid4().hex[:8]}"
+    extra = {"StorageType": storage_type} if storage_type else {}
+    rds.create_db_instance(
+        DBInstanceIdentifier=db_id, DBInstanceClass="db.t3.micro", Engine=engine,
+        MasterUsername="admin", MasterUserPassword="password123", AllocatedStorage=20, **extra,
+    )
+    try:
+        with pytest.raises(ClientError) as exc:
+            rds.modify_db_instance(DBInstanceIdentifier=db_id, ApplyImmediately=True, **changes)
+        assert exc.value.response["Error"]["Code"] == code
+        assert exc.value.response["Error"]["Message"] == message
+        instance = rds.describe_db_instances(DBInstanceIdentifier=db_id)["DBInstances"][0]
+        assert instance["Engine"] == engine
+        assert instance["AllocatedStorage"] == 20
+        assert instance.get("PendingModifiedValues", {}) == {}
+
+        rds.modify_db_instance(
+            DBInstanceIdentifier=db_id, AllocatedStorage=30,
+            MasterUserPassword="Sim2RealNewPwd456", ApplyImmediately=True,
+        )
+        instance = rds.describe_db_instances(DBInstanceIdentifier=db_id)["DBInstances"][0]
+        assert instance["AllocatedStorage"] == 30
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
+@pytest.mark.parametrize("extra", [{}, {"Engine": ""}], ids=["absent", "blank"])
+def test_rds_create_db_instance_without_engine_is_refused(extra):
+    """AWS answers a missing or blank Engine 400 InvalidParameterValue "Invalid DB engine" (capture 2026-11-18)."""
+    from botocore.config import Config
+    client = boto3.client("rds", endpoint_url=os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566"),
+                          region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test",
+                          config=Config(parameter_validation=False))
+    db_id = f"no-engine-{_uuid_mod.uuid4().hex[:8]}"
+    with pytest.raises(ClientError) as exc:
+        client.create_db_instance(DBInstanceIdentifier=db_id, DBInstanceClass="db.t3.micro", AllocatedStorage=20,
+                                  MasterUsername="dbadmin", MasterUserPassword="Passw0rd1234", **extra)
+    err = exc.value.response
+    assert (err["ResponseMetadata"]["HTTPStatusCode"], err["Error"]["Code"], err["Error"]["Message"]) == (
+        400, "InvalidParameterValue", "Invalid DB engine")
+    assert not any(i["DBInstanceIdentifier"] == db_id for i in client.describe_db_instances()["DBInstances"])
+
+
+def test_rds_create_db_cluster_response_reports_creating(rds):
+    """CreateDBCluster answers Status "creating", as AWS does. A cluster with no
+    members is then described as "available"."""
+    created = rds.create_db_cluster(
+        DBClusterIdentifier="rds-cc-creating",
+        Engine="aurora-postgresql",
+        MasterUsername="probeadmin",
+        MasterUserPassword="password123",
+    )["DBCluster"]
+    assert created["Status"] == "creating"
+    described = rds.describe_db_clusters(DBClusterIdentifier="rds-cc-creating")["DBClusters"][0]
+    assert described["Status"] == "available"
+    rds.delete_db_cluster(DBClusterIdentifier="rds-cc-creating", SkipFinalSnapshot=True)

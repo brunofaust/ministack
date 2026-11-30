@@ -265,9 +265,18 @@ def _new_id():
     return new_uuid().replace("-", "")[:10]
 
 
+def _drop_none(value):
+    """AWS omits unset members; it never sends null."""
+    if isinstance(value, dict):
+        return {k: _drop_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_drop_none(v) for v in value]
+    return value
+
+
 def _v1_response(data, status=200):
     """API Gateway v1 uses application/json."""
-    return status, {"Content-Type": "application/json"}, json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return status, {"Content-Type": "application/json"}, json.dumps(_drop_none(data), ensure_ascii=False).encode("utf-8")
 
 
 def _encode_rest_api_policy(policy):
@@ -973,22 +982,16 @@ def _anonymous_policy_error(api_id, stage_name, method, path, account_id, region
 
 
 def find_domain_scope(domain_name):
-    """Return (account_id, region, stored_name) owning a custom domain within
-    the ambient account.
+    """Return (account_id, region, stored_name) owning a custom domain, the ambient account first.
 
-    Host headers are case-insensitive, so the comparison lowercases both
-    sides; ``stored_name`` is the exact key the control plane stored, which
-    the child-store lookup needs. A data-plane request addressed by a custom
-    domain carries no signed scope, so like ``find_api_scope`` this resolves
-    within the ambient account. EDGE global name uniqueness across accounts
-    stays unenforced (see the module docstring) — the ambient default covers
-    the single-account case a local stack actually runs."""
+    Host headers are case-insensitive; ``stored_name`` is the exact key the control plane stored.
+    A request addressed by a custom domain carries no signed scope, so every account is searched."""
     account_id = get_account_id()
     wanted = domain_name.lower()
-    for (stored_account, region, stored_domain), _rec in _domain_names.all_items():
-        if stored_account == account_id and stored_domain.lower() == wanted:
-            return stored_account, region, stored_domain
-    return None
+    matches = [(stored_account, region, stored_domain)
+               for (stored_account, region, stored_domain), _rec in _domain_names.all_items()
+               if stored_domain.lower() == wanted]
+    return next((m for m in matches if m[0] == account_id), matches[0] if matches else None)
 
 
 def resolve_base_path_mapping(domain_name, path):
@@ -2732,9 +2735,9 @@ async def _execute_in_scope(
     if int_type in ("AWS_PROXY", "AWS"):
         # AWS_PROXY hands the function a response envelope to interpret; the
         # non-proxy `AWS` integration dispatches on the target service in the
-        # URI: `sqs:path/...` targets reach the SQS data plane, everything else
-        # takes the Lambda path (custom/"lambda" integrations return the
-        # handler's output as the body verbatim).
+        # URI: `sqs:path/...` and `sns:path/...` / `sns:action/...` targets reach
+        # those data planes, everything else takes the Lambda path
+        # (custom/"lambda" integrations return the handler's output verbatim).
         caller_identity = None
         if (method_obj.get("authorizationType") or "").upper() == "AWS_IAM":
             caller_identity = _iam_caller_identity(headers, query_params)
@@ -2744,6 +2747,8 @@ async def _execute_in_scope(
             spec = _parse_service_integration_uri(integration.get("uri", ""))
             if spec and spec[1] == "sqs" and spec[2] == "path":
                 invoke = _invoke_sqs_v1
+            elif spec and spec[1] == "sns" and spec[2] in ("path", "action"):
+                invoke = _invoke_sns_v1
             else:
                 invoke = _invoke_lambda_custom_v1
         return await invoke(
@@ -3038,7 +3043,7 @@ async def _invoke_lambda_custom_v1(
     # integration failure — API Gateway answers 504 (INTEGRATION_FAILURE). Never
     # 429: THROTTLED/429 is API Gateway's own usage-plan/stage/account throttling,
     # not the function's.
-    if err or result.get("throttle"):
+    if err or result.get("throttle") or result.get("service_error"):
         return 504, resp_headers, json.dumps({"message": "Internal server error"}).encode()
 
     # A standard Lambda error (the function ran and threw) is NOT mapped to a 5xx
@@ -3544,6 +3549,117 @@ async def _invoke_sqs_v1(
             vtl_context)
 
 
+def _integration_querystring_v1(integration, headers, query_params, path_params):
+    """The ``integration.request.querystring.*`` values of ``requestParameters``."""
+    out = {}
+    for dest, src in (integration.get("requestParameters") or {}).items():
+        if not dest.startswith("integration.request.querystring.") or not isinstance(src, str):
+            continue
+        name = dest[len("integration.request.querystring."):]
+        if len(src) >= 2 and src[0] == src[-1] == "'":
+            out[name] = src[1:-1]
+        elif src.startswith("method.request.querystring."):
+            v = (query_params or {}).get(src[len("method.request.querystring."):])
+            if v is not None:
+                out[name] = v[0] if isinstance(v, (list, tuple)) else v
+        elif src.startswith("method.request.path."):
+            v = (path_params or {}).get(src[len("method.request.path."):])
+            if v is not None:
+                out[name] = v
+        elif src.startswith("method.request.header."):
+            v = _header_ci(headers, src[len("method.request.header."):])
+            if v is not None:
+                out[name] = v
+    return out
+
+
+async def _invoke_sns_v1(
+    integration,
+    api_id,
+    stage_name,
+    stage,
+    resource,
+    request_path,
+    method,
+    headers,
+    body,
+    query_params,
+    path_params,
+    *,
+    owner_account_id=None,
+    owner_region=None,
+    binary_media_types=None,
+    authorizer_context=None,
+    caller_identity=None,
+):
+    """Dispatch a non-proxy ``AWS`` integration whose URI targets SNS.
+
+    ``sns:path//`` sends the rendered request template as a form-encoded SNS
+    Query call; ``sns:action/{Action}`` takes the action from the URI. Mapped
+    ``integration.request.querystring.*`` parameters join the call. The call
+    runs in the topic's account and Region; a Publish reply reaches the
+    integration responses as JSON, as API Gateway receives it.
+    """
+    from ministack.services import sns as _sns_svc
+
+    spec = _parse_service_integration_uri(integration.get("uri", ""))
+    body_str = body.decode("utf-8", errors="replace") if body else ""
+    params_map = {}
+    for k, v in (headers or {}).items():
+        if isinstance(v, str):
+            params_map[k] = v
+    for k, v in (query_params or {}).items():
+        params_map[k] = v[0] if isinstance(v, (list, tuple)) else v
+    params_map.update(path_params or {})
+
+    content_type = (_header_ci(headers, "content-type") or "application/json")
+    content_type = content_type.split(";", 1)[0].strip().lower()
+    template = None
+    for key, value in (integration.get("requestTemplates") or {}).items():
+        if key.split(";", 1)[0].strip().lower() == content_type:
+            template = value
+            break
+    vtl_context = {"authorizer": authorizer_context} if authorizer_context else {}
+    rendered = (_render_request_template_v1(template, body_str, params_map, vtl_context)
+                if template is not None else body_str)
+    form = _integration_querystring_v1(integration, headers, query_params, path_params)
+    form.update(urllib.parse.parse_qsl(rendered, keep_blank_values=True))
+    if spec and spec[2] == "action" and spec[3].strip("/"):
+        form["Action"] = spec[3].strip("/").split("/", 1)[0]
+
+    accept = (_header_ci(headers, "accept") or "application/json")
+    accept = accept.split(",", 1)[0].split(";", 1)[0].strip().lower()
+
+    account = owner_account_id or get_account_id()
+    region = (spec[0] if spec else "") or owner_region or get_region()
+    arn_parts = (form.get("TopicArn") or form.get("TargetArn") or "").split(":")
+    if len(arn_parts) >= 6 and arn_parts[0] == "arn" and arn_parts[2] == "sns":
+        region, account = arn_parts[3] or region, arn_parts[4] or account
+
+    try:
+        with request_scope(account, region):
+            backend_status, _h, xbody = await _sns_svc.handle_request(
+                "POST", "/", {"content-type": "application/x-www-form-urlencoded"},
+                urllib.parse.urlencode(form).encode(), {})
+    except Exception:
+        return (504, {"Content-Type": "application/json"},
+                json.dumps({"message": "Internal server error"}).encode())
+    backend_text = xbody.decode("utf-8", errors="replace")
+    if form.get("Action") == "Publish" and backend_status == 200:
+        message_id = re.search(r"<MessageId>([^<]*)</MessageId>", backend_text)
+        request_id = re.search(r"<RequestId>([^<]*)</RequestId>", backend_text)
+        sequence = re.search(r"<SequenceNumber>([^<]*)</SequenceNumber>", backend_text)
+        result = {"MessageId": message_id.group(1) if message_id else None}
+        if sequence:
+            result["SequenceNumber"] = sequence.group(1)
+        backend_text = json.dumps({"PublishResponse": {
+            "PublishResult": result,
+            "ResponseMetadata": {"RequestId": request_id.group(1) if request_id else new_uuid()},
+        }})
+    return _service_integration_response(
+        integration, backend_status, backend_text, accept, params_map, vtl_context)
+
+
 async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None):
     """Forward a request to an HTTP backend."""
     uri = integration.get("uri", "")
@@ -3707,6 +3823,9 @@ def _create_rest_api(data):
         "tags": data.get("tags", {}),
         "disableExecuteApiEndpoint": data.get("disableExecuteApiEndpoint", False),
     }
+    for k in ("securityPolicy", "endpointAccessMode"):
+        if data.get(k):
+            api[k] = data[k]
     _rest_apis[api_id] = api
     _resources[api_id] = {}
     _stages_v1[api_id] = {}
@@ -3978,13 +4097,23 @@ def _import_path_item(api_id, path, path_item, scheme_map=None, default_security
                           scheme_map, default_security)
 
 
+_OPENAPI_PARAM_SOURCES = {"path": "path", "query": "querystring", "header": "header"}
+
+
 def _import_operation(api_id, resource_id, http_method, operation,
                       scheme_map=None, default_security=None):
     security = (operation or {}).get("security")
     if security is None:
         security = default_security
-    _put_method(api_id, resource_id, http_method,
-                _method_security(security, scheme_map or {}))
+    method_data = _method_security(security, scheme_map or {})
+    request_params = {
+        f"method.request.{_OPENAPI_PARAM_SOURCES[param['in']]}.{param['name']}": bool(param.get("required"))
+        for param in (operation or {}).get("parameters") or []
+        if isinstance(param, dict) and param.get("in") in _OPENAPI_PARAM_SOURCES and param.get("name")
+    }
+    if request_params:
+        method_data["requestParameters"] = request_params
+    _put_method(api_id, resource_id, http_method, method_data)
 
     integration = (operation or {}).get("x-amazon-apigateway-integration")
     if integration:
@@ -4511,6 +4640,9 @@ def _put_integration(api_id, resource_id, http_method, data):
         "contentHandling": data.get("contentHandling"),
         "integrationResponses": {},
     }
+    for k in ("connectionId", "tlsConfig", "responseTransferMode", "integrationTarget"):
+        if data.get(k) is not None:
+            integration[k] = data[k]
     method_obj["methodIntegration"] = integration
     # Real AWS returns HTTP 201 Created for PutIntegration.
     return _v1_response(integration, 201)
@@ -4606,7 +4738,7 @@ def _delete_integration_response(api_id, resource_id, http_method, status_code):
 # ---- Helpers ----
 
 def _build_api_summary(api_id):
-    """Build the apiSummary structure: {path: {httpMethod: {authorizationScopes, apiKeyRequired}}}."""
+    """Build the apiSummary structure: {path: {httpMethod: MethodSnapshot}}."""
     summary = {}
     for resource in _resources.get(api_id, {}).values():
         path = resource.get("path", "/")
@@ -4614,7 +4746,7 @@ def _build_api_summary(api_id):
             if path not in summary:
                 summary[path] = {}
             summary[path][http_method] = {
-                "authorizationScopes": [],
+                "authorizationType": method_obj.get("authorizationType", "NONE"),
                 "apiKeyRequired": method_obj.get("apiKeyRequired", False),
             }
     return summary
@@ -4729,6 +4861,8 @@ def _create_stage(api_id, data):
         "tags": data.get("tags", {}),
         "documentationVersion": data.get("documentationVersion"),
     }
+    if data.get("canarySettings"):
+        stage["canarySettings"] = data["canarySettings"]
     _stages_v1.setdefault(api_id, {})[stage_name] = stage
     return _v1_response(stage, 201)
 

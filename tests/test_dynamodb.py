@@ -2677,6 +2677,41 @@ def test_partiql_select_where_number(ddb):
     assert resp["Items"][0]["pk"]["S"] == "n2"
 
 
+def test_dynamodb_disabled_stream_shapes(ddb):
+    """Captured from AWS: a disabled stream has no StreamSpecification; disabling keeps the last label and ARN."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    base = dict(KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}], BillingMode="PAY_PER_REQUEST")
+    keys = ("StreamSpecification", "LatestStreamLabel", "LatestStreamArn")
+    names = {k: f"strm-{k}-{suffix}" for k in ("nospec", "disabled", "enabled")}
+    try:
+        ddb.create_table(TableName=names["nospec"], **base)
+        created = ddb.create_table(TableName=names["disabled"], StreamSpecification={"StreamEnabled": False},
+                                   **base)["TableDescription"]
+        assert not any(k in created for k in keys)
+        ddb.create_table(TableName=names["enabled"],
+                         StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"}, **base)
+        for key in ("nospec", "disabled"):
+            assert not any(k in ddb.describe_table(TableName=names[key])["Table"] for k in keys)
+            with pytest.raises(ClientError) as e:
+                ddb.update_table(TableName=names[key], StreamSpecification={"StreamEnabled": False})
+            assert e.value.response["Error"]["Code"] == "ValidationException"
+            assert e.value.response["Error"]["Message"] == f"Table has no stream to disable: TableName: {names[key]}"
+
+        before = ddb.describe_table(TableName=names["enabled"])["Table"]
+        updated = ddb.update_table(TableName=names["enabled"],
+                                   StreamSpecification={"StreamEnabled": False})["TableDescription"]
+        after = ddb.describe_table(TableName=names["enabled"])["Table"]
+        for desc in (updated, after):
+            assert "StreamSpecification" not in desc
+            assert (desc["LatestStreamLabel"], desc["LatestStreamArn"]) == (
+                before["LatestStreamLabel"], before["LatestStreamArn"])
+    finally:
+        for name in names.values():
+            with contextlib.suppress(ClientError):
+                ddb.delete_table(TableName=name)
+
+
 def test_dynamodb_stream_arn_stable(ddb):
     """LatestStreamArn should be stable across DescribeTable calls."""
     tname = f"stream-stable-{_uuid_mod.uuid4().hex[:8]}"
@@ -8065,3 +8100,246 @@ def test_dynamodb_import_table_creates_vector_indexes(ddb):
         assert ddb.describe_table(TableName=name)["Table"]["VectorIndexes"][0]["IndexName"] == "vix"
     finally:
         ddb.delete_table(TableName=name)
+
+
+def _composite_table(ddb, prefix, rows=()):
+    name = f"{prefix}-{_uuid_mod.uuid4().hex[:8]}"
+    ddb.create_table(
+        TableName=name, BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+    )
+    for sk in rows:
+        ddb.put_item(TableName=name, Item={"pk": {"S": "p"}, "sk": {"S": sk}})
+    return name
+
+
+def _partiql_walk(ddb, statement, **kwargs):
+    pages, token = [], None
+    for _ in range(8):
+        extra = {"NextToken": token} if token else {}
+        res = ddb.execute_statement(Statement=statement, ReturnConsumedCapacity="TOTAL", **kwargs, **extra)
+        pages.append(([i["sk"]["S"] for i in res["Items"]], "NextToken" in res, res["ConsumedCapacity"]["CapacityUnits"]))
+        token = res.get("NextToken")
+        if not token:
+            break
+    return pages
+
+
+def test_dynamodb_partiql_or_of_sort_keys_pages_key_by_key(ddb):
+    name = _composite_table(ddb, "pq-or", ["row-1", "row-2", "row-3"])
+    try:
+        base = f"SELECT * FROM \"{name}\" WHERE pk = 'p' AND "
+        assert _partiql_walk(ddb, base + "(sk = 'row-1' OR sk = 'row-2')", Limit=1) == [
+            (["row-1"], True, 0.5), (["row-2"], False, 0.5)]
+        assert _partiql_walk(ddb, base + "(sk = 'row-1' OR sk = 'row-9')", Limit=1) == [
+            (["row-1"], True, 0.5), ([], False, 0.5)]
+        assert _partiql_walk(ddb, base + "sk BETWEEN 'row-1' AND 'row-2'", Limit=1) == [
+            (["row-1"], True, 0.5), (["row-2"], False, 0.5)]
+        assert _partiql_walk(ddb, base + "sk IN ['row-0', 'row-2']", ConsistentRead=True) == [(["row-2"], False, 2.0)]
+        assert _partiql_walk(ddb, f"SELECT * FROM \"{name}\" WHERE pk = 'p'", ConsistentRead=True) == [
+            (["row-1", "row-2", "row-3"], False, 1.0)]
+    finally:
+        ddb.delete_table(TableName=name)
+
+
+def test_dynamodb_partiql_select_refusals(ddb):
+    name = _composite_table(ddb, "pq-err")
+    try:
+        cases = [
+            (f"SELECT * FROM \"{name}\" WHERE pk = 'a' AND (sk <= 'b' OR sk >= 'b')", {},
+             "Overlapping conditions with range keys are not supported in where clause"),
+            (f"SELECT * FROM \"{name}\" WHERE pk = 'a' AND (NOT sk = 's' OR x = 1)", {},
+             "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"),
+            (f"SELECT * FROM \"{name}\" WHERE pk = 1", {},
+             "Key attribute's data type should match its data type in table's schema: Key pk"),
+            (f"SELECT * FROM \"{name}\" WHERE pk = true", {},
+             "Key value must be of type S, N, or B. Key name: pk, Key type: BOOL"),
+        ]
+        for statement, extra, message in cases:
+            with pytest.raises(ClientError) as exc:
+                ddb.execute_statement(Statement=statement, **extra)
+            assert exc.value.response["Error"]["Code"] == "ValidationException"
+            assert exc.value.response["Error"]["Message"] == message
+    finally:
+        ddb.delete_table(TableName=name)
+
+
+def test_dynamodb_deep_write_lists_members_in_aws_order(ddb):
+    deep = {"S": "leaf"}
+    for _ in range(100):
+        deep = {"M": {"n": deep}}
+    with pytest.raises(ClientError) as exc:
+        ddb.delete_item(TableName="absent-deep-order", Key={"pk": {"S": "a"}}, Expected={"d": {"Value": deep}},
+                        ConditionalOperator="XOR", ReturnValues="BOGUS", ReturnConsumedCapacity="BOGUS")
+    assert exc.value.response["Error"]["Message"] == (
+        "3 validation errors detected: "
+        "Value 'BOGUS' at 'returnValues' failed to satisfy constraint: Member must satisfy enum value set: "
+        "[ALL_NEW, UPDATED_OLD, ALL_OLD, NONE, UPDATED_NEW]; "
+        "Value 'XOR' at 'conditionalOperator' failed to satisfy constraint: Member must satisfy enum value set: [OR, AND]; "
+        "Value 'BOGUS' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: "
+        "[INDEXES, TOTAL, NONE]")
+
+
+def test_dynamodb_table_name_units(ddb):
+    two_emoji = "\U0001F600\U0001F600"
+    pattern = "Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+    with pytest.raises(ClientError) as exc:
+        ddb.get_item(TableName=two_emoji, Key={"pk": {"S": "a"}})
+    assert exc.value.response["Error"]["Message"] == (
+        f"1 validation error detected: Value '{two_emoji}' at 'tableName' failed to satisfy constraint: "
+        "Member must have length greater than or equal to 3")
+    with pytest.raises(ClientError) as exc:
+        ddb.describe_table(TableName=two_emoji)
+    assert exc.value.response["Error"]["Message"] == (
+        f"1 validation error detected: Value '{two_emoji}' at 'tableName' failed to satisfy constraint: {pattern}")
+
+
+@pytest.mark.parametrize("expr,token,near", [
+    ("SET = 1", "=", "SET = 1"), ("SET a =", "<EOF>", "="), ("SET a = 1,", "1", "= 1,"), ("SET", "<EOF>", "SET"),
+    ("SET = :v", "=", "SET = :v"), ("REMOVE", "<EOF>", "REMOVE"), ("ADD = :v", "=", "ADD = :v"),
+])
+def test_dynamodb_update_expression_syntax_errors(ddb, expr, token, near):
+    """A malformed UpdateExpression is refused at the token the parser stops at (AWS capture, 2026-11-25)."""
+    name = _composite_table(ddb, "us")
+    try:
+        kwargs = {"ExpressionAttributeValues": {":v": {"N": "1"}}} if ":v" in expr else {}
+        with pytest.raises(ClientError) as exc:
+            ddb.update_item(TableName=name, Key={"pk": {"S": "p"}, "sk": {"S": "s"}}, UpdateExpression=expr, **kwargs)
+        assert exc.value.response["Error"] == {
+            "Code": "ValidationException",
+            "Message": f'1 validation error detected: Invalid UpdateExpression: Syntax error; token: "{token}", '
+                       f'near: "{near}"'}
+    finally:
+        ddb.delete_table(TableName=name)
+
+
+def test_dynamodb_leading_underscore_in_expression(ddb):
+    name = _composite_table(ddb, "us")
+    try:
+        with pytest.raises(ClientError) as exc:
+            ddb.query(TableName=name, KeyConditionExpression="pk = :p", FilterExpression="attribute_exists(_x)",
+                      ExpressionAttributeValues={":p": {"S": "p"}})
+        assert exc.value.response["Error"]["Message"] == 'Invalid FilterExpression: Syntax error; token: "_", near: "(_x"'
+        with pytest.raises(ClientError) as exc:
+            ddb.update_item(TableName=name, Key={"pk": {"S": "p"}, "sk": {"S": "s"}}, UpdateExpression="SET _x = :v",
+                            ExpressionAttributeValues={":v": {"S": "v"}})
+        assert exc.value.response["Error"]["Message"] == (
+            '1 validation error detected: Invalid UpdateExpression: Syntax error; token: "_", near: "SET _x"')
+        ddb.query(TableName=name, KeyConditionExpression="pk = :p", FilterExpression="attribute_exists(#x)",
+                  ExpressionAttributeNames={"#x": "_x"}, ExpressionAttributeValues={":p": {"S": "p"}})
+    finally:
+        ddb.delete_table(TableName=name)
+
+
+@pytest.mark.auth_contract
+def test_dynamodb_item_call_on_another_accounts_table_arn_contract(auth_enabled):
+    """An item call by another account's table ARN is resolved in the owner's account and needs both the
+    table's resource policy and the caller's identity policy (AWS capture, #2690)."""
+    if not auth_enabled:
+        pytest.skip("needs AUTH=true")
+    from botocore.exceptions import ClientError
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def client(svc, key, secret="test"):
+        return boto3.client(svc, endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=key,
+                            aws_secret_access_key=secret)
+
+    owner, other = "111122223333", "444455556666"
+    suffix = _uuid_mod.uuid4().hex[:8]
+    shared, bare = f"xacct-shared-{suffix}", f"xacct-nopolicy-{suffix}"
+    arn = lambda t: f"arn:aws:dynamodb:us-east-1:{owner}:table/{t}"
+    ddb_a, iam_b = client("dynamodb", owner), client("iam", other)
+    for t in (shared, bare):
+        ddb_a.create_table(TableName=t, BillingMode="PAY_PER_REQUEST",
+                           KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+                           AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}])
+        ddb_a.put_item(TableName=t, Item={"pk": {"S": "k1"}, "v": {"S": "hello"}})
+
+    def user(name, statements):
+        iam_b.create_user(UserName=name)
+        iam_b.put_user_policy(UserName=name, PolicyName="ddb", PolicyDocument=json.dumps(
+            {"Version": "2012-10-17", "Statement": statements}))
+        key = iam_b.create_access_key(UserName=name)["AccessKey"]
+        return client("dynamodb", key["AccessKeyId"], key["SecretAccessKey"]), f"arn:aws:iam::{other}:user/{name}"
+
+    ddb_b, user_arn = user(f"xacct-user-{suffix}", [
+        {"Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem"], "Resource": "*"}])
+    noid_b, noid_arn = user(f"xacct-noid-{suffix}", [
+        {"Effect": "Allow", "Action": "dynamodb:ListTables", "Resource": "*"}])
+    ddb_a.put_resource_policy(ResourceArn=arn(shared), Policy=json.dumps({"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": {"AWS": [user_arn, noid_arn]},
+        "Action": ["dynamodb:GetItem", "dynamodb:PutItem"], "Resource": arn(shared)}]}))
+
+    item = ddb_b.get_item(TableName=arn(shared), Key={"pk": {"S": "k1"}})["Item"]
+    assert item == {"pk": {"S": "k1"}, "v": {"S": "hello"}}
+    ddb_b.put_item(TableName=arn(shared), Item={"pk": {"S": "k2"}})
+    assert "Item" in ddb_a.get_item(TableName=shared, Key={"pk": {"S": "k2"}})
+
+    def refused(caller, table, reason, caller_arn):
+        with pytest.raises(ClientError) as exc:
+            caller.get_item(TableName=table, Key={"pk": {"S": "k1"}})
+        error = exc.value.response
+        assert (error["ResponseMetadata"]["HTTPStatusCode"], error["Error"]["Code"], error["Error"]["Message"]) == (
+            400, "AccessDeniedException",
+            f"User: {caller_arn} is not authorized to perform: dynamodb:GetItem on resource: {table} "
+            f"because no {reason}-based policy allows the dynamodb:GetItem action")
+
+    refused(ddb_b, arn(bare), "resource", user_arn)
+    refused(ddb_b, arn(f"xacct-missing-{suffix}"), "resource", user_arn)
+    refused(noid_b, arn(shared), "identity", noid_arn)
+    with pytest.raises(ClientError) as exc:
+        ddb_b.get_item(TableName=shared, Key={"pk": {"S": "k1"}})
+    assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+        "ResourceNotFoundException", "Requested resource not found")
+
+
+@pytest.mark.auth_contract
+def test_dynamodb_tag_and_resource_policy_actions_check_the_table_contract(auth_enabled):
+    """Tag and resource-policy actions are checked on the table in ResourceArn (AWS capture, #2697)."""
+    if not auth_enabled:
+        pytest.skip("needs AUTH=true")
+    from botocore.exceptions import ClientError
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def client(svc, key="test", secret="test"):
+        return boto3.client(svc, endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=key,
+                            aws_secret_access_key=secret)
+
+    suffix = _uuid_mod.uuid4().hex[:8]
+    ddb, iam = client("dynamodb"), client("iam")
+    arn = lambda t: f"arn:aws:dynamodb:us-east-1:000000000000:table/{t}"
+    mine, other = f"tagged-{suffix}", f"untagged-{suffix}"
+    for t in (mine, other):
+        ddb.create_table(TableName=t, BillingMode="PAY_PER_REQUEST", KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+                         AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}])
+    name = f"tagger-{suffix}"
+    iam.create_user(UserName=name)
+    iam.put_user_policy(UserName=name, PolicyName="p", PolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Resource": arn(mine), "Action": [
+            "dynamodb:TagResource", "dynamodb:UntagResource", "dynamodb:ListTagsOfResource", "dynamodb:PutResourcePolicy",
+            "dynamodb:GetResourcePolicy", "dynamodb:DeleteResourcePolicy"]}]}))
+    key = iam.create_access_key(UserName=name)["AccessKey"]
+    c = client("dynamodb", key["AccessKeyId"], key["SecretAccessKey"])
+
+    def calls(t):
+        policy = json.dumps({"Version": "2012-10-17", "Statement": [{
+            "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::000000000000:root"}, "Action": "dynamodb:GetItem",
+            "Resource": arn(t)}]})
+        return (("TagResource", lambda: c.tag_resource(ResourceArn=arn(t), Tags=[{"Key": "k", "Value": "v"}])),
+                ("ListTagsOfResource", lambda: c.list_tags_of_resource(ResourceArn=arn(t))),
+                ("UntagResource", lambda: c.untag_resource(ResourceArn=arn(t), TagKeys=["k"])),
+                ("PutResourcePolicy", lambda: c.put_resource_policy(ResourceArn=arn(t), Policy=policy)),
+                ("GetResourcePolicy", lambda: c.get_resource_policy(ResourceArn=arn(t))),
+                ("DeleteResourcePolicy", lambda: c.delete_resource_policy(ResourceArn=arn(t))))
+
+    for _action, call in calls(mine):
+        call()
+    for action, call in calls(other):
+        with pytest.raises(ClientError) as exc:
+            call()
+        error = exc.value.response
+        assert (error["ResponseMetadata"]["HTTPStatusCode"], error["Error"]["Code"], error["Error"]["Message"]) == (
+            400, "AccessDeniedException",
+            f"User: arn:aws:iam::000000000000:user/{name} is not authorized to perform: dynamodb:{action} on resource: "
+            f"{arn(other)} because no identity-based policy allows the dynamodb:{action} action")
