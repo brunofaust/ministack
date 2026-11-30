@@ -976,15 +976,28 @@ def test_ecr_load_held_image_reuses_an_image_the_daemon_already_holds():
         moved.images.get.return_value.tag.assert_called_once_with(uri.rsplit(":", 1)[0], tag="v1")
         moved.images.load.assert_not_called()
 
+        # containerd's image store names the image by its manifest digest: the ID recorded at load finds it.
+        ecr._loaded_image_ids.pop(digest(config), None)
+        containerd = MagicMock()
+        stored = MagicMock(id="sha256:" + "b" * 64, tags=[uri])
+        containerd.images.get.side_effect = lambda ref: stored if ref == stored.id and loads else (
+            (_ for _ in ()).throw(ImageNotFound(ref)))
+        loads = []
+        containerd.images.load.side_effect = lambda archive: loads.append(archive) or [stored]
+        assert ecr.load_held_image(containerd, uri, "arm64") == uri
+        assert ecr.load_held_image(containerd, uri, "arm64") == uri
+        assert len(loads) == 1, "the second start reused the first load"
+
         pinned = f"111122223333.dkr.ecr.us-east-2.amazonaws.com/reuse@{digest(index)}"
         by_digest = MagicMock()
-        by_digest.images.get.return_value = MagicMock(tags=[])
+        by_digest.images.get.return_value = MagicMock(id=digest(config), tags=[])
         assert ecr.load_held_image(by_digest, pinned, "arm64") == digest(config)
         by_digest.images.load.assert_not_called()
     finally:
         with request_scope("111122223333", "us-east-2"):
             for store in (ecr._repositories, ecr._layer_blobs, ecr._manifest_blobs, ecr._images):
                 store.pop("reuse", None)
+        ecr._loaded_image_ids.pop(digest(config), None)
 
 
 def test_ecr_held_image_archive_resolves_on_disk_blob_handles(ecr_blob_store):

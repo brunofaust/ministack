@@ -1586,19 +1586,30 @@ def held_image_config_digest(image, architecture):
     return config_digest if _DIGEST_RE.fullmatch(config_digest) else None
 
 
+# config digest -> the image ID the daemon gave it on load. containerd's image store names an image by its
+# manifest digest, not its config digest, so a loaded image is found again through the ID recorded here.
+_loaded_image_ids = {}
+_load_locks = {}
+_load_locks_guard = threading.Lock()
+
+
 def _already_loaded(docker_client, image, config_digest):
     """The reference to run *image* by when the daemon already holds that exact config, else None.
 
-    The classic image store names an image by its config digest, so a hit is the same image; the tag is
-    re-pointed at it, since another push may have moved it. A miss (or containerd's store, which names images
-    by manifest digest) means a real load."""
+    Looked up by the config digest (the classic store's image ID) and by the ID a previous load of the same
+    config got (containerd's store). The tag is re-pointed at the image, since another push may have moved it."""
     from docker.errors import DockerException, ImageNotFound
-    try:
-        present = docker_client.images.get(config_digest)
-    except (ImageNotFound, DockerException, AttributeError):
+    present = None
+    for candidate in dict.fromkeys(filter(None, (config_digest, _loaded_image_ids.get(config_digest)))):
+        try:
+            present = docker_client.images.get(candidate)
+            break
+        except (ImageNotFound, DockerException, AttributeError):
+            continue
+    if present is None:
         return None
     if "@" in image.rsplit("/", 1)[-1]:
-        return config_digest
+        return present.id if isinstance(present.id, str) and present.id else config_digest
     if ":" in image.rsplit("/", 1)[-1]:
         repository, _, tag = image.rpartition(":")
     else:
@@ -1612,15 +1623,25 @@ def load_held_image(docker_client, image, architecture=None):
     """Load an image this MiniStack holds into ``docker_client`` for ``architecture`` (the daemon's when None).
 
     Returns the reference to run it by, or None when it is not held here or has no image for that platform.
-    An image the daemon already holds (same config digest) is not assembled or loaded again."""
+    An image the daemon already holds (same config) is not assembled or loaded again, and concurrent starts of
+    one image wait for a single load (BD-3765: each load of a multi-GB image took minutes)."""
     if not architecture:
         reported = (docker_client.info() or {}).get("Architecture", "")
         architecture = _DOCKER_ARCHITECTURES.get(reported, reported)
     config_digest = held_image_config_digest(image, architecture)
-    if config_digest:
+    if not config_digest:
+        return _load_held_image_archive(docker_client, image, architecture)
+    with _load_locks_guard:
+        lock = _load_locks.setdefault(config_digest, threading.Lock())
+    with lock:
         reused = _already_loaded(docker_client, image, config_digest)
         if reused:
             return reused
+        return _load_held_image_archive(docker_client, image, architecture)
+
+
+def _load_held_image_archive(docker_client, image, architecture):
+    """Assemble the held image for *architecture*, load it and record the ID the daemon gave it."""
     built = held_image_archive(image, architecture)
     if built is None and _ptc_fetch_platform(image, architecture, docker_client):
         built = held_image_archive(image, architecture)
@@ -1629,10 +1650,13 @@ def load_held_image(docker_client, image, architecture=None):
     archive, config_digest = built
     with archive:  # a temp file streamed to the daemon; closing deletes it, load succeeds or not
         loaded = _transfer_client(docker_client).images.load(archive)
+    loaded_id = loaded[0].id if loaded else None
+    if isinstance(loaded_id, str) and loaded_id:
+        _loaded_image_ids[config_digest] = loaded_id
     if "@" not in image.rsplit("/", 1)[-1]:
         return image
     # An untagged load is named by its ID: the config digest on the classic store, the manifest digest on containerd's.
-    return loaded[0].id if loaded else config_digest
+    return loaded_id or config_digest
 
 
 def _v2_put_manifest(name, ref, headers, body):
