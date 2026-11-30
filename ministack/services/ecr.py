@@ -1558,13 +1558,69 @@ def _ptc_fetch_platform(image, architecture, docker_client):
             return False
 
 
+def held_image_config_digest(image, architecture):
+    """The config digest of the image this MiniStack holds for ``architecture``, without assembling it.
+
+    None when it is not held here or has no manifest for that platform."""
+    held = _held_image(image)
+    if held is None:
+        return None
+    account, region, repo, ref = held
+    with request_scope(account, region):
+        _digest, blob, media_type = _resolve_manifest(repo, ref)
+        manifests = _manifest_blobs.get(repo, {})
+    if blob is None:
+        return None
+    try:
+        manifest = json.loads(blob)
+        if manifest.get("mediaType", media_type) in _INDEX_MEDIA_TYPES or "manifests" in manifest:
+            chosen = next((m for m in manifest.get("manifests", [])
+                           if (m.get("platform") or {}).get("architecture") == architecture
+                           and (m.get("platform") or {}).get("os", "linux") == "linux"), None)
+            if chosen is None or chosen.get("digest") not in manifests:
+                return None
+            manifest = json.loads(manifests[chosen["digest"]])
+        config_digest = manifest["config"]["digest"]
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None
+    return config_digest if _DIGEST_RE.fullmatch(config_digest) else None
+
+
+def _already_loaded(docker_client, image, config_digest):
+    """The reference to run *image* by when the daemon already holds that exact config, else None.
+
+    The classic image store names an image by its config digest, so a hit is the same image; the tag is
+    re-pointed at it, since another push may have moved it. A miss (or containerd's store, which names images
+    by manifest digest) means a real load."""
+    from docker.errors import DockerException, ImageNotFound
+    try:
+        present = docker_client.images.get(config_digest)
+    except (ImageNotFound, DockerException, AttributeError):
+        return None
+    if "@" in image.rsplit("/", 1)[-1]:
+        return config_digest
+    if ":" in image.rsplit("/", 1)[-1]:
+        repository, _, tag = image.rpartition(":")
+    else:
+        repository, tag = image, "latest"
+    if f"{repository}:{tag}" not in (present.tags or []) and not present.tag(repository, tag=tag):
+        return None
+    return image
+
+
 def load_held_image(docker_client, image, architecture=None):
     """Load an image this MiniStack holds into ``docker_client`` for ``architecture`` (the daemon's when None).
 
-    Returns the reference to run it by, or None when it is not held here or has no image for that platform."""
+    Returns the reference to run it by, or None when it is not held here or has no image for that platform.
+    An image the daemon already holds (same config digest) is not assembled or loaded again."""
     if not architecture:
         reported = (docker_client.info() or {}).get("Architecture", "")
         architecture = _DOCKER_ARCHITECTURES.get(reported, reported)
+    config_digest = held_image_config_digest(image, architecture)
+    if config_digest:
+        reused = _already_loaded(docker_client, image, config_digest)
+        if reused:
+            return reused
     built = held_image_archive(image, architecture)
     if built is None and _ptc_fetch_platform(image, architecture, docker_client):
         built = held_image_archive(image, architecture)

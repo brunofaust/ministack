@@ -923,6 +923,70 @@ def test_ecr_held_image_archive_loads_as_its_repository_uri():
                 store.pop("held", None)
 
 
+def test_ecr_load_held_image_reuses_an_image_the_daemon_already_holds():
+    """A held image whose config digest the daemon already has is neither assembled nor loaded again; only
+    the tag is re-pointed when it moved. A miss still loads the assembled archive (BD-3765)."""
+    import gzip
+    import hashlib
+    import json as _json
+    from unittest.mock import MagicMock
+
+    from docker.errors import ImageNotFound
+
+    from ministack.core.responses import request_scope
+    from ministack.services import ecr
+
+    def digest(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    gz_layer = gzip.compress(b"layer-bytes")
+    config = b'{"rootfs": {"type": "layers"}}'
+    image = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+             "config": {"digest": digest(config)},
+             "layers": [{"digest": digest(gz_layer), "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip"}]}
+    image_raw = _json.dumps(image).encode()
+    index = _json.dumps({"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
+        {"digest": digest(image_raw), "platform": {"architecture": "arm64", "os": "linux"}}]}).encode()
+    with request_scope("111122223333", "us-east-2"):
+        ecr._repositories["reuse"] = {"repositoryName": "reuse"}
+        ecr._layer_blobs["reuse"] = {digest(config): config, digest(gz_layer): gz_layer}
+        ecr._manifest_blobs["reuse"] = {digest(image_raw): image_raw, digest(index): index}
+        ecr._images["reuse"] = [{"imageDigest": digest(index), "imageTags": ["v1"],
+                                 "imageManifestMediaType": "application/vnd.oci.image.index.v1+json"}]
+    uri = "111122223333.dkr.ecr.us-east-2.amazonaws.com/reuse:v1"
+    try:
+        assert ecr.held_image_config_digest(uri, "arm64") == digest(config)
+        assert ecr.held_image_config_digest(uri, "amd64") is None
+
+        missing = MagicMock()
+        missing.images.get.side_effect = ImageNotFound("no such image")
+        assert ecr.load_held_image(missing, uri, "arm64") == uri
+        missing.images.load.assert_called_once()
+
+        present = MagicMock()
+        present.images.get.return_value = MagicMock(tags=[uri])
+        assert ecr.load_held_image(present, uri, "arm64") == uri
+        present.images.get.assert_called_once_with(digest(config))
+        present.images.load.assert_not_called()
+        present.images.get.return_value.tag.assert_not_called()
+
+        moved = MagicMock()
+        moved.images.get.return_value = MagicMock(tags=[])
+        assert ecr.load_held_image(moved, uri, "arm64") == uri
+        moved.images.get.return_value.tag.assert_called_once_with(uri.rsplit(":", 1)[0], tag="v1")
+        moved.images.load.assert_not_called()
+
+        pinned = f"111122223333.dkr.ecr.us-east-2.amazonaws.com/reuse@{digest(index)}"
+        by_digest = MagicMock()
+        by_digest.images.get.return_value = MagicMock(tags=[])
+        assert ecr.load_held_image(by_digest, pinned, "arm64") == digest(config)
+        by_digest.images.load.assert_not_called()
+    finally:
+        with request_scope("111122223333", "us-east-2"):
+            for store in (ecr._repositories, ecr._layer_blobs, ecr._manifest_blobs, ecr._images):
+                store.pop("reuse", None)
+
+
 def test_ecr_held_image_archive_resolves_on_disk_blob_handles(ecr_blob_store):
     """BD-3633: layers and config pushed over the v2 API are stored as disk handles (BD-3083); the
     `docker load` archive must be assembled from their bytes, not report the image as not held."""
