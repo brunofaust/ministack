@@ -3393,6 +3393,26 @@ def test_ecs_task_runs_on_its_declared_runtime_platform(cpu_architecture, expect
     assert kwargs.get("platform") == expected_platform
 
 
+def test_ecs_container_runs_its_definitions_entrypoint_and_user():
+    """A container definition's entryPoint and user replace the image's, as on ECS; absent, the image's stay.
+
+    Without them a same-image init container (entryPoint = an init script, user 0) ran the service's own
+    entrypoint as the image user and crashed (BD-3782)."""
+    def build(cdef):
+        return ecs_service._build_run_kwargs(
+            {"name": "app", "image": "busybox:latest", **cdef}, {"networkMode": "bridge"}, {}, {}, None, False,
+            "task1234", "arn:aws:ecs:us-east-1:000000000000:task/c/task1234", None,
+            "arn:aws:ecs:us-east-1:000000000000:cluster/c",
+        )
+
+    init = build({"entryPoint": ["/usr/local/bin/init-volumes"], "user": "0", "command": ["--seed"]})
+    assert init["entrypoint"] == ["/usr/local/bin/init-volumes"]
+    assert init["user"] == "0"
+    assert init["command"] == ["--seed"]
+    plain = build({})
+    assert "entrypoint" not in plain and "user" not in plain
+
+
 # ---- Forced rolling deployments (simulated workers, no Docker) ----
 def _decoded(response):
     assert response[0] == 200, response
