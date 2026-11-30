@@ -6,10 +6,12 @@ import contextlib
 import datetime
 import hashlib
 import hmac
+import html
 import importlib
 import io
 import json
 import os
+import re
 import secrets
 import time
 import urllib.error
@@ -17,7 +19,7 @@ import urllib.request
 import uuid as _uuid_mod
 import zipfile
 import zlib
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 from urllib.parse import parse_qs as _parse_qs
 from urllib.parse import urlencode as _urlencode
 from urllib.parse import urlparse
@@ -469,7 +471,8 @@ def test_cognito_password_auth_reset_required_user_is_refused_until_reset(cognit
         UserPoolId=pid, ClientName="ResetRequiredApp",
         ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_ADMIN_USER_PASSWORD_AUTH"],
     )["UserPoolClient"]["ClientId"]
-    cognito_idp.admin_create_user(UserPoolId=pid, Username="ivy")
+    # AWS resets only a user with a verified email or phone number.
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="ivy", UserAttributes=[{"Name": "email", "Value": "ivy@example.com"}, {"Name": "email_verified", "Value": "true"}])
     cognito_idp.admin_set_user_password(UserPoolId=pid, Username="ivy", Password="IvyPass1!", Permanent=True)
     cognito_idp.admin_reset_user_password(UserPoolId=pid, Username="ivy")
 
@@ -516,7 +519,8 @@ def test_cognito_signup_and_confirm(cognito_idp):
 def test_cognito_forgot_password_and_confirm(cognito_idp):
     pid = cognito_idp.create_user_pool(PoolName="ForgotPwdPool")["UserPool"]["Id"]
     cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="ForgotApp")["UserPoolClient"]["ClientId"]
-    cognito_idp.admin_create_user(UserPoolId=pid, Username="henry")
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="henry", UserAttributes=[
+        {"Name": "email", "Value": "henry@example.com"}, {"Name": "email_verified", "Value": "true"}])
     cognito_idp.admin_set_user_password(UserPoolId=pid, Username="henry", Password="OldPass1!", Permanent=True)
 
     cognito_idp.forgot_password(ClientId=cid, Username="henry")
@@ -542,8 +546,11 @@ def test_cognito_confirmation_codes_checked_under_auth(monkeypatch):
     pid, cid, _ = _password_client_with_users(call, "alice", "bob")
     mismatch = ("CodeMismatchException", "Invalid verification code provided, please try again.")
     expired = ("ExpiredCodeException", "Invalid code provided, please request a code again.")
+    call("UpdateUserPool", UserPoolId=pid, AutoVerifiedAttributes=["email"])
+    call("AdminUpdateUserAttributes", UserPoolId=pid, Username="bob", UserAttributes=[
+        {"Name": "email", "Value": "bob@example.com"}, {"Name": "email_verified", "Value": "true"}])
 
-    call("SignUp", ClientId=cid, Username="carol", Password="Passw0rd!")
+    call("SignUp", ClientId=cid, Username="carol", Password="Passw0rd!", UserAttributes=[{"Name": "email", "Value": "carol@example.com"}])
     assert call("ConfirmSignUp", ClientId=cid, Username="carol", ConfirmationCode="000000") == mismatch
     assert call("AdminGetUser", UserPoolId=pid, Username="carol")["UserStatus"] == "UNCONFIRMED"
     assert call("ConfirmSignUp", ClientId=cid, Username="carol", ConfirmationCode="123456") == {}
@@ -2187,9 +2194,67 @@ def test_cognito_update_user_pool_client(cognito_idp):
     desc = cognito_idp.describe_user_pool_client(UserPoolId=pid, ClientId=cid)["UserPoolClient"]
     assert desc["ClientName"] == "UpdatedName"
 
+
+def test_cognito_user_pool_client_supported_identity_providers_must_exist(cognito_idp):
+    """A client can only name COGNITO or an identity provider the pool has; the match is case-sensitive."""
+    pid = cognito_idp.create_user_pool(PoolName="ClientIdpPool")["UserPool"]["Id"]
+
+    with pytest.raises(ClientError) as exc_info:
+        cognito_idp.create_user_pool_client(
+            UserPoolId=pid, ClientName="early", SupportedIdentityProviders=["NoSuchProvider"])
+    error = exc_info.value.response["Error"]
+    assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert error["Code"] == "InvalidParameterException"
+    assert error["Message"] == f"The provider NoSuchProvider does not exist for User Pool {pid}."
+    assert cognito_idp.list_user_pool_clients(UserPoolId=pid, MaxResults=10)["UserPoolClients"] == []
+
+    cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+    with pytest.raises(ClientError) as exc_info:
+        cognito_idp.update_user_pool_client(
+            UserPoolId=pid, ClientId=cid, SupportedIdentityProviders=["COGNITO", "NoSuchProvider"])
+    assert exc_info.value.response["Error"]["Code"] == "InvalidParameterException"
+    assert exc_info.value.response["Error"]["Message"] == (
+        f"The provider NoSuchProvider does not exist for User Pool {pid}.")
+    assert cognito_idp.describe_user_pool_client(
+        UserPoolId=pid, ClientId=cid)["UserPoolClient"].get("SupportedIdentityProviders", []) == []
+
+    # With several missing names, the first one in list order is named.
+    with pytest.raises(ClientError) as exc_info:
+        cognito_idp.update_user_pool_client(
+            UserPoolId=pid, ClientId=cid, SupportedIdentityProviders=["OtherMissing", "NoSuchProvider"])
+    assert "The provider OtherMissing does not exist" in exc_info.value.response["Error"]["Message"]
+
+    cognito_idp.create_identity_provider(
+        UserPoolId=pid, ProviderName="my-oidc", ProviderType="OIDC",
+        ProviderDetails={
+            "oidc_issuer": "https://idp.example.com",
+            "authorize_url": "https://idp.example.com/authorize",
+            "token_url": "https://idp.example.com/token",
+            "client_id": "oidc-client-id",
+            "client_secret": "oidc-client-secret",
+            "authorize_scopes": "openid",
+        },
+    )
+    for wrong_case in ("MY-OIDC", "cognito"):
+        with pytest.raises(ClientError) as exc_info:
+            cognito_idp.update_user_pool_client(
+                UserPoolId=pid, ClientId=cid, SupportedIdentityProviders=[wrong_case])
+        assert exc_info.value.response["Error"]["Message"] == (
+            f"The provider {wrong_case} does not exist for User Pool {pid}.")
+
+    updated = cognito_idp.update_user_pool_client(
+        UserPoolId=pid, ClientId=cid, SupportedIdentityProviders=["COGNITO", "my-oidc"])["UserPoolClient"]
+    assert updated["SupportedIdentityProviders"] == ["COGNITO", "my-oidc"]
+    assert cognito_idp.describe_user_pool_client(
+        UserPoolId=pid, ClientId=cid)["UserPoolClient"]["SupportedIdentityProviders"] == ["COGNITO", "my-oidc"]
+    created = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="late", SupportedIdentityProviders=["my-oidc"])["UserPoolClient"]
+    assert created["SupportedIdentityProviders"] == ["my-oidc"]
+
+
 def test_cognito_admin_reset_user_password(cognito_idp):
     pid = cognito_idp.create_user_pool(PoolName="ResetPwdPool")["UserPool"]["Id"]
-    cognito_idp.admin_create_user(UserPoolId=pid, Username="resetuser")
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="resetuser", UserAttributes=[{"Name": "email", "Value": "resetuser@example.com"}, {"Name": "email_verified", "Value": "true"}])
     cognito_idp.admin_set_user_password(UserPoolId=pid, Username="resetuser", Password="PassWord1!", Permanent=True)
     cognito_idp.admin_reset_user_password(UserPoolId=pid, Username="resetuser")
     user = cognito_idp.admin_get_user(UserPoolId=pid, Username="resetuser")
@@ -2814,8 +2879,8 @@ def _totp_code(secret_b32: str) -> str:
 
 
 def test_cognito_totp_full_flow(cognito_idp):
-    """Full TOTP MFA flow: SetUserPoolMfaConfig ON → AssociateSoftwareToken →
-    VerifySoftwareToken → InitiateAuth returns SOFTWARE_TOKEN_MFA challenge →
+    """Full TOTP MFA flow: SetUserPoolMfaConfig ON → InitiateAuth returns MFA_SETUP →
+    AssociateSoftwareToken / VerifySoftwareToken on its session → SOFTWARE_TOKEN_MFA challenge →
     RespondToAuthChallenge with any code returns tokens."""
     pid = cognito_idp.create_user_pool(PoolName="qa-totp-full")["UserPool"]["Id"]
     cid = cognito_idp.create_user_pool_client(
@@ -2838,29 +2903,40 @@ def test_cognito_totp_full_flow(cognito_idp):
     cognito_idp.admin_create_user(UserPoolId=pid, Username="totp-user", TemporaryPassword="TmpPass1!")
     cognito_idp.admin_set_user_password(UserPoolId=pid, Username="totp-user", Password="PermPass1!", Permanent=True)
 
-    # Enroll TOTP: associate → get tokens first (MFA not yet enrolled, pool is ON but no enrollment)
-    # Pool ON with no enrollment → auth succeeds so user can enroll
+    # Pool ON with no enrolment: AWS answers MFA_SETUP, and enrolment runs on its session (no access token yet).
     auth = cognito_idp.admin_initiate_auth(
         UserPoolId=pid,
         ClientId=cid,
         AuthFlow="ADMIN_USER_PASSWORD_AUTH",
         AuthParameters={"USERNAME": "totp-user", "PASSWORD": "PermPass1!"},
     )
-    access_token = auth["AuthenticationResult"]["AccessToken"]
+    assert auth["ChallengeName"] == "MFA_SETUP" and "AuthenticationResult" not in auth
+    assert auth["ChallengeParameters"]["MFAS_CAN_SETUP"] == '["SOFTWARE_TOKEN_MFA"]'
 
-    # Associate software token
-    assoc = cognito_idp.associate_software_token(AccessToken=access_token)
+    # Answering MFA_SETUP before enrolling gives no tokens.
+    again = cognito_idp.admin_respond_to_auth_challenge(
+        UserPoolId=pid, ClientId=cid, ChallengeName="MFA_SETUP", Session=auth["Session"],
+        ChallengeResponses={"USERNAME": "totp-user"})
+    assert again["ChallengeName"] == "MFA_SETUP" and "AuthenticationResult" not in again
+
+    assoc = cognito_idp.associate_software_token(Session=again["Session"])
     assert "SecretCode" in assoc
     assert len(assoc["SecretCode"]) > 0
 
     # A wrong code is refused — that refusal is what an MFA test exists for.
     with pytest.raises(ClientError) as exc:
-        cognito_idp.verify_software_token(AccessToken=access_token, UserCode="000000")
+        cognito_idp.verify_software_token(Session=assoc["Session"], UserCode="000000")
     assert exc.value.response["Error"]["Code"] == "EnableSoftwareTokenMFAException"
 
     verify = cognito_idp.verify_software_token(
-        AccessToken=access_token, UserCode=_totp_code(assoc["SecretCode"]))
+        Session=assoc["Session"], UserCode=_totp_code(assoc["SecretCode"]))
     assert verify["Status"] == "SUCCESS"
+
+    # MFA_SETUP answered with VerifySoftwareToken's session: AWS then asks for a code.
+    setup = cognito_idp.admin_respond_to_auth_challenge(
+        UserPoolId=pid, ClientId=cid, ChallengeName="MFA_SETUP", Session=verify["Session"],
+        ChallengeResponses={"USERNAME": "totp-user", "SESSION": verify["Session"]})
+    assert setup["ChallengeName"] == "SOFTWARE_TOKEN_MFA"
 
     # Now auth should return SOFTWARE_TOKEN_MFA challenge
     auth2 = cognito_idp.admin_initiate_auth(
@@ -3347,14 +3423,7 @@ def _setup_saml_pool(cognito_idp, lambda_config=None):
     pid = cognito_idp.create_user_pool(
         PoolName="FedPool", **({"LambdaConfig": lambda_config} if lambda_config else {}),
     )["UserPool"]["Id"]
-    client = cognito_idp.create_user_pool_client(
-        UserPoolId=pid,
-        ClientName="FedApp",
-        CallbackURLs=["http://localhost:3000/callback"],
-        AllowedOAuthFlows=["code"],
-        AllowedOAuthScopes=["openid", "email"],
-        SupportedIdentityProviders=["TestSAML"],
-    )["UserPoolClient"]
+    # A client can only name a provider the pool already has.
     cognito_idp.create_identity_provider(
         UserPoolId=pid,
         ProviderName="TestSAML",
@@ -3365,6 +3434,14 @@ def _setup_saml_pool(cognito_idp, lambda_config=None):
             "name": "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
         },
     )
+    client = cognito_idp.create_user_pool_client(
+        UserPoolId=pid,
+        ClientName="FedApp",
+        CallbackURLs=["http://localhost:3000/callback"],
+        AllowedOAuthFlows=["code"],
+        AllowedOAuthScopes=["openid", "email"],
+        SupportedIdentityProviders=["TestSAML"],
+    )["UserPoolClient"]
     return pid, client["ClientId"]
 
 
@@ -3832,14 +3909,7 @@ def _setup_oidc_pool(cognito_idp, token_url, lambda_config=None, attribute_mappi
     pid = cognito_idp.create_user_pool(
         PoolName="OIDCFedPool", **({"LambdaConfig": lambda_config} if lambda_config else {}),
     )["UserPool"]["Id"]
-    client = cognito_idp.create_user_pool_client(
-        UserPoolId=pid,
-        ClientName="OIDCApp",
-        CallbackURLs=["http://localhost:3000/callback"],
-        AllowedOAuthFlows=["code"],
-        AllowedOAuthScopes=["openid", "email"],
-        SupportedIdentityProviders=["TestOIDC"],
-    )["UserPoolClient"]
+    # A client can only name a provider the pool already has.
     cognito_idp.create_identity_provider(
         UserPoolId=pid,
         ProviderName="TestOIDC",
@@ -3854,6 +3924,14 @@ def _setup_oidc_pool(cognito_idp, token_url, lambda_config=None, attribute_mappi
         },
         AttributeMapping=attribute_mapping or {"email": "email", "name": "name"},
     )
+    client = cognito_idp.create_user_pool_client(
+        UserPoolId=pid,
+        ClientName="OIDCApp",
+        CallbackURLs=["http://localhost:3000/callback"],
+        AllowedOAuthFlows=["code"],
+        AllowedOAuthScopes=["openid", "email"],
+        SupportedIdentityProviders=["TestOIDC"],
+    )["UserPoolClient"]
     return pid, client["ClientId"]
 
 
@@ -4438,6 +4516,18 @@ def test_oauth2_authorize_shows_login_form():
     assert 'username' in html
     assert 'password' in html
     assert client_id in html
+
+
+def test_oauth2_authorize_identity_provider_cognito_shows_login_form():
+    # identity_provider=COGNITO names the pool's own sign-in, as Amplify signInWithRedirect sends it.
+    cognito_idp = make_client('cognito-idp')
+    _pool_id, client = _setup_pool_with_user(cognito_idp)
+    status, _headers, body = _get(f'{ENDPOINT}/oauth2/authorize?response_type=code'
+                                  f'&client_id={client["ClientId"]}'
+                                  f'&redirect_uri=http://localhost:3000/callback'
+                                  f'&scope=openid&identity_provider=COGNITO')
+    assert status == 200
+    assert '<form' in body.decode('utf-8')
 
 
 def test_oauth2_authorize_invalid_client():
@@ -5481,6 +5571,167 @@ def test_oauth2_token_refresh_token():
     resp2 = json.loads(body2)
     assert 'access_token' in resp2
     assert 'id_token' in resp2
+
+
+
+def test_oauth2_token_refresh_token_expires_with_the_client():
+    cognito_idp = make_client('cognito-idp')
+    pool_id, _ = _setup_pool_with_user(cognito_idp)
+    client_id = cognito_idp.create_user_pool_client(
+        UserPoolId=pool_id, ClientName='long-lived',
+        ExplicitAuthFlows=['ALLOW_ADMIN_USER_PASSWORD_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH'],
+        AccessTokenValidity=12, TokenValidityUnits={'AccessToken': 'hours'},
+    )['UserPoolClient']['ClientId']
+    refresh_token = cognito_idp.admin_initiate_auth(
+        UserPoolId=pool_id, ClientId=client_id, AuthFlow='ADMIN_USER_PASSWORD_AUTH',
+        AuthParameters={'USERNAME': 'testuser', 'PASSWORD': 'TestPass1!'},
+    )['AuthenticationResult']['RefreshToken']
+
+    status, _, body = _post_form(f'{ENDPOINT}/oauth2/token', {
+        'grant_type': 'refresh_token', 'refresh_token': refresh_token, 'client_id': client_id})
+
+    assert status == 200
+    resp = json.loads(body)
+    claims = _decode_jwt_claims(resp['access_token'])
+    assert resp['expires_in'] == claims['exp'] - claims['iat'] == 43200
+
+
+_RESOURCE = 'https://api.example.com/api/mcp/plugin'
+
+
+def _resource_code(client_id, resource):
+    """The authorization code a sign-in started with ?resource= gets, through the fields the sign-in page carries."""
+    _, _, page = _get(_authorize_url(client_id) + '&' + urllib.parse.urlencode({'resource': resource}))
+    carried = re.search(r'name="resource" value="([^"]*)"', page.decode('utf-8')).group(1)
+    return carried, _do_login_and_get_code(None, client_id, {'resource': html.unescape(carried)})
+
+
+def _resource_tokens(client_id, code, **extra):
+    status, _, body = _post_form(f'{ENDPOINT}/oauth2/token', {
+        'grant_type': 'authorization_code', 'code': code, 'client_id': client_id,
+        'redirect_uri': 'http://localhost:3000/callback', **extra})
+    return status, json.loads(body)
+
+
+def test_oauth2_resource_binds_the_access_token_audience_on_managed_login():
+    """Managed login (version 2) binds a registered RFC 8707 resource, sent to /authorize, to the access token's aud."""
+    cognito_idp = make_client('cognito-idp')
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    client_id = client['ClientId']
+    try:
+        cognito_idp.create_user_pool_domain(UserPoolId=pool_id, Domain=f'res-{pool_id[-8:].lower()}', ManagedLoginVersion=2)
+        cognito_idp.create_resource_server(UserPoolId=pool_id, Identifier=_RESOURCE, Name='mcp')
+
+        carried, code = _resource_code(client_id, _RESOURCE)
+        assert carried == _RESOURCE
+        status, tokens = _resource_tokens(client_id, code, resource='https://other.example.com/')
+        assert status == 200
+        assert _decode_jwt_claims(tokens['access_token'])['aud'] == _RESOURCE
+        assert _decode_jwt_claims(tokens['id_token'])['aud'] == client_id
+
+        status, refreshed = _post_form(f'{ENDPOINT}/oauth2/token', {
+            'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'], 'client_id': client_id})[::2]
+        assert _decode_jwt_claims(json.loads(refreshed)['access_token'])['aud'] == _RESOURCE
+        api = cognito_idp.get_tokens_from_refresh_token(ClientId=client_id, RefreshToken=tokens['refresh_token'])
+        assert _decode_jwt_claims(api['AuthenticationResult']['AccessToken'])['aud'] == _RESOURCE
+
+        status, tokens = _resource_tokens(client_id, _do_login_and_get_code(None, client_id), resource=_RESOURCE)
+        assert 'aud' not in _decode_jwt_claims(tokens['access_token']), "a resource sent only to /oauth2/token is ignored"
+        status, refreshed = _post_form(f'{ENDPOINT}/oauth2/token', {
+            'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'], 'client_id': client_id,
+            'resource': _RESOURCE})[::2]
+        assert 'aud' not in _decode_jwt_claims(json.loads(refreshed)['access_token'])
+
+        for unregistered in ('https://unregistered.example.com/x', _RESOURCE + '/'):
+            _, code = _resource_code(client_id, unregistered)
+            assert _resource_tokens(client_id, code) == (400, {'error': 'invalid_grant'})
+    finally:
+        cognito_idp.delete_user_pool_domain(UserPoolId=pool_id, Domain=f'res-{pool_id[-8:].lower()}')
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_oauth2_resource_follows_the_domain_the_request_names(cognito_idp):
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    client_id = client['ClientId']
+    prefix = f'dom-{pool_id[-8:].lower()}'
+    custom = f'{prefix}.example.com'
+    try:
+        cognito_idp.create_user_pool_domain(UserPoolId=pool_id, Domain=prefix, ManagedLoginVersion=1)
+        cognito_idp.create_user_pool_domain(UserPoolId=pool_id, Domain=custom, ManagedLoginVersion=2,
+                                            CustomDomainConfig={'CertificateArn': 'arn:aws:acm:us-east-1:000000000000:certificate/x'})
+        cognito_idp.create_resource_server(UserPoolId=pool_id, Identifier=_RESOURCE, Name='mcp')
+        for host, bound in ((custom, True), (f'{prefix}.auth.us-east-1.amazoncognito.com', False)):
+            req = urllib.request.Request(
+                _authorize_url(client_id) + '&' + urllib.parse.urlencode({'resource': _RESOURCE}), headers={'Host': host})
+            page = urllib.request.urlopen(req).read().decode('utf-8')
+            carried = re.search(r'name="resource" value="([^"]*)"', page).group(1)
+            assert carried == (_RESOURCE if bound else ''), host
+    finally:
+        for domain in (prefix, custom):
+            cognito_idp.delete_user_pool_domain(UserPoolId=pool_id, Domain=domain)
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_oauth2_resource_through_choice_based_sign_in(cognito_idp):
+    pool_id, client = _setup_pool_with_user(
+        cognito_idp, generate_secret=False, explicit_auth_flows=['ALLOW_USER_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH'])
+    client_id = client['ClientId']
+    domain = f'cb-{pool_id[-8:].lower()}'
+    try:
+        cognito_idp.create_user_pool_domain(UserPoolId=pool_id, Domain=domain, ManagedLoginVersion=2)
+        cognito_idp.create_resource_server(UserPoolId=pool_id, Identifier=_RESOURCE, Name='mcp')
+        _, _, page = _get(_authorize_url(client_id) + '&' + urllib.parse.urlencode({'resource': _RESOURCE}))
+        fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page.decode('utf-8')))
+        assert fields['resource'] == _RESOURCE
+        status, _, body = _post_form(f'{ENDPOINT}/login', {**{k: html.unescape(v) for k, v in fields.items()},
+                                                          'username': 'testuser'})
+        ua_token = _extract_ua_token(body.decode('utf-8'))
+        status, headers, _ = _post_form(f'{ENDPOINT}/login', {'ua_token': ua_token, 'challenge': 'PASSWORD',
+                                                              'password': 'TestPass1!'}, follow_redirects=False)
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(headers['location']).query)['code'][0]
+        assert _decode_jwt_claims(_resource_tokens(client_id, code)[1]['access_token'])['aud'] == _RESOURCE
+    finally:
+        cognito_idp.delete_user_pool_domain(UserPoolId=pool_id, Domain=domain)
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_oauth2_resource_survives_the_hosted_totp_challenge(cognito_idp):
+    pool_id, client_id = _totp_pool(cognito_idp)
+    domain = f'mfa-{pool_id[-8:].lower()}'
+    try:
+        cognito_idp.create_user_pool_domain(UserPoolId=pool_id, Domain=domain, ManagedLoginVersion=2)
+        cognito_idp.create_resource_server(UserPoolId=pool_id, Identifier=_RESOURCE, Name='mcp')
+        secret = _enrol_totp_by_api(cognito_idp, client_id)
+        status, _, body = _post_form(f'{ENDPOINT}/login', {
+            **_hosted_oauth(client_id), 'resource': _RESOURCE, 'username': 'testuser', 'password': 'TestPass1!'},
+            follow_redirects=False)
+        mfa_token = _hidden(body.decode(), 'mfa_token')
+        status, headers, _ = _hosted_mfa(mfa_token, client_id, authentication_code=_totp_code(secret))
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(headers['location']).query)['code'][0]
+        assert _decode_jwt_claims(_resource_tokens(client_id, code)[1]['access_token'])['aud'] == _RESOURCE
+    finally:
+        cognito_idp.delete_user_pool_domain(UserPoolId=pool_id, Domain=domain)
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_oauth2_resource_is_ignored_by_the_classic_hosted_ui():
+    cognito_idp = make_client('cognito-idp')
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    client_id = client['ClientId']
+    try:
+        cognito_idp.create_user_pool_domain(UserPoolId=pool_id, Domain=f'cls-{pool_id[-8:].lower()}', ManagedLoginVersion=1)
+        cognito_idp.create_resource_server(UserPoolId=pool_id, Identifier=_RESOURCE, Name='mcp')
+        for resource in (_RESOURCE, 'https://unregistered.example.com/x'):
+            carried, code = _resource_code(client_id, resource)
+            assert carried == ''
+            status, tokens = _resource_tokens(client_id, code)
+            assert status == 200
+            assert 'aud' not in _decode_jwt_claims(tokens['access_token'])
+            posted = _do_login_and_get_code(None, client_id, {'resource': resource})
+            assert 'aud' not in _decode_jwt_claims(_resource_tokens(client_id, posted)[1]['access_token'])
+    finally:
+        cognito_idp.delete_user_pool_domain(UserPoolId=pool_id, Domain=f'cls-{pool_id[-8:].lower()}')
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
 
 
 def _scoped_code_client(cognito_idp, scopes):
@@ -7385,7 +7636,7 @@ def test_cognito_id_token_verified_flags_are_booleans(cognito_idp):
 def test_cognito_username_attributes_sign_up_username_is_sub(cognito_idp):
     """SignUp in a UsernameAttributes pool stores the email as an alias and the sub as Username."""
     pid = cognito_idp.create_user_pool(
-        PoolName="SignUpUsernameIsSub", UsernameAttributes=["email"],
+        PoolName="SignUpUsernameIsSub", UsernameAttributes=["email"], AutoVerifiedAttributes=["email"],
     )["UserPool"]["Id"]
     cid = cognito_idp.create_user_pool_client(
         UserPoolId=pid, ClientName="c", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"],
@@ -7982,7 +8233,7 @@ def test_cognito_admin_create_user_uses_pool_email_configuration(cognito_idp):
 
 
 def test_cognito_signup_sends_verification_email(cognito_idp):
-    pid = cognito_idp.create_user_pool(PoolName="SignupVerifyPool")["UserPool"]["Id"]
+    pid = cognito_idp.create_user_pool(PoolName="SignupVerifyPool", AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
     cid = cognito_idp.create_user_pool_client(
         UserPoolId=pid, ClientName="VerifyApp",
     )["UserPoolClient"]["ClientId"]
@@ -8009,7 +8260,7 @@ def test_cognito_forgot_password_sends_verification_email(cognito_idp):
     cognito_idp.admin_create_user(
         UserPoolId=pid,
         Username="forgetter",
-        UserAttributes=[{"Name": "email", "Value": email}],
+        UserAttributes=[{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}],
         TemporaryPassword="TempPw1!ff",
         MessageAction="SUPPRESS",
     )
@@ -8022,7 +8273,7 @@ def test_cognito_forgot_password_sends_verification_email(cognito_idp):
 
 
 def test_cognito_resend_confirmation_code_sends_email(cognito_idp):
-    pid = cognito_idp.create_user_pool(PoolName="ResendCodePool")["UserPool"]["Id"]
+    pid = cognito_idp.create_user_pool(PoolName="ResendCodePool", AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
     cid = cognito_idp.create_user_pool_client(
         UserPoolId=pid, ClientName="ResendCodeApp",
     )["UserPoolClient"]["ClientId"]
@@ -8185,7 +8436,7 @@ def test_cognito_user_pools_and_domains_are_region_scoped():
 def test_cognito_unsigned_user_pool_operations_pin_the_owning_region():
     west = _regional_cognito_client("cognito-idp", "eu-central-1")
     suffix = _uuid_mod.uuid4().hex[:10]
-    pool_id = west.create_user_pool(PoolName=f"unsigned-{suffix}")["UserPool"]["Id"]
+    pool_id = west.create_user_pool(PoolName=f"unsigned-{suffix}", AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
     client_id = west.create_user_pool_client(
         UserPoolId=pool_id,
         ClientName=f"unsigned-{suffix}",
@@ -10847,6 +11098,43 @@ def test_cognito_admin_link_provider_errors(cognito_idp):
     assert exc_info.value.response["Error"]["Code"] == "LimitExceededException"
 
 
+def test_cognito_admin_link_provider_refuses_a_provider_the_pool_does_not_have(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName="LinkUnknownProviderPool")["UserPool"]["Id"]
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="alice", MessageAction="SUPPRESS")
+    dest = {"ProviderName": "Cognito", "ProviderAttributeValue": "alice"}
+    source = {"ProviderName": "NoSuchProvider", "ProviderAttributeName": "Cognito_Subject",
+              "ProviderAttributeValue": "external-123"}
+
+    with pytest.raises(ClientError) as exc_info:
+        cognito_idp.admin_link_provider_for_user(
+            UserPoolId=pid, DestinationUser=dest, SourceUser=source)
+    assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert exc_info.value.response["Error"]["Code"] == "InvalidParameterException"
+    assert exc_info.value.response["Error"]["Message"] == (
+        "SourceProviderName must match a Provider that is configured for the User Pool")
+    attrs = {a["Name"] for a in cognito_idp.admin_get_user(
+        UserPoolId=pid, Username="alice")["UserAttributes"]}
+    assert "identities" not in attrs
+
+    # With the provider in the pool, the same call links the user.
+    cognito_idp.create_identity_provider(
+        UserPoolId=pid, ProviderName="NoSuchProvider", ProviderType="OIDC",
+        ProviderDetails={
+            "oidc_issuer": "https://idp.example.com",
+            "authorize_url": "https://idp.example.com/authorize",
+            "token_url": "https://idp.example.com/token",
+            "client_id": "oidc-client-id",
+            "client_secret": "oidc-client-secret",
+            "authorize_scopes": "openid",
+        },
+    )
+    cognito_idp.admin_link_provider_for_user(
+        UserPoolId=pid, DestinationUser=dest, SourceUser=source)
+    attrs = {a["Name"]: a["Value"] for a in cognito_idp.admin_get_user(
+        UserPoolId=pid, Username="alice")["UserAttributes"]}
+    assert json.loads(attrs["identities"])[0]["providerName"] == "NoSuchProvider"
+
+
 def test_cognito_admin_link_provider_rejects_an_already_signed_in_user(
     cognito_idp,
 ):
@@ -10940,6 +11228,8 @@ def test_cognito_user_pool_keeps_mfa_and_attribute_update_settings(cognito_idp):
     pool = cognito_idp.create_user_pool(
         PoolName="qa-pool-settings",
         MfaConfiguration="OPTIONAL",
+        AutoVerifiedAttributes=["email", "phone_number"],
+        SmsConfiguration={"SnsCallerArn": "arn:aws:iam::000000000000:role/qa-sms", "ExternalId": "qa"},
         UserAttributeUpdateSettings={
             "AttributesRequireVerificationBeforeUpdate": ["email", "phone_number"]
         },
@@ -10958,6 +11248,7 @@ def test_cognito_user_pool_keeps_mfa_and_attribute_update_settings(cognito_idp):
     cognito_idp.update_user_pool(
         UserPoolId=pid,
         MfaConfiguration="OPTIONAL",
+        AutoVerifiedAttributes=["email"],
         UserAttributeUpdateSettings={
             "AttributesRequireVerificationBeforeUpdate": ["email"]
         },
@@ -10987,7 +11278,7 @@ def test_cognito_user_pool_keeps_mfa_and_attribute_update_settings(cognito_idp):
 
 def _pool_with_client(cognito_idp, prevent):
     """A pool plus an app client with a given PreventUserExistenceErrors value."""
-    pid = cognito_idp.create_user_pool(PoolName="ExistencePool")["UserPool"]["Id"]
+    pid = cognito_idp.create_user_pool(PoolName="ExistencePool", AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
     cid = cognito_idp.create_user_pool_client(
         UserPoolId=pid,
         ClientName="existence",
@@ -10996,7 +11287,8 @@ def _pool_with_client(cognito_idp, prevent):
         PreventUserExistenceErrors=prevent,
     )["UserPoolClient"]["ClientId"]
     cognito_idp.admin_create_user(
-        UserPoolId=pid, Username="known@example.test", MessageAction="SUPPRESS",
+        UserPoolId=pid, Username="known@example.test", MessageAction="SUPPRESS", UserAttributes=[
+            {"Name": "email", "Value": "known@example.test"}, {"Name": "email_verified", "Value": "true"}],
     )
     cognito_idp.admin_set_user_password(
         UserPoolId=pid, Username="known@example.test",
@@ -11120,15 +11412,26 @@ def test_cognito_prevent_user_existence_errors_delivery_details_identical(cognit
     """
     _pid, cid = _pool_with_client(cognito_idp, "ENABLED")
     real = "known@example.test"          # exists
-    unknown = "kevin@elsewhere.test"     # does not — same mask: k***@e***.test
+    unknown = "kevin@elsewhere.test"     # does not — same mask: k***@e***
 
     for call in ("forgot_password", "resend_confirmation_code"):
         send = getattr(cognito_idp, call)
         a = send(ClientId=cid, Username=real)["CodeDeliveryDetails"]
         b = send(ClientId=cid, Username=unknown)["CodeDeliveryDetails"]
         assert a == b, f"{call} distinguishes the two users: {a} vs {b}"
-        assert a["Destination"] == "k****@e****"
+        assert a["Destination"] == "k***@e***"
         assert real not in a["Destination"]
+
+
+def test_cognito_prevent_user_existence_errors_invents_a_destination_for_other_usernames(cognito_idp):
+    _pid, cid = _pool_with_client(cognito_idp, "ENABLED")
+    forgot = cognito_idp.forgot_password(ClientId=cid, Username="nobody18")["CodeDeliveryDetails"]
+    resent = cognito_idp.resend_confirmation_code(ClientId=cid, Username="nobody18")["CodeDeliveryDetails"]
+    assert (forgot["DeliveryMedium"], forgot["AttributeName"]) == ("SMS", "phone_number")
+    assert re.fullmatch(r"\+\*{7}\d{4}", forgot["Destination"])
+    assert (resent["DeliveryMedium"], resent["AttributeName"]) == ("EMAIL", "email")
+    assert re.fullmatch(r"n\*\*\*@[a-z]\*\*\*", resent["Destination"])
+    assert cognito_idp.forgot_password(ClientId=cid, Username="nobody18")["CodeDeliveryDetails"] == forgot
 
 
 def test_cognito_prevent_user_existence_errors_admin_directory_still_reports(cognito_idp):
@@ -12100,7 +12403,7 @@ def test_cognito_secret_hash_dispatch_prevents_side_effects(monkeypatch, action,
     monkeypatch.setattr(mod, "_refresh_tokens", {})
     monkeypatch.setattr(mod, "_challenge_sessions", {})
     monkeypatch.setattr(mod, "_revoked_tokens", set())
-    pid = json.loads(mod._create_user_pool({"PoolName": "SecretHashDispatch"})[2])["UserPool"]["Id"]
+    pid = json.loads(mod._create_user_pool({"PoolName": "SecretHashDispatch", "AutoVerifiedAttributes": ["email"]})[2])["UserPool"]["Id"]
     client = json.loads(mod._create_user_pool_client({
         "UserPoolId": pid, "ClientName": "app", "GenerateSecret": not hash_kind.startswith("no-secret"),
         "ExplicitAuthFlows": ["ALLOW_USER_PASSWORD_AUTH", "ALLOW_ADMIN_USER_PASSWORD_AUTH"],
@@ -12108,7 +12411,8 @@ def test_cognito_secret_hash_dispatch_prevents_side_effects(monkeypatch, action,
     cid = client["ClientId"]
     mod._admin_create_user({
         "UserPoolId": pid, "Username": "existing", "TemporaryPassword": "Correct1!",
-        "MessageAction": "SUPPRESS", "UserAttributes": [{"Name": "email", "Value": "existing@example.test"}],
+        "MessageAction": "SUPPRESS", "UserAttributes": [
+            {"Name": "email", "Value": "existing@example.test"}, {"Name": "email_verified", "Value": "true"}],
     })
     mod._admin_set_user_password({
         "UserPoolId": pid, "Username": "existing", "Password": "Correct1!", "Permanent": True,
@@ -12139,6 +12443,8 @@ def test_cognito_secret_hash_dispatch_prevents_side_effects(monkeypatch, action,
                 existing.update(UserStatus="UNCONFIRMED", _confirmation_code="123456")
             else:
                 existing["_reset_code"] = "654321"
+        if action == "ResendConfirmationCode":
+            mod._user_pools[pid]["_users"]["existing"]["UserStatus"] = "UNCONFIRMED"
         hash_container, hash_key = payload, "SecretHash"
     if action.startswith("Admin"):
         payload["UserPoolId"] = pid
@@ -12657,6 +12963,42 @@ def _oidc_idpresponse(cid):
         return e.code, (e.headers.get("Location", "") if e.code == 302 else e.read())
 
 
+def test_cognito_oidc_federation_mapped_claim_values(cognito_idp):
+    """Mapped claim values as captured from Cognito: compact JSON, or "[a, b]" with escapes when an element needs them."""
+    expected = {
+        "roles": (["FOO_BAR", "Document.Read", "a b", "c~d", "e/f", "g+h", "x,y", "[z]", "ü", "a*b", "1-2", "%"],
+                  "[FOO_BAR, Document.Read, a b, c%7Ed, e%2Ff, g%2Bh, x%2Cy, %5Bz%5D, %C3%BC, a*b, 1-2, %25]"),
+        "mixed": (["a", 1, None, {"k": "v"}, ["n"]], "[a, 1, null, %7B%22k%22%3A%22v%22%7D, %5B%22n%22%5D]"),
+        "nested": ([["x", "y"], "a"], "[%5B%22x%22%2C%22y%22%5D, a]"),
+        "objone": ([{"k": "v"}], "[%7B%22k%22%3A%22v%22%7D]"),
+        "plain": (["a", 1, 2.5, True, False], '["a",1,2.5,true,false]'),
+        "nums": ([1.0, 2], "[1.0,2]"),
+        "spaced": (["a", " b "], '["a"," b "]'),
+        "withnull": ([None, "a"], '[null,"a"]'),
+        "one": (["solo"], '["solo"]'),
+        "blank": ([""], '[""]'),
+        "empty": ([], "[]"),
+        "single": ("a b/c~d", "a b/c~d"),
+        "flag": (True, "true"),
+        "count": (42, "42"),
+        "ratio": (2.5, "2.5"),
+        "obj": ({"k": "v"}, '{"k":"v"}'),
+    }
+    claims = {"sub": "oidc-flat", "gone": None, "amr": ["pwd", "mfa"], **{k: v for k, (v, _) in expected.items()}}
+    token_url, _recorded, stop = _start_fake_oidc_idp(claims)
+    try:
+        mapping = {f"custom:{k}": k for k in [*expected, "gone"]}
+        pid, cid = _setup_oidc_pool(cognito_idp, token_url, attribute_mapping=mapping)
+        status, _ = _oidc_idpresponse(cid)
+        assert status == 302
+        user = cognito_idp.admin_get_user(UserPoolId=pid, Username="TestOIDC_oidc-flat")
+        attrs = {a["Name"]: a["Value"] for a in user["UserAttributes"]}
+        assert {k[7:]: v for k, v in attrs.items() if k.startswith("custom:")} == {k: s for k, (_, s) in expected.items()}
+        assert "amr" not in attrs
+    finally:
+        stop()
+
+
 def test_cognito_inbound_federation_trigger_failure_fails_oidc_sign_in(cognito_idp, lam):
     handler = "def handler(event, ctx):\n    raise Exception('bad claims')\n"
     fn_arn = _create_inbound_federation_lambda(lam, "ministack-inbound-fed-oidc-reject", handler)
@@ -13146,3 +13488,2198 @@ def test_managed_login_branding_merged_settings(cognito_idp):
         assert defaults["Settings"] == DEFAULT_SETTINGS
     finally:
         cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+# ---------------------------------------------------------------------------
+# Custom email sender (events and ciphertext as AWS sent them in eu-west-2, 2026-11-04; the codes
+# themselves are MiniStack's fixed ones)
+# ---------------------------------------------------------------------------
+
+_FORWARD_TO_QUEUE = (
+    "import json, os, urllib.request\n"
+    "def handler(event, ctx):\n"
+    "    if os.environ.get('FAIL') == '1':\n"
+    "        raise Exception('the sender failed')\n"
+    "    body = json.dumps({'QueueUrl': os.environ['QUEUE'], 'MessageBody': json.dumps(event)}).encode()\n"
+    "    req = urllib.request.Request(os.environ['AWS_ENDPOINT_URL'], data=body, method='POST', headers={\n"
+    "        'Content-Type': 'application/x-amz-json-1.0', 'X-Amz-Target': 'AmazonSQS.SendMessage'})\n"
+    "    urllib.request.urlopen(req, timeout=5).read()\n"
+)
+
+
+def _custom_email_sender(lam, sqs, kms_client, fail=False):
+    """A sender Lambda forwarding every event to a queue, and the pool's LambdaConfig for it.
+    _drop_custom_email_sender removes all three."""
+    name = f"custom-sender-{_uuid_mod.uuid4().hex[:8]}"
+    queue_url = sqs.create_queue(QueueName=name)["QueueUrl"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", _FORWARD_TO_QUEUE)
+    fn_arn = lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role="arn:aws:iam::000000000000:role/test-role",
+        Handler="index.handler", Code={"ZipFile": buf.getvalue()}, Timeout=10,
+        Environment={"Variables": {"QUEUE": queue_url, "FAIL": "1" if fail else "0"}},
+    )["FunctionArn"]
+    key_arn = kms_client.create_key()["KeyMetadata"]["Arn"]
+    config = {"KMSKeyID": key_arn, "CustomEmailSender": {"LambdaArn": fn_arn, "LambdaVersion": "V1_0"}}
+    return name, queue_url, key_arn, config
+
+
+def _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pid, name, queue_url, key_arn):
+    if pid:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+    lam.delete_function(FunctionName=name)
+    sqs.delete_queue(QueueUrl=queue_url)
+    kms_client.schedule_key_deletion(KeyId=key_arn, PendingWindowInDays=7)
+
+
+def _sender_events(sqs, queue_url, expect=1, wait=20):
+    events, deadline = [], time.time() + wait
+    while len(events) < expect and time.time() < deadline:
+        for m in sqs.receive_message(QueueUrl=queue_url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", []):
+            events.append(json.loads(m["Body"]))
+            sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=m["ReceiptHandle"])
+    return events
+
+
+def _decrypt_sender_code(kms_client, code):
+    """Open the code as any AWS Encryption SDK would: KMS for the data key, then
+    the header tag, the final frame and the ECDSA P-384 signature."""
+    import struct
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    data = base64.b64decode(code)
+    pos = 0
+
+    def take(n):
+        nonlocal pos
+        pos += n
+        return data[pos - n:pos]
+
+    def field():
+        return take(struct.unpack(">H", take(2))[0])
+
+    assert take(1) == b"\x01" and take(1) == b"\x80"
+    assert take(2) == b"\x03\x78", "AES_256_GCM_IV12_TAG16_HKDF_SHA384_ECDSA_P384"
+    message_id = take(16)
+    aad = io.BytesIO(field())
+    context = {}
+    for _ in range(struct.unpack(">H", aad.read(2))[0] if aad.getbuffer().nbytes else 0):
+        key = aad.read(struct.unpack(">H", aad.read(2))[0]).decode()
+        context[key] = aad.read(struct.unpack(">H", aad.read(2))[0]).decode()
+    assert struct.unpack(">H", take(2))[0] == 1
+    provider, key_arn, encrypted_key = field(), field().decode(), field()
+    assert provider == b"aws-kms"
+    assert take(1) == b"\x02" and take(4) == b"\x00" * 4 and take(1) == b"\x0c"
+    assert struct.unpack(">I", take(4))[0] == 4096
+    header = data[:pos]
+    data_key = kms_client.decrypt(CiphertextBlob=encrypted_key, EncryptionContext=context, KeyId=key_arn)["Plaintext"]
+    aes = AESGCM(HKDF(algorithm=hashes.SHA384(), length=32, salt=None, info=b"\x03\x78" + message_id).derive(data_key))
+    header_iv = take(12)
+    aes.decrypt(header_iv, take(16), header)
+    assert take(4) == b"\xff\xff\xff\xff"
+    sequence = take(4)
+    frame_iv = take(12)
+    length = struct.unpack(">I", take(4))[0]
+    sealed = take(length + 16)
+    plaintext = aes.decrypt(frame_iv, sealed, message_id + b"AWSKMSEncryptionClient Final Frame" + sequence
+                            + struct.pack(">Q", length))
+    signed = data[:pos]
+    signature = field()
+    assert pos == len(data)
+    ec.EllipticCurvePublicKey.from_encoded_point(
+        ec.SECP384R1(), base64.b64decode(context["aws-crypto-public-key"])
+    ).verify(signature, signed, ec.ECDSA(hashes.SHA384()))
+    return plaintext.decode(), context, key_arn
+
+
+def test_custom_email_sender_gets_the_invitation_instead_of_cognito(cognito_idp, lam, sqs, kms_client):
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
+    pid = cognito_idp.create_user_pool(
+        PoolName=name, UsernameAttributes=["email"], LambdaConfig=config,
+        Schema=[{"Name": "org_id", "AttributeDataType": "String", "Mutable": False}],
+    )["UserPool"]["Id"]
+    try:
+        email = f"{name}@example.com"
+        user = cognito_idp.admin_create_user(
+            UserPoolId=pid, Username=email, TemporaryPassword="Temp-Passw0rd!", ClientMetadata={"why": "invite"},
+            UserAttributes=[{"Name": "email", "Value": email}, {"Name": "custom:org_id", "Value": "org-1"}],
+        )["User"]
+        (event,) = _sender_events(sqs, queue_url)
+        sub = {a["Name"]: a["Value"] for a in user["Attributes"]}["sub"]
+        assert {k: event[k] for k in ("version", "triggerSource", "region", "userPoolId", "userName", "callerContext")} == {
+            "version": "1", "triggerSource": "CustomEmailSender_AdminCreateUser", "region": "us-east-1",
+            "userPoolId": pid, "userName": email,
+            "callerContext": {"awsSdkVersion": "aws-sdk-unknown-unknown", "clientId": "CLIENT_ID_NOT_APPLICABLE"},
+        }
+        assert "response" not in event
+        request = event["request"]
+        assert request["type"] == "customEmailSenderRequestV1"
+        assert request["clientMetadata"] == {"why": "invite"}
+        assert request["userAttributes"] == {
+            "sub": sub, "email": email, "custom:org_id": "org-1", "cognito:user_status": "FORCE_CHANGE_PASSWORD"}
+        code, context, encrypted_under = _decrypt_sender_code(kms_client, request["code"])
+        assert code == "Temp-Passw0rd!"
+        assert context["userpool-id"] == pid
+        assert sorted(context) == ["aws-crypto-public-key", "userpool-id"]
+        assert encrypted_under == key_arn
+        assert _messages_to(email) == []
+
+        cognito_idp.admin_create_user(UserPoolId=pid, Username=email, MessageAction="RESEND", ClientMetadata={"why": "resend"})
+        (resent,) = _sender_events(sqs, queue_url)
+        assert resent["triggerSource"] == "CustomEmailSender_AdminCreateUser"
+        assert resent["userName"] == email
+        assert resent["request"]["clientMetadata"] == {"why": "resend"}
+        assert _decrypt_sender_code(kms_client, resent["request"]["code"])[0] != "Temp-Passw0rd!"
+
+        cognito_idp.admin_create_user(UserPoolId=pid, Username=f"quiet-{email}", MessageAction="SUPPRESS")
+        cognito_idp.admin_create_user(UserPoolId=pid, Username=f"quiet-{email}", MessageAction="RESEND")
+        assert [e["userName"] for e in _sender_events(sqs, queue_url, expect=2, wait=5)] == [f"quiet-{email}"]
+    finally:
+        _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pid, name, queue_url, key_arn)
+
+
+def test_custom_email_sender_gets_codes_with_their_trigger_source(cognito_idp, lam, sqs, kms_client):
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
+    pid = cognito_idp.create_user_pool(
+        PoolName=name, UsernameAttributes=["email"], AutoVerifiedAttributes=["email"], LambdaConfig=config,
+    )["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+    try:
+        email = f"{name}@example.com"
+        events = []
+        sub = cognito_idp.sign_up(
+            ClientId=cid, Username=email, Password="Probe-Passw0rd!", UserAttributes=[{"Name": "email", "Value": email}],
+            ClientMetadata={"why": "signup"},
+        )["UserSub"]
+        events += _sender_events(sqs, queue_url)
+        assert events[0]["request"]["userAttributes"] == {
+            "sub": sub, "email": email, "email_verified": "false", "cognito:user_status": "UNCONFIRMED"}
+        cognito_idp.resend_confirmation_code(ClientId=cid, Username=email, ClientMetadata={"why": "resendcode"})
+        events += _sender_events(sqs, queue_url)
+        cognito_idp.admin_confirm_sign_up(UserPoolId=pid, Username=email)
+        cognito_idp.admin_update_user_attributes(
+            UserPoolId=pid, Username=email, UserAttributes=[{"Name": "email_verified", "Value": "true"}])
+        cognito_idp.forgot_password(ClientId=cid, Username=email, ClientMetadata={"why": "forgot"})
+        events += _sender_events(sqs, queue_url)
+        cognito_idp.admin_reset_user_password(UserPoolId=pid, Username=email)
+        events += _sender_events(sqs, queue_url)
+        seen = [(e["triggerSource"], e["userName"], e["callerContext"]["clientId"],
+                 e["request"]["userAttributes"]["cognito:user_status"], e["request"]["clientMetadata"],
+                 _decrypt_sender_code(kms_client, e["request"]["code"])[0]) for e in events]
+        assert seen == [
+            ("CustomEmailSender_SignUp", sub, cid, "UNCONFIRMED", {"why": "signup"}, "123456"),
+            ("CustomEmailSender_ResendCode", sub, cid, "UNCONFIRMED", {"why": "resendcode"}, "123456"),
+            ("CustomEmailSender_ForgotPassword", sub, cid, "CONFIRMED", {"why": "forgot"}, "654321"),
+            ("CustomEmailSender_ForgotPassword", sub, None, "CONFIRMED", None, "654321"),
+        ]
+        assert _messages_to(email) == []
+    finally:
+        _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pid, name, queue_url, key_arn)
+
+
+def test_custom_email_sender_gets_the_email_otp(lam, sqs, kms_client):
+    cognito_idp = make_client("cognito-idp")
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
+    pool_id, client = _setup_pool_with_user(
+        cognito_idp, lambda_config=config, user_email=f"{name}@example.com",
+        explicit_auth_flows=["ALLOW_USER_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"], allowed_first_auth_factors=["EMAIL_OTP"],
+    )
+    try:
+        status, _headers, _body = _post_form(f"{ENDPOINT}/login", {
+            "auth_flow": "USER_AUTH", "username": "testuser", "client_id": client["ClientId"],
+            "redirect_uri": "http://localhost:3000/callback", "scope": "openid", "state": "xyz", "response_type": "code",
+        })
+        assert status == 200
+        (event,) = [e for e in _sender_events(sqs, queue_url, expect=2)
+                    if e["triggerSource"] != "CustomEmailSender_AdminCreateUser"]
+        assert event["triggerSource"] == "CustomEmailSender_Authentication"
+        assert event["userName"] == "testuser"
+        assert event["callerContext"]["clientId"] == client["ClientId"]
+        assert event["request"]["clientMetadata"] is None
+        assert _decrypt_sender_code(kms_client, event["request"]["code"])[0] == "123456"
+        assert _messages_to(f"{name}@example.com") == []
+    finally:
+        _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pool_id, name, queue_url, key_arn)
+
+
+def test_custom_email_sender_failure_does_not_fail_the_call(cognito_idp, lam, sqs, kms_client):
+    """AWS invokes the sender asynchronously: AdminCreateUser succeeded while the sender threw,
+    and the event was retried. Here it then reaches the function's OnFailure destination."""
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client, fail=True)
+    failures = sqs.create_queue(QueueName=f"{name}-failed")["QueueUrl"]
+    pid = None
+    try:
+        failures_arn = sqs.get_queue_attributes(QueueUrl=failures, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+        lam.put_function_event_invoke_config(FunctionName=name, DestinationConfig={"OnFailure": {"Destination": failures_arn}})
+        pid = cognito_idp.create_user_pool(PoolName=name, LambdaConfig=config)["UserPool"]["Id"]
+        user = cognito_idp.admin_create_user(
+            UserPoolId=pid, Username="invitee", UserAttributes=[{"Name": "email", "Value": f"{name}@example.com"}])
+        assert user["User"]["UserStatus"] == "FORCE_CHANGE_PASSWORD"
+        (failed,) = _sender_events(sqs, failures, wait=15)
+        assert failed["requestPayload"]["triggerSource"] == "CustomEmailSender_AdminCreateUser"
+        assert failed["requestContext"]["approximateInvokeCount"] == 3
+    finally:
+        sqs.delete_queue(QueueUrl=failures)
+        _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pid, name, queue_url, key_arn)
+
+
+def test_custom_email_sender_needs_a_kms_key(cognito_idp, lam, sqs, kms_client):
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
+    missing = key_arn.rsplit("/", 1)[0] + "/00000000-0000-0000-0000-000000000000"
+    try:
+        for lambda_config, message in (
+            ({"CustomEmailSender": config["CustomEmailSender"]},
+             "KMSKeyId parameter is required when Custom SMS/Email Lambda trigger is used."),
+            ({**config, "KMSKeyID": missing},
+             f"Encountered error when CreateGrant was attempted on the input KMS key - Key '{missing}' does not exist"),
+        ):
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.create_user_pool(PoolName=name, LambdaConfig=lambda_config)
+            assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+            assert exc.value.response["Error"]["Message"] == message
+    finally:
+        lam.delete_function(FunctionName=name)
+        sqs.delete_queue(QueueUrl=queue_url)
+        kms_client.schedule_key_deletion(KeyId=key_arn, PendingWindowInDays=7)
+
+
+def test_generated_temporary_passwords_meet_a_long_minimum_length(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName=f"long-{_uuid_mod.uuid4().hex[:8]}", Policies={"PasswordPolicy": {
+        "MinimumLength": 20, "RequireUppercase": True, "RequireLowercase": True, "RequireNumbers": True, "RequireSymbols": True}})["UserPool"]["Id"]
+    try:
+        cognito_idp.admin_create_user(UserPoolId=pid, Username="invited", MessageAction="SUPPRESS")
+        assert cognito_idp.admin_create_user(UserPoolId=pid, Username="invited", MessageAction="RESEND")["User"]["Username"] == "invited"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_resent_invitation_has_a_new_temporary_password(cognito_idp, lam, sqs, kms_client):
+    """RESEND replaces the temporary password, given or generated; the code carries it HTML-encoded."""
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
+    pid = cognito_idp.create_user_pool(PoolName=name, UsernameAttributes=["email"], LambdaConfig=config)["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+
+    def sign_in(password):
+        return cognito_idp.initiate_auth(
+            ClientId=cid, AuthFlow="USER_PASSWORD_AUTH", AuthParameters={"USERNAME": email, "PASSWORD": password})
+
+    try:
+        email = f"{name}@example.com"
+        user = cognito_idp.admin_create_user(
+            UserPoolId=pid, Username=email, TemporaryPassword="Given&Passw0rd!",
+            UserAttributes=[{"Name": "email", "Value": email}])["User"]
+        (invited,) = _sender_events(sqs, queue_url)
+        assert _decrypt_sender_code(kms_client, invited["request"]["code"])[0] == "Given&amp;Passw0rd!"
+
+        cognito_idp.admin_create_user(UserPoolId=pid, Username=email, MessageAction="RESEND")
+        (resent,) = _sender_events(sqs, queue_url)
+        new_password = html.unescape(_decrypt_sender_code(kms_client, resent["request"]["code"])[0])
+        with pytest.raises(ClientError) as exc:
+            sign_in("Given&Passw0rd!")
+        assert exc.value.response["Error"]["Code"] == "NotAuthorizedException"
+        assert sign_in(new_password)["ChallengeName"] == "NEW_PASSWORD_REQUIRED"
+
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.admin_create_user(UserPoolId=pid, Username=user["Username"], MessageAction="RESEND")
+        assert exc.value.response["Error"]["Message"] == "Username should be an email."
+        cognito_idp.admin_set_user_password(UserPoolId=pid, Username=email, Password="Probe-Passw0rd!", Permanent=True)
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.admin_create_user(UserPoolId=pid, Username=email, MessageAction="RESEND")
+        assert exc.value.response["Error"]["Code"] == "UnsupportedUserStateException"
+        assert exc.value.response["Error"]["Message"] == (
+            f"Resend not possible. {user['Username']} status is not FORCE_CHANGE_PASSWORD")
+    finally:
+        _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pid, name, queue_url, key_arn)
+
+
+def test_sign_up_sends_a_code_only_when_the_pool_verifies_email(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName=f"noverify-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+    try:
+        email = f"noverify-{_uuid_mod.uuid4().hex[:8]}@example.com"
+        response = cognito_idp.sign_up(
+            ClientId=cid, Username="noverify", Password="Probe-Passw0rd!", UserAttributes=[{"Name": "email", "Value": email}])
+        assert "CodeDeliveryDetails" not in response
+        assert _messages_to(email) == []
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_a_sign_up_code_goes_to_the_phone_number_when_the_pool_verifies_it(cognito_idp):
+    sms = {"SnsCallerArn": "arn:aws:iam::000000000000:role/sms", "ExternalId": "sms"}
+    pids = []
+    try:
+        for verified, attributes, delivery, verified_after in (
+            (["phone_number"], {"email": "pe@example.com"}, None, {"email_verified": "false"}),
+            (["phone_number"], {"email": "pb@example.com", "phone_number": "+447700900501"},
+             {"Destination": "+********0501", "DeliveryMedium": "SMS", "AttributeName": "phone_number"},
+             {"email_verified": "false", "phone_number_verified": "true"}),
+            (["email", "phone_number"], {"email": "bb@example.com", "phone_number": "+447700900601"},
+             {"Destination": "+********0601", "DeliveryMedium": "SMS", "AttributeName": "phone_number"},
+             {"email_verified": "false", "phone_number_verified": "true"}),
+            (["email", "phone_number"], {"email": "be@example.com"},
+             {"Destination": "b***@e***", "DeliveryMedium": "EMAIL", "AttributeName": "email"}, {"email_verified": "true"}),
+        ):
+            pid = cognito_idp.create_user_pool(PoolName=f"smsup-{_uuid_mod.uuid4().hex[:8]}", AutoVerifiedAttributes=verified,
+                                               SmsConfiguration=sms)["UserPool"]["Id"]
+            pids.append(pid)
+            cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+            signed_up = cognito_idp.sign_up(ClientId=cid, Username="signer", Password="Probe-Passw0rd!",
+                                            UserAttributes=[{"Name": k, "Value": v} for k, v in attributes.items()])
+            assert signed_up.get("CodeDeliveryDetails") == delivery
+            if delivery is None:
+                with pytest.raises(ClientError) as exc:
+                    cognito_idp.resend_confirmation_code(ClientId=cid, Username="signer")
+                assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                    "InvalidParameterException", "Cannot send code to either phone_number or email")
+            else:
+                assert cognito_idp.resend_confirmation_code(ClientId=cid, Username="signer")["CodeDeliveryDetails"] == delivery
+                cognito_idp.confirm_sign_up(ClientId=cid, Username="signer", ConfirmationCode="123456")
+            got = {a["Name"]: a["Value"] for a in cognito_idp.admin_get_user(UserPoolId=pid, Username="signer")["UserAttributes"]}
+            assert {k: got.get(k) for k in verified_after} == verified_after
+    finally:
+        for pid in pids:
+            cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_password_policy_answers_name_the_first_rule_broken(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName=f"policy-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+    try:
+        cognito_idp.admin_create_user(UserPoolId=pid, Username="existing", MessageAction="SUPPRESS")
+        for call, prefix in (
+            (lambda pw: cognito_idp.admin_create_user(UserPoolId=pid, Username=f"new-{len(pw)}", TemporaryPassword=pw,
+                                                      MessageAction="SUPPRESS"), "Password did not conform with password policy"),
+            (lambda pw: cognito_idp.sign_up(ClientId=cid, Username=f"signer-{len(pw)}", Password=pw),
+             "Password did not conform with policy"),
+            (lambda pw: cognito_idp.admin_set_user_password(UserPoolId=pid, Username="existing", Password=pw, Permanent=True),
+             "Password does not conform to policy"),
+        ):
+            for password, rule in (("abcdefgh", "Password must have uppercase characters"), ("abc", "Password not long enough")):
+                with pytest.raises(ClientError) as exc:
+                    call(password)
+                assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                    "InvalidPasswordException", f"{prefix}: {rule}")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_resend_and_reset_answers_by_client_and_user(cognito_idp):
+    sms = {"SnsCallerArn": "arn:aws:iam::000000000000:role/sms", "ExternalId": "sms"}
+    plain = cognito_idp.create_user_pool(PoolName=f"rr-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    verifying = cognito_idp.create_user_pool(PoolName=f"rr-{_uuid_mod.uuid4().hex[:8]}", AutoVerifiedAttributes=["email", "phone_number"],
+                                             SmsConfiguration=sms)["UserPool"]["Id"]
+    try:
+        def client(pid, prevent):
+            return cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app",
+                                                       PreventUserExistenceErrors=prevent)["UserPoolClient"]["ClientId"]
+
+        def error(call, **kwargs):
+            with pytest.raises(ClientError) as exc:
+                call(**kwargs)
+            return exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]
+
+        hidden = client(plain, "ENABLED")
+        assert error(cognito_idp.forgot_password, ClientId=hidden, Username="nobody") == (
+            "InvalidParameterException", "Cannot reset password for the user as there is no registered/verified email or phone_number")
+        assert error(cognito_idp.resend_confirmation_code, ClientId=hidden, Username="nobody") == (
+            "NotAuthorizedException", "Cannot resend codes. Auto verification not turned on.")
+
+        for name, attrs in (("mailed", [{"Name": "email", "Value": "mailed@example.com"}, {"Name": "email_verified", "Value": "True"}]),
+                            ("phoned", [{"Name": "phone_number", "Value": "+447700900182"},
+                                        {"Name": "phone_number_verified", "Value": "true"}])):
+            cognito_idp.admin_create_user(UserPoolId=verifying, Username=name, MessageAction="SUPPRESS", UserAttributes=attrs)
+            cognito_idp.admin_set_user_password(UserPoolId=verifying, Username=name, Password="Probe-Passw0rd!", Permanent=True)
+        legacy, enabled = client(verifying, "LEGACY"), client(verifying, "ENABLED")
+        assert cognito_idp.forgot_password(ClientId=legacy, Username="mailed")["CodeDeliveryDetails"] == {
+            "Destination": "m***@e***", "DeliveryMedium": "EMAIL", "AttributeName": "email"}
+        assert cognito_idp.forgot_password(ClientId=legacy, Username="phoned")["CodeDeliveryDetails"] == {
+            "Destination": "+********0182", "DeliveryMedium": "SMS", "AttributeName": "phone_number"}
+        assert error(cognito_idp.resend_confirmation_code, ClientId=legacy, Username="mailed") == (
+            "InvalidParameterException", "User is already confirmed.")
+        assert cognito_idp.resend_confirmation_code(ClientId=enabled, Username="mailed")["CodeDeliveryDetails"][
+            "DeliveryMedium"] == "EMAIL"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=plain)
+        cognito_idp.delete_user_pool(UserPoolId=verifying)
+
+
+def test_a_reset_by_phone_emails_nobody_and_confirm_verifies_where_the_code_went(cognito_idp):
+    sms = {"SnsCallerArn": "arn:aws:iam::000000000000:role/sms", "ExternalId": "sms"}
+    pid = cognito_idp.create_user_pool(PoolName=f"where-{_uuid_mod.uuid4().hex[:8]}", AutoVerifiedAttributes=["email", "phone_number"],
+                                       SmsConfiguration=sms)["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+    try:
+        email = f"phone-reset-{_uuid_mod.uuid4().hex[:8]}@example.com"
+        cognito_idp.admin_create_user(UserPoolId=pid, Username="phoned", MessageAction="SUPPRESS", UserAttributes=[
+            {"Name": "email", "Value": email}, {"Name": "phone_number", "Value": "+447700900182"},
+            {"Name": "phone_number_verified", "Value": "true"}])
+        cognito_idp.admin_set_user_password(UserPoolId=pid, Username="phoned", Password="Probe-Passw0rd!", Permanent=True)
+        cognito_idp.admin_reset_user_password(UserPoolId=pid, Username="phoned")
+        assert _messages_to(email) == []
+
+        signer = f"signer-{_uuid_mod.uuid4().hex[:8]}@example.com"
+        cognito_idp.sign_up(ClientId=cid, Username="signer", Password="Probe-Passw0rd!", UserAttributes=[{"Name": "email", "Value": signer}])
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username="signer", UserAttributes=[
+            {"Name": "phone_number", "Value": "+447700900183"}])
+        cognito_idp.confirm_sign_up(ClientId=cid, Username="signer", ConfirmationCode="123456")
+        got = {a["Name"]: a["Value"] for a in cognito_idp.admin_get_user(UserPoolId=pid, Username="signer")["UserAttributes"]}
+        assert got["email_verified"] == "true" and got.get("phone_number_verified") != "true"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_password_resets_need_a_verified_address(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName=f"reset-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    try:
+        cognito_idp.admin_create_user(UserPoolId=pid, Username="unverified", MessageAction="SUPPRESS",
+                                      UserAttributes=[{"Name": "email", "Value": "unverified@example.com"}])
+        cognito_idp.admin_set_user_password(UserPoolId=pid, Username="unverified", Password="Probe-Passw0rd!", Permanent=True)
+        cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+        for reset in (lambda: cognito_idp.admin_reset_user_password(UserPoolId=pid, Username="unverified"),
+                      lambda: cognito_idp.forgot_password(ClientId=cid, Username="unverified")):
+            with pytest.raises(ClientError) as exc:
+                reset()
+            assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+            assert exc.value.response["Error"]["Message"] == (
+                "Cannot reset password for the user as there is no registered/verified email or phone_number")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_custom_email_sender_code_is_html_encoded_and_resend_takes_a_given_password(cognito_idp, lam, sqs, kms_client):
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
+    pid = None
+    try:
+        pid = cognito_idp.create_user_pool(PoolName=name, UsernameAttributes=["email"], LambdaConfig=config)["UserPool"]["Id"]
+        email = f"{name}@example.com"
+        cognito_idp.admin_create_user(UserPoolId=pid, Username=email, TemporaryPassword="A&<>\"'1a",
+                                      UserAttributes=[{"Name": "email", "Value": email}])
+        (invited,) = _sender_events(sqs, queue_url)
+        assert _decrypt_sender_code(kms_client, invited["request"]["code"])[0] == "A&amp;&lt;&gt;&quot;&#39;1a"
+        cognito_idp.admin_create_user(UserPoolId=pid, Username=email, MessageAction="RESEND", TemporaryPassword="Resend-Passw0rd!")
+        (resent,) = _sender_events(sqs, queue_url)
+        assert _decrypt_sender_code(kms_client, resent["request"]["code"])[0] == "Resend-Passw0rd!"
+        for password in ("x", "Resend-Passw0rd!\n"):
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.admin_create_user(UserPoolId=pid, Username=email, MessageAction="RESEND", TemporaryPassword=password)
+            assert exc.value.response["Error"]["Message"] == (
+                "1 validation error detected: Value at 'temporaryPassword' failed to satisfy constraint: "
+                "Member must satisfy regular expression pattern: ^[\\S]+.*[\\S]+$")
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.admin_create_user(UserPoolId=pid, Username=email, MessageAction="RESEND", TemporaryPassword="abcdefgh")
+        assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+            "InvalidPasswordException", "Password does not conform to policy: Password must have uppercase characters")
+        assert _sender_events(sqs, queue_url, wait=3) == []
+    finally:
+        _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pid, name, queue_url, key_arn)
+
+
+def test_custom_email_sender_key_must_be_an_arn_not_pending_deletion(cognito_idp, lam, sqs, kms_client):
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
+    pending = kms_client.create_key()["KeyMetadata"]["Arn"]
+    kms_client.schedule_key_deletion(KeyId=pending, PendingWindowInDays=7)
+    bare = key_arn.rsplit("/", 1)[1]
+    kms_client.create_alias(AliasName=f"alias/{name}", TargetKeyId=key_arn)
+    alias_arn = f"{key_arn.rsplit(':', 1)[0]}:alias/{name}"
+    pid = cognito_idp.create_user_pool(PoolName=f"{name}-update")["UserPool"]["Id"]
+    try:
+        for key, message in (
+            (bare, f"1 validation error detected: Value '{bare}' at 'lambdaConfig.kMSKeyID' failed to satisfy constraint: "
+                   "Member must satisfy regular expression pattern: "
+                   "arn:[\\w+=/,.@-]+:[\\w+=/,.@-]+:([\\w+=/,.@-]*)?:[0-9]+:[\\w+=/,.@-]+(:[\\w+=/,.@-]+)?(:[\\w+=/,.@-]+)?"),
+            (pending, f"Encountered error when CreateGrant was attempted on the input KMS key - {pending} is pending deletion."),
+            (alias_arn, "Encountered error when CreateGrant was attempted on the input KMS key - "
+                        "Key Aliases are not supported for this operation."),
+        ):
+            for call in (lambda c: cognito_idp.create_user_pool(PoolName=name, LambdaConfig=c),
+                         lambda c: cognito_idp.update_user_pool(UserPoolId=pid, LambdaConfig=c)):
+                with pytest.raises(ClientError) as exc:
+                    call({**config, "KMSKeyID": key})
+                assert exc.value.response["Error"]["Message"] == message
+    finally:
+        kms_client.delete_alias(AliasName=f"alias/{name}")
+        _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pid, name, queue_url, key_arn)
+
+
+def test_phone_number_auto_verification_needs_sms_configuration(cognito_idp):
+    name = f"sms-{_uuid_mod.uuid4().hex[:8]}"
+    message = "SMS configuration is required when phone_number is selected for auto verification"
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.create_user_pool(PoolName=name, AutoVerifiedAttributes=["email", "phone_number"])
+    assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == ("InvalidParameterException", message)
+    pid = cognito_idp.create_user_pool(PoolName=name, AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.update_user_pool(UserPoolId=pid, AutoVerifiedAttributes=["phone_number"])
+        assert exc.value.response["Error"]["Message"] == message
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+@pytest.mark.auth_contract
+def test_confirm_sign_up_verifies_the_email_and_resend_needs_auto_verification(auth_enabled, cognito_idp):
+    verifying = cognito_idp.create_user_pool(PoolName=f"confirm-{_uuid_mod.uuid4().hex[:8]}", AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
+    plain = cognito_idp.create_user_pool(PoolName=f"plain-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    try:
+        for pid, verified_after in ((verifying, "true"), (plain, "false")):
+            cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+            email = f"confirm-{_uuid_mod.uuid4().hex[:8]}@example.com"
+            signed_up = cognito_idp.sign_up(ClientId=cid, Username="signer", Password="Probe-Passw0rd!",
+                                            UserAttributes=[{"Name": "email", "Value": email}])
+            attrs = {a["Name"]: a["Value"] for a in cognito_idp.admin_get_user(UserPoolId=pid, Username="signer")["UserAttributes"]}
+            assert attrs["email_verified"] == "false"
+            if pid == plain:
+                assert "CodeDeliveryDetails" not in signed_up
+                with pytest.raises(ClientError) as exc:
+                    cognito_idp.resend_confirmation_code(ClientId=cid, Username="signer")
+                assert exc.value.response["Error"] == {**exc.value.response["Error"], "Code": "NotAuthorizedException",
+                                                       "Message": "Cannot resend codes. Auto verification not turned on."}
+                if auth_enabled:
+                    with pytest.raises(ClientError) as exc:
+                        cognito_idp.confirm_sign_up(ClientId=cid, Username="signer", ConfirmationCode="123456")
+                    assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                        "ExpiredCodeException", "Invalid code provided, please request a code again.")
+                    continue
+            else:
+                assert signed_up["CodeDeliveryDetails"]["Destination"] == "c***@e***"
+            cognito_idp.confirm_sign_up(ClientId=cid, Username="signer", ConfirmationCode="123456")
+            attrs = {a["Name"]: a["Value"] for a in cognito_idp.admin_get_user(UserPoolId=pid, Username="signer")["UserAttributes"]}
+            assert attrs["email_verified"] == verified_after
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=verifying)
+        cognito_idp.delete_user_pool(UserPoolId=plain)
+
+
+# ---------------------------------------------------------------------------
+# Refresh token rotation (answers measured on AWS in eu-west-2, 2026-11-04)
+# ---------------------------------------------------------------------------
+
+_ROTATION_PASSWORD = "Probe-Passw0rd!"
+
+
+def _rotation_pool(cognito_idp, grace=30, **client_kwargs):
+    pid = cognito_idp.create_user_pool(PoolName=f"rotation-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="rotating", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"],
+        RefreshTokenRotation={"Feature": "ENABLED", "RetryGracePeriodSeconds": grace}, **client_kwargs,
+    )["UserPoolClient"]["ClientId"]
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="rotator", MessageAction="SUPPRESS")
+    cognito_idp.admin_set_user_password(UserPoolId=pid, Username="rotator", Password=_ROTATION_PASSWORD, Permanent=True)
+    return pid, cid
+
+
+def _signed_in_refresh_token(cognito_idp, cid):
+    return cognito_idp.initiate_auth(
+        ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+        AuthParameters={"USERNAME": "rotator", "PASSWORD": _ROTATION_PASSWORD},
+    )["AuthenticationResult"]["RefreshToken"]
+
+
+def _refreshed(cognito_idp, cid, token):
+    return cognito_idp.get_tokens_from_refresh_token(ClientId=cid, RefreshToken=token)["AuthenticationResult"]
+
+
+def _refresh_error(cognito_idp, cid, token):
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.get_tokens_from_refresh_token(ClientId=cid, RefreshToken=token)
+    return exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]
+
+
+def _jwt_claims(token):
+    return json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
+
+
+def test_refresh_token_rotation_only_the_newest_token_refreshes(cognito_idp):
+    """Each refresh returns a new token; the one it replaced can be retried within the
+    grace period, minting a newer one each time, and any other token is refused."""
+    pid, cid = _rotation_pool(cognito_idp)
+    try:
+        first = _signed_in_refresh_token(cognito_idp, cid)
+        second = _refreshed(cognito_idp, cid, first)["RefreshToken"]
+        retried = _refreshed(cognito_idp, cid, first)["RefreshToken"]
+        assert len({first, second, retried}) == 3
+        assert _refresh_error(cognito_idp, cid, second) == ("RefreshTokenReuseException", "Refresh token reuse detected")
+        newest = _refreshed(cognito_idp, cid, retried)["RefreshToken"]
+        assert _refreshed(cognito_idp, cid, newest)["RefreshToken"] not in (newest, retried)
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_grace_period_runs_from_the_first_refresh(cognito_idp):
+    pid, cid = _rotation_pool(cognito_idp, grace=2)
+    try:
+        first = _signed_in_refresh_token(cognito_idp, cid)
+        _refreshed(cognito_idp, cid, first)
+        started = time.time()
+        time.sleep(1.2)
+        retried = _refreshed(cognito_idp, cid, first)["RefreshToken"]
+        time.sleep(max(0, started + 2.2 - time.time()))
+        assert _refresh_error(cognito_idp, cid, first)[0] == "RefreshTokenReuseException"
+        assert _refreshed(cognito_idp, cid, retried)["RefreshToken"]
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_grace_period(cognito_idp):
+    pid, cid = _rotation_pool(cognito_idp, grace=1)
+    no_grace_cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="no-grace", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"],
+        RefreshTokenRotation={"Feature": "ENABLED", "RetryGracePeriodSeconds": 0},
+    )["UserPoolClient"]["ClientId"]
+    try:
+        first = _signed_in_refresh_token(cognito_idp, cid)
+        latest = _refreshed(cognito_idp, cid, first)["RefreshToken"]
+        time.sleep(1.2)
+        assert _refresh_error(cognito_idp, cid, first) == ("RefreshTokenReuseException", "Refresh token reuse detected")
+        assert _refreshed(cognito_idp, cid, latest)["RefreshToken"]
+
+        first = _signed_in_refresh_token(cognito_idp, no_grace_cid)
+        latest = _refreshed(cognito_idp, no_grace_cid, first)["RefreshToken"]
+        assert _refresh_error(cognito_idp, no_grace_cid, first)[0] == "RefreshTokenReuseException"
+        assert _refreshed(cognito_idp, no_grace_cid, latest)["RefreshToken"], "a refused reuse leaves the family alone"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_revoking_one_token_revokes_the_family(cognito_idp):
+    pid, cid = _rotation_pool(cognito_idp, grace=0)
+    try:
+        first = _signed_in_refresh_token(cognito_idp, cid)
+        latest = _refreshed(cognito_idp, cid, first)["RefreshToken"]
+        cognito_idp.revoke_token(ClientId=cid, Token=first)
+        assert _refresh_error(cognito_idp, cid, latest) == ("NotAuthorizedException", "")
+
+        first = _signed_in_refresh_token(cognito_idp, cid)
+        latest = _refreshed(cognito_idp, cid, first)["RefreshToken"]
+        cognito_idp.revoke_token(ClientId=cid, Token=latest)
+        assert _refresh_error(cognito_idp, cid, latest) == ("NotAuthorizedException", "")
+        assert _refresh_error(cognito_idp, cid, first) == ("NotAuthorizedException", "")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_refuses_refresh_token_auth(cognito_idp):
+    pid, cid = _rotation_pool(cognito_idp)
+    try:
+        token = _signed_in_refresh_token(cognito_idp, cid)
+        for call in (
+            lambda flow: cognito_idp.initiate_auth(ClientId=cid, AuthFlow=flow, AuthParameters={"REFRESH_TOKEN": token}),
+            lambda flow: cognito_idp.admin_initiate_auth(
+                UserPoolId=pid, ClientId=cid, AuthFlow=flow, AuthParameters={"REFRESH_TOKEN": token}),
+        ):
+            for flow in ("REFRESH_TOKEN_AUTH", "REFRESH_TOKEN"):
+                with pytest.raises(ClientError) as exc:
+                    call(flow)
+                assert exc.value.response["Error"]["Code"] == "UnsupportedOperationException"
+                assert exc.value.response["Error"]["Message"] == "This API does not support refresh token rotation"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_at_the_token_endpoint(cognito_idp):
+    pid, cid = _rotation_pool(cognito_idp, grace=0)
+
+    def refresh(token):
+        req = urllib.request.Request(
+            f"{ENDPOINT}/oauth2/token", method="POST",
+            data=_urlencode({"grant_type": "refresh_token", "client_id": cid, "refresh_token": token}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with urllib.request.urlopen(req) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    try:
+        first = _signed_in_refresh_token(cognito_idp, cid)
+        status, body = refresh(first)
+        assert status == 200
+        assert body["refresh_token"] != first
+        assert refresh(first) == (400, {"error": "invalid_grant"})
+        assert refresh(body["refresh_token"])[0] == 200
+
+        revoked = _signed_in_refresh_token(cognito_idp, cid)
+        cognito_idp.revoke_token(ClientId=cid, Token=revoked)
+        assert refresh(revoked) == (400, {"error": "invalid_grant"})
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_keeps_the_sign_in_lifetime(cognito_idp):
+    """A rotated token expires when the sign-in's first token does, and an expired one no longer refreshes."""
+    pid, cid = _rotation_pool(cognito_idp, RefreshTokenValidity=4, TokenValidityUnits={"RefreshToken": "seconds"})
+    try:
+        first = _signed_in_refresh_token(cognito_idp, cid)
+        expires = _jwt_claims(first)["exp"]
+        time.sleep(max(0, expires - 2 - time.time()))
+        rotated = _refreshed(cognito_idp, cid, first)["RefreshToken"]
+        assert _jwt_claims(rotated)["exp"] == expires
+        time.sleep(max(0, expires + 0.5 - time.time()))
+        assert _refresh_error(cognito_idp, cid, rotated) == ("NotAuthorizedException", "Refresh Token has expired")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_client_settings(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName=f"rotation-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    try:
+        def create(**kwargs):
+            return cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="c", **kwargs)["UserPoolClient"]
+
+        with pytest.raises(ClientError) as exc:
+            create(ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
+                   RefreshTokenRotation={"Feature": "ENABLED", "RetryGracePeriodSeconds": 10})
+        assert exc.value.response["Error"]["Message"] == (
+            "ALLOW_REFRESH_TOKEN_AUTH is not a permitted ExplicitAuthFlow when refresh token rotation is enabled.")
+        with pytest.raises(ClientError) as exc:
+            create(RefreshTokenRotation={"Feature": "ENABLED", "RetryGracePeriodSeconds": 61})
+        assert exc.value.response["Error"]["Message"] == (
+            "1 validation error detected: Value '61' at 'refreshTokenRotation.retryGracePeriodSeconds' failed to "
+            "satisfy constraint: Member must have value less than or equal to 60")
+        assert "RefreshTokenRotation" not in create()
+        assert create(RefreshTokenRotation={"Feature": "DISABLED", "RetryGracePeriodSeconds": 20})[
+            "RefreshTokenRotation"] == {"Feature": "DISABLED", "RetryGracePeriodSeconds": 0}
+
+        client = create(ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"], RefreshTokenRotation={"Feature": "ENABLED"})
+        cid = client["ClientId"]
+        assert client["RefreshTokenRotation"] == {"Feature": "ENABLED", "RetryGracePeriodSeconds": 0}
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.update_user_pool_client(
+                UserPoolId=pid, ClientId=cid, ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+        updated = cognito_idp.update_user_pool_client(
+            UserPoolId=pid, ClientId=cid, ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]
+        assert updated["RefreshTokenRotation"] == {"Feature": "ENABLED", "RetryGracePeriodSeconds": 0}
+        disabled = cognito_idp.update_user_pool_client(
+            UserPoolId=pid, ClientId=cid, ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
+            RefreshTokenRotation={"Feature": "DISABLED"})["UserPoolClient"]
+        assert disabled["RefreshTokenRotation"] == {"Feature": "DISABLED", "RetryGracePeriodSeconds": 0}
+
+        from conftest import make_client
+        unvalidated = make_client("cognito-idp", {"parameter_validation": False})
+        for rotation, error in (
+            ({"Feature": "ENABLED", "RetryGracePeriodSeconds": -1}, ("InvalidParameterException",
+             "1 validation error detected: Value '-1' at 'refreshTokenRotation.retryGracePeriodSeconds' failed to "
+             "satisfy constraint: Member must have value greater than or equal to 0")),
+            ({"Feature": "BOGUS"}, ("InvalidParameterException",
+             "1 validation error detected: Value 'BOGUS' at 'refreshTokenRotation.feature' failed to satisfy "
+             "constraint: Member must satisfy enum value set: [ENABLED, DISABLED]")),
+            ({"RetryGracePeriodSeconds": 10}, ("InvalidParameterException",
+             "1 validation error detected: Value null at 'refreshTokenRotation.feature' failed to satisfy "
+             "constraint: Member must not be null")),
+            ({}, ("InvalidParameterException",
+             "1 validation error detected: Value null at 'refreshTokenRotation.feature' failed to satisfy "
+             "constraint: Member must not be null")),
+            ({"Feature": "ENABLED", "RetryGracePeriodSeconds": True}, ("SerializationException",
+             "TRUE_VALUE can not be converted to an Integer")),
+            ({"Feature": "BOGUS", "RetryGracePeriodSeconds": 61}, ("InvalidParameterException",
+             "2 validation errors detected: Value 'BOGUS' at 'refreshTokenRotation.feature' failed to satisfy constraint: "
+             "Member must satisfy enum value set: [ENABLED, DISABLED]; Value '61' at "
+             "'refreshTokenRotation.retryGracePeriodSeconds' failed to satisfy constraint: Member must have value less "
+             "than or equal to 60")),
+            ({"Feature": "ENABLED", "RetryGracePeriodSeconds": "abc"}, ("SerializationException",
+             "STRING_VALUE can not be converted to an Integer")),
+        ):
+            with pytest.raises(ClientError) as exc:
+                unvalidated.create_user_pool_client(UserPoolId=pid, ClientName="c", RefreshTokenRotation=rotation)
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == error
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_turned_off_keeps_replaced_tokens_refused(cognito_idp):
+    pid, cid = _rotation_pool(cognito_idp, grace=0)
+    try:
+        first = _signed_in_refresh_token(cognito_idp, cid)
+        latest = _refreshed(cognito_idp, cid, first)["RefreshToken"]
+        cognito_idp.update_user_pool_client(
+            UserPoolId=pid, ClientId=cid, ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
+            RefreshTokenRotation={"Feature": "DISABLED"})
+        assert _refresh_error(cognito_idp, cid, first) == ("NotAuthorizedException", "Refresh Token has been revoked")
+        assert "RefreshToken" not in _refreshed(cognito_idp, cid, latest)
+        assert cognito_idp.initiate_auth(ClientId=cid, AuthFlow="REFRESH_TOKEN_AUTH",
+                                         AuthParameters={"REFRESH_TOKEN": latest})["AuthenticationResult"]["AccessToken"]
+        req = urllib.request.Request(
+            f"{ENDPOINT}/oauth2/token", method="POST",
+            data=_urlencode({"grant_type": "refresh_token", "client_id": cid, "refresh_token": first}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with pytest.raises(urllib.error.HTTPError) as http:
+            urllib.request.urlopen(req)
+        assert json.loads(http.value.read()) == {"error": "invalid_grant"}
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+@pytest.mark.auth_contract
+def test_refresh_token_rotation_and_a_disabled_user(cognito_idp, auth_enabled):
+    pid, cid = _rotation_pool(cognito_idp, grace=0)
+    try:
+        token = _signed_in_refresh_token(cognito_idp, cid)
+        cognito_idp.admin_disable_user(UserPoolId=pid, Username="rotator")
+        if auth_enabled:
+            assert _refresh_error(cognito_idp, cid, token) == ("NotAuthorizedException", "User is disabled.")
+        cognito_idp.admin_enable_user(UserPoolId=pid, Username="rotator")
+        if auth_enabled:
+            assert _refresh_error(cognito_idp, cid, token) == ("NotAuthorizedException", "Refresh Token has been revoked")
+        assert _refreshed(cognito_idp, cid, _signed_in_refresh_token(cognito_idp, cid))["RefreshToken"]
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+@pytest.mark.auth_contract
+def test_get_tokens_from_refresh_token_needs_a_confidential_clients_secret(cognito_idp, auth_enabled):
+    pid = cognito_idp.create_user_pool(PoolName=f"secret-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    try:
+        client = cognito_idp.create_user_pool_client(
+            UserPoolId=pid, ClientName="c", GenerateSecret=True,
+            ExplicitAuthFlows=["ALLOW_ADMIN_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])["UserPoolClient"]
+        cid, secret = client["ClientId"], client["ClientSecret"]
+        cognito_idp.admin_create_user(UserPoolId=pid, Username="u", MessageAction="SUPPRESS")
+        cognito_idp.admin_set_user_password(UserPoolId=pid, Username="u", Password=_ROTATION_PASSWORD, Permanent=True)
+        secret_hash = base64.b64encode(hmac.new(secret.encode(), f"u{cid}".encode(), hashlib.sha256).digest()).decode()
+        token = cognito_idp.admin_initiate_auth(
+            UserPoolId=pid, ClientId=cid, AuthFlow="ADMIN_USER_PASSWORD_AUTH",
+            AuthParameters={"USERNAME": "u", "PASSWORD": _ROTATION_PASSWORD, "SECRET_HASH": secret_hash},
+        )["AuthenticationResult"]["RefreshToken"]
+        if auth_enabled:
+            for refresh, kwargs, message in (
+                ("garbage", {}, "Invalid Refresh Token"),
+                (token, {}, f"Client {cid} is configured for secret but secret was not received"),
+                (token, {"ClientSecret": "w" * 32}, f"Unable to verify secret hash for client {cid}"),
+            ):
+                with pytest.raises(ClientError) as exc:
+                    cognito_idp.get_tokens_from_refresh_token(ClientId=cid, RefreshToken=refresh, **kwargs)
+                assert exc.value.response["Error"]["Message"] == message
+        assert "RefreshToken" not in cognito_idp.get_tokens_from_refresh_token(
+            ClientId=cid, RefreshToken=token, ClientSecret=secret)["AuthenticationResult"]
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_global_sign_out_revokes_the_family(cognito_idp):
+    pid, cid = _rotation_pool(cognito_idp, grace=0)
+    try:
+        signed_in = cognito_idp.initiate_auth(
+            ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+            AuthParameters={"USERNAME": "rotator", "PASSWORD": _ROTATION_PASSWORD})["AuthenticationResult"]
+        latest = _refreshed(cognito_idp, cid, signed_in["RefreshToken"])["RefreshToken"]
+        cognito_idp.global_sign_out(AccessToken=signed_in["AccessToken"])
+        assert _refresh_error(cognito_idp, cid, latest) == ("NotAuthorizedException", "Refresh Token has been revoked")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+@pytest.mark.auth_contract
+def test_refresh_token_rotation_client_secrets(auth_enabled, cognito_idp):
+    """A confidential rotating client must send its secret to GetTokensFromRefreshToken, and a public
+    one is refused REFRESH_TOKEN_AUTH before its token is read."""
+    pid, cid = _rotation_pool(cognito_idp, GenerateSecret=True)
+    try:
+        client = cognito_idp.describe_user_pool_client(UserPoolId=pid, ClientId=cid)["UserPoolClient"]
+        secret_hash = base64.b64encode(hmac.new(
+            client["ClientSecret"].encode(), f"rotator{cid}".encode(), hashlib.sha256).digest()).decode()
+        token = cognito_idp.initiate_auth(
+            ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+            AuthParameters={"USERNAME": "rotator", "PASSWORD": _ROTATION_PASSWORD, "SECRET_HASH": secret_hash},
+        )["AuthenticationResult"]["RefreshToken"]
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.get_tokens_from_refresh_token(ClientId=cid, RefreshToken="garbage")
+            assert exc.value.response["Error"]["Message"] == "Invalid Refresh Token", "the token is checked before the secret"
+        for secret, message in ((None, f"Client {cid} is configured for secret but secret was not received"),
+                                ("w" * 32, f"Unable to verify secret hash for client {cid}")):
+            kwargs = {"ClientSecret": secret} if secret else {}
+            if auth_enabled:
+                with pytest.raises(ClientError) as exc:
+                    cognito_idp.get_tokens_from_refresh_token(ClientId=cid, RefreshToken=token, **kwargs)
+                assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                    "NotAuthorizedException", message)
+        refreshed = cognito_idp.get_tokens_from_refresh_token(
+            ClientId=cid, RefreshToken=token, ClientSecret=client["ClientSecret"])["AuthenticationResult"]
+        assert refreshed["RefreshToken"] != token
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+    pid, cid = _rotation_pool(cognito_idp)
+    try:
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.initiate_auth(ClientId=cid, AuthFlow="REFRESH_TOKEN_AUTH", AuthParameters={"REFRESH_TOKEN": "garbage"})
+        assert exc.value.response["Error"]["Code"] == "UnsupportedOperationException"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_refresh_token_rotation_concurrent_refreshes_rotate_once(cognito_idp):
+    """With no grace period, only one of several refreshes of the same token succeeds."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pid, cid = _rotation_pool(cognito_idp, grace=0)
+    try:
+        token = _signed_in_refresh_token(cognito_idp, cid)
+
+        def attempt(_):
+            try:
+                return bool(_refreshed(cognito_idp, cid, token)["RefreshToken"])
+            except ClientError:
+                return False
+
+        with ThreadPoolExecutor(8) as pool:
+            assert sum(pool.map(attempt, range(8))) == 1
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+# ---------------------------------------------------------------------------
+# Attribute verification (answers measured on AWS in eu-west-2, 2026-11-04)
+# ---------------------------------------------------------------------------
+
+def _verifying_pool(cognito_idp, **pool_kwargs):
+    pid = cognito_idp.create_user_pool(
+        PoolName=f"verify-{_uuid_mod.uuid4().hex[:8]}", UsernameAttributes=["email"], AutoVerifiedAttributes=["email"],
+        **pool_kwargs)["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+    return pid, cid
+
+
+def _verifying_user(cognito_idp, pid, cid, email, verified="false"):
+    cognito_idp.admin_create_user(UserPoolId=pid, Username=email, MessageAction="SUPPRESS", UserAttributes=[
+        {"Name": "email", "Value": email}, {"Name": "email_verified", "Value": verified}])
+    cognito_idp.admin_set_user_password(UserPoolId=pid, Username=email, Password="Probe-Passw0rd!", Permanent=True)
+    return _sign_in_as(cognito_idp, cid, email)
+
+
+def _sign_in_as(cognito_idp, cid, email):
+    return cognito_idp.initiate_auth(
+        ClientId=cid, AuthFlow="USER_PASSWORD_AUTH", AuthParameters={"USERNAME": email, "PASSWORD": "Probe-Passw0rd!"},
+    )["AuthenticationResult"]["AccessToken"]
+
+
+def _attrs_of(cognito_idp, token):
+    return {a["Name"]: a["Value"] for a in cognito_idp.get_user(AccessToken=token)["UserAttributes"]}
+
+
+@pytest.mark.auth_contract
+def test_get_user_attribute_verification_code_and_verify(cognito_idp, auth_enabled):
+    pid, cid = _verifying_pool(cognito_idp)
+    try:
+        email = f"verify-{_uuid_mod.uuid4().hex[:8]}@example.com"
+        token = _verifying_user(cognito_idp, pid, cid, email)
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+            assert exc.value.response["Error"]["Code"] == "ExpiredCodeException"
+        delivery = cognito_idp.get_user_attribute_verification_code(AccessToken=token, AttributeName="email")
+        assert delivery["CodeDeliveryDetails"]["DeliveryMedium"] == "EMAIL"
+        assert delivery["CodeDeliveryDetails"]["AttributeName"] == "email"
+        assert len(_messages_to(email, "CognitoVerificationMessage")) == 1
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="000000")
+            assert exc.value.response["Error"]["Message"] == "Invalid verification code provided, please try again."
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+        assert _attrs_of(cognito_idp, token)["email_verified"] == "true"
+
+        for call, kwargs, message in (
+            (cognito_idp.get_user_attribute_verification_code, {"AttributeName": "phone_number"},
+             "User does not have a valid registered phone number"),
+            (cognito_idp.get_user_attribute_verification_code, {"AttributeName": "custom:nothing"},
+             "Invalid attribute name. Only phone_number and email can be verified."),
+            (cognito_idp.verify_user_attribute, {"AttributeName": "phone_number", "Code": "123456"},
+             "Unable to verify attribute: phone_number no value set to verify"),
+            (cognito_idp.verify_user_attribute, {"AttributeName": "sub", "Code": "123456"},
+             "Invalid attribute name. Only phone_number and email can be verified."),
+            (cognito_idp.update_user_attributes, {"UserAttributes": [{"Name": "email_verified", "Value": "true"}]},
+             "Cannot modify the non-mutable attribute email_verified"),
+            (cognito_idp.update_user_attributes, {"UserAttributes": [{"Name": "phone_number_verified", "Value": "true"}]},
+             "Cannot modify the non-mutable attribute phone_number_verified"),
+        ):
+            with pytest.raises(ClientError) as exc:
+                call(AccessToken=token, **kwargs)
+            assert exc.value.response["Error"] == {"Code": "InvalidParameterException", "Message": message} | {
+                k: v for k, v in exc.value.response["Error"].items() if k not in ("Code", "Message")}
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_changing_email_sends_a_code_and_unverifies_the_new_address(cognito_idp):
+    pid, cid = _verifying_pool(cognito_idp)
+    try:
+        old, new = (f"{n}-{_uuid_mod.uuid4().hex[:8]}@example.com" for n in ("old", "new"))
+        token = _verifying_user(cognito_idp, pid, cid, old, verified="true")
+        sent = cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": new}])
+        assert [d["AttributeName"] for d in sent["CodeDeliveryDetailsList"]] == ["email"]
+        assert len(_messages_to(new, "CognitoVerificationMessage")) == 1
+        assert {k: v for k, v in _attrs_of(cognito_idp, token).items() if k.startswith("email")} == {
+            "email": new, "email_verified": "false"}
+        assert _sign_in_as(cognito_idp, cid, new)
+        with pytest.raises(ClientError):
+            _sign_in_as(cognito_idp, cid, old)
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+        assert _attrs_of(cognito_idp, token)["email_verified"] == "true"
+
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username=new, UserAttributes=[{"Name": "email", "Value": old}])
+        assert len(_messages_to(old, "CognitoVerificationMessage")) == 1
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username=old, UserAttributes=[
+            {"Name": "email", "Value": new}, {"Name": "email_verified", "Value": "true"}])
+        assert len(_messages_to(new, "CognitoVerificationMessage")) == 1
+        got = {a["Name"]: a["Value"] for a in cognito_idp.admin_get_user(UserPoolId=pid, Username=new)["UserAttributes"]}
+        assert (got["email"], got["email_verified"]) == (new, "true")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_email_change_kept_pending_until_verified(cognito_idp):
+    """With AttributesRequireVerificationBeforeUpdate, the old address stays, and signs in, until the new one is verified."""
+    pid, cid = _verifying_pool(
+        cognito_idp, UserAttributeUpdateSettings={"AttributesRequireVerificationBeforeUpdate": ["email"]})
+    try:
+        old, new = (f"{n}-{_uuid_mod.uuid4().hex[:8]}@example.com" for n in ("old", "new"))
+        token = _verifying_user(cognito_idp, pid, cid, old, verified="true")
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": new}])
+        assert len(_messages_to(new, "CognitoVerificationMessage")) == 1
+        assert {k: v for k, v in _attrs_of(cognito_idp, token).items() if k.startswith("email")} == {
+            "email": old, "email_verified": "true"}
+        assert _sign_in_as(cognito_idp, cid, old)
+        with pytest.raises(ClientError):
+            _sign_in_as(cognito_idp, cid, new)
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+        assert _attrs_of(cognito_idp, token)["email"] == new
+        assert _sign_in_as(cognito_idp, cid, new)
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_custom_email_sender_gets_attribute_codes(cognito_idp, lam, sqs, kms_client):
+    name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
+    pid, cid = _verifying_pool(cognito_idp, LambdaConfig=config)
+    try:
+        old, new = (f"{n}-{name}@example.com" for n in ("old", "new"))
+        token = _verifying_user(cognito_idp, pid, cid, old)
+        cognito_idp.get_user_attribute_verification_code(AccessToken=token, AttributeName="email", ClientMetadata={"why": "verify"})
+        (verify,) = _sender_events(sqs, queue_url)
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": new}],
+                                           ClientMetadata={"why": "update"})
+        (update,) = _sender_events(sqs, queue_url)
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username=new, UserAttributes=[{"Name": "email", "Value": old}])
+        (admin,) = _sender_events(sqs, queue_url)
+        assert [(e["triggerSource"], e["callerContext"]["clientId"], e["request"]["clientMetadata"],
+                 e["request"]["userAttributes"]["email"], e["request"]["userAttributes"].get("email_verified"))
+                for e in (verify, update, admin)] == [
+            ("CustomEmailSender_VerifyUserAttribute", cid, {"why": "verify"}, old, "false"),
+            ("CustomEmailSender_UpdateUserAttribute", cid, {"why": "update"}, new, "false"),
+            ("CustomEmailSender_UpdateUserAttribute", None, None, old, "false"),
+        ]
+        assert _decrypt_sender_code(kms_client, update["request"]["code"])[0] == "123456"
+    finally:
+        _drop_custom_email_sender(cognito_idp, lam, sqs, kms_client, pid, name, queue_url, key_arn)
+
+
+def test_attribute_verification_without_an_address(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName=f"noaddr-{_uuid_mod.uuid4().hex[:8]}", AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+    try:
+        cognito_idp.admin_create_user(UserPoolId=pid, Username="nomail", MessageAction="SUPPRESS",
+                                      UserAttributes=[{"Name": "phone_number", "Value": "+447700900001"}])
+        cognito_idp.admin_set_user_password(UserPoolId=pid, Username="nomail", Password="Probe-Passw0rd!", Permanent=True)
+        token = _sign_in_as(cognito_idp, cid, "nomail")
+        for call, kwargs, message in (
+            (cognito_idp.get_user_attribute_verification_code, {"AttributeName": "email"},
+             "User does not have a valid registered email"),
+            (cognito_idp.verify_user_attribute, {"AttributeName": "email", "Code": "123456"},
+             "Unable to verify attribute: email no value set to verify"),
+            (cognito_idp.get_user_attribute_verification_code, {"AttributeName": "phone_number"},
+             "Invalid phone number provided/Unable to send the message. User pool does not have SMS configuration "
+             "to send messages."),
+        ):
+            with pytest.raises(ClientError) as exc:
+                call(AccessToken=token, **kwargs)
+            assert exc.value.response["Error"]["Message"] == message
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "phone_number", "Value": "+447700900002"}])
+        assert _attrs_of(cognito_idp, token)["phone_number_verified"] == "false"
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username="nomail", UserAttributes=[
+            {"Name": "phone_number", "Value": "+447700900003"}, {"Name": "phone_number_verified", "Value": "true"}])
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username="nomail", UserAttributes=[
+            {"Name": "phone_number", "Value": "+447700900004"}])
+        assert _attrs_of(cognito_idp, token)["phone_number_verified"] == "false"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+@pytest.mark.auth_contract
+def test_a_changed_email_is_unverified_in_any_pool_but_coded_only_where_verified(cognito_idp, auth_enabled):
+    pid = cognito_idp.create_user_pool(PoolName=f"noauto-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+    try:
+        old, new = (f"{n}-{_uuid_mod.uuid4().hex[:8]}@example.com" for n in ("old", "new"))
+        cognito_idp.admin_create_user(UserPoolId=pid, Username="noauto", MessageAction="SUPPRESS", UserAttributes=[
+            {"Name": "email", "Value": old}, {"Name": "email_verified", "Value": "true"}])
+        cognito_idp.admin_set_user_password(UserPoolId=pid, Username="noauto", Password="Probe-Passw0rd!", Permanent=True)
+        token = _sign_in_as(cognito_idp, cid, "noauto")
+        sent = cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": new}])
+        assert "CodeDeliveryDetailsList" not in sent
+        assert _messages_to(new) == []
+        assert _attrs_of(cognito_idp, token)["email_verified"] == "false"
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": new}])
+        assert _messages_to(new) == []
+        cognito_idp.get_user_attribute_verification_code(AccessToken=token, AttributeName="email")
+        assert len(_messages_to(new, "CognitoVerificationMessage")) == 1
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": old}])
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+            assert exc.value.response["Error"]["Code"] == "ExpiredCodeException", "a change drops the code"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_changing_to_another_users_email_is_refused(cognito_idp):
+    pid, cid = _verifying_pool(cognito_idp)
+    try:
+        taken, mine = (f"{n}-{_uuid_mod.uuid4().hex[:8]}@example.com" for n in ("taken", "mine"))
+        _verifying_user(cognito_idp, pid, cid, taken, verified="true")
+        token = _verifying_user(cognito_idp, pid, cid, mine, verified="true")
+        for call, kwargs in ((cognito_idp.update_user_attributes, {"AccessToken": token}),
+                             (cognito_idp.admin_update_user_attributes, {"UserPoolId": pid, "Username": mine})):
+            with pytest.raises(ClientError) as exc:
+                call(UserAttributes=[{"Name": "email", "Value": taken}], **kwargs)
+            assert exc.value.response["Error"] == {
+                **exc.value.response["Error"], "Code": "AliasExistsException",
+                "Message": "An account with the given email already exists."}
+        assert _attrs_of(cognito_idp, token)["email"] == mine
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+@pytest.mark.auth_contract
+def test_a_pending_email_change_outlives_a_change_back_and_an_admin_update(cognito_idp, auth_enabled):
+    pid, cid = _verifying_pool(
+        cognito_idp, UserAttributeUpdateSettings={"AttributesRequireVerificationBeforeUpdate": ["email"]})
+    try:
+        old, new, newer, admin = (f"{n}-{_uuid_mod.uuid4().hex[:8]}@example.com" for n in ("old", "new", "newer", "admin"))
+        token = _verifying_user(cognito_idp, pid, cid, old, verified="true")
+
+        def email():
+            got = _attrs_of(cognito_idp, token)
+            return got["email"], got.get("email_verified")
+
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[
+            {"Name": "email", "Value": new}, {"Name": "name", "Value": "Bee"}])
+        assert _attrs_of(cognito_idp, token)["name"] == "Bee"
+        assert cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": old}]) == {
+            "ResponseMetadata": ANY}
+        assert _messages_to(old) == []
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+        assert email() == (new, "true"), "the change back left the change pending"
+
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": newer}])
+        cognito_idp.get_user_attribute_verification_code(AccessToken=token, AttributeName="email")
+        assert len(_messages_to(new, "CognitoVerificationMessage")) == 2
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+        assert email() == (new, "true"), "a code for the current address verifies it"
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+            assert exc.value.response["Error"]["Code"] == "ExpiredCodeException", "it replaced the pending address's code"
+
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": newer}])
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username=new, UserAttributes=[
+            {"Name": "email", "Value": admin}, {"Name": "email_verified", "Value": "true"}])
+        assert email() == (admin, "true")
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+        assert email() == (newer, "true"), "the admin's update left the change pending"
+
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username=newer, UserAttributes=[
+            {"Name": "email", "Value": admin}, {"Name": "email_verified", "Value": "false"}])
+        assert email() == (newer, "false")
+        assert len(_messages_to(admin, "CognitoVerificationMessage")) == 1
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+@pytest.mark.auth_contract
+def test_verifying_a_pending_address_another_user_took_is_refused_and_keeps_the_code(cognito_idp, auth_enabled):
+    pid, cid = _verifying_pool(
+        cognito_idp, UserAttributeUpdateSettings={"AttributesRequireVerificationBeforeUpdate": ["email"]})
+    try:
+        taken, mine = (f"{n}-{_uuid_mod.uuid4().hex[:8]}@example.com" for n in ("taken", "mine"))
+        _verifying_user(cognito_idp, pid, cid, taken, verified="true")
+        token = _verifying_user(cognito_idp, pid, cid, mine, verified="true")
+        sent = cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": taken}])
+        assert [d["AttributeName"] for d in sent["CodeDeliveryDetailsList"]] == ["email"]
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="000000")
+            assert exc.value.response["Error"]["Code"] == "CodeMismatchException", "the code is checked before the address"
+        for _ in range(2):
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "AliasExistsException", "An account with the given email already exists.")
+        assert _attrs_of(cognito_idp, token)["email"] == mine
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+_SMS = {"SnsCallerArn": "arn:aws:iam::000000000000:role/sms", "ExternalId": "sms"}
+
+
+def _plain_pool_user(cognito_idp, attrs, **pool_kwargs):
+    pid = cognito_idp.create_user_pool(PoolName=f"attr-{_uuid_mod.uuid4().hex[:8]}", **pool_kwargs)["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="someone", MessageAction="SUPPRESS",
+                                  UserAttributes=[{"Name": k, "Value": v} for k, v in attrs.items()])
+    cognito_idp.admin_set_user_password(UserPoolId=pid, Username="someone", Password="Probe-Passw0rd!", Permanent=True)
+    return pid, _sign_in_as(cognito_idp, cid, "someone")
+
+
+@pytest.mark.auth_contract
+def test_a_first_email_in_a_keep_pool_waits_for_its_code_even_once_the_setting_goes(cognito_idp, auth_enabled):
+    pid, token = _plain_pool_user(cognito_idp, {}, AutoVerifiedAttributes=["email"],
+                                  UserAttributeUpdateSettings={"AttributesRequireVerificationBeforeUpdate": ["email"]})
+    try:
+        email = f"first-{_uuid_mod.uuid4().hex[:8]}@example.com"
+        sent = cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": email}])
+        assert sent["CodeDeliveryDetailsList"] == [{"Destination": "f***@e***", "DeliveryMedium": "EMAIL", "AttributeName": "email"}]
+        assert "email" not in _attrs_of(cognito_idp, token)
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.get_user_attribute_verification_code(AccessToken=token, AttributeName="email")
+        assert exc.value.response["Error"]["Message"] == "User does not have a valid registered email"
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="000000")
+            assert exc.value.response["Error"]["Code"] == "CodeMismatchException"
+        cognito_idp.update_user_pool(UserPoolId=pid, AutoVerifiedAttributes=["email"],
+                                     UserAttributeUpdateSettings={"AttributesRequireVerificationBeforeUpdate": []})
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="email", Code="123456")
+        got = _attrs_of(cognito_idp, token)
+        assert (got["email"], got["email_verified"]) == (email, "true")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+@pytest.mark.auth_contract
+def test_phone_numbers_get_codes_in_a_pool_with_sms(cognito_idp, auth_enabled):
+    pid, token = _plain_pool_user(cognito_idp, {"phone_number": "+447700900301"},
+                                  AutoVerifiedAttributes=["email"], SmsConfiguration=_SMS)
+    try:
+        assert cognito_idp.get_user_attribute_verification_code(AccessToken=token, AttributeName="phone_number")[
+            "CodeDeliveryDetails"] == {"Destination": "+********0301", "DeliveryMedium": "SMS", "AttributeName": "phone_number"}
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="phone_number", Code="123456")
+        assert _attrs_of(cognito_idp, token)["phone_number_verified"] == "true"
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="phone_number", Code="000000")
+            assert exc.value.response["Error"]["Code"] == "ExpiredCodeException"
+        assert cognito_idp.update_user_attributes(
+            AccessToken=token, UserAttributes=[{"Name": "phone_number", "Value": "+447700900302"}]) == {"ResponseMetadata": ANY}
+        assert _attrs_of(cognito_idp, token)["phone_number_verified"] == "false"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_a_phone_number_change_kept_pending_until_verified(cognito_idp):
+    pid, token = _plain_pool_user(
+        cognito_idp, {"phone_number": "+447700900203", "phone_number_verified": "true"},
+        AutoVerifiedAttributes=["phone_number", "email"], SmsConfiguration=_SMS,
+        UserAttributeUpdateSettings={"AttributesRequireVerificationBeforeUpdate": ["phone_number"]})
+    try:
+        def phone():
+            got = _attrs_of(cognito_idp, token)
+            return got["phone_number"], got["phone_number_verified"]
+
+        sent = cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "phone_number", "Value": "+447700900204"}])
+        assert sent["CodeDeliveryDetailsList"] == [
+            {"Destination": "+********0204", "DeliveryMedium": "SMS", "AttributeName": "phone_number"}]
+        assert phone() == ("+447700900203", "true")
+        assert "CodeDeliveryDetailsList" not in cognito_idp.update_user_attributes(
+            AccessToken=token, UserAttributes=[{"Name": "phone_number", "Value": "+447700900203"}])
+        cognito_idp.verify_user_attribute(AccessToken=token, AttributeName="phone_number", Code="123456")
+        assert phone() == ("+447700900204", "true")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_a_phone_number_or_a_differently_cased_email_another_user_signs_in_with_is_refused(cognito_idp):
+    pids = []
+    try:
+        for kwargs, attribute, mine, theirs in (
+            ({"UsernameAttributes": ["phone_number"], "AutoVerifiedAttributes": ["phone_number"], "SmsConfiguration": _SMS},
+             "phone_number", "+447700900402", "+447700900401"),
+            ({"UsernameAttributes": ["email"], "UsernameConfiguration": {"CaseSensitive": False}, "AutoVerifiedAttributes": ["email"]},
+             "email", "mine@example.com", "THEIRS@example.com"),
+        ):
+            pid = cognito_idp.create_user_pool(PoolName=f"alias-{_uuid_mod.uuid4().hex[:8]}", **kwargs)["UserPool"]["Id"]
+            pids.append(pid)
+            cid = cognito_idp.create_user_pool_client(
+                UserPoolId=pid, ClientName="app", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+            for value in (theirs.lower(), mine):
+                cognito_idp.admin_create_user(UserPoolId=pid, Username=value, MessageAction="SUPPRESS", UserAttributes=[
+                    {"Name": attribute, "Value": value}, {"Name": f"{attribute}_verified", "Value": "true"}])
+                cognito_idp.admin_set_user_password(UserPoolId=pid, Username=value, Password="Probe-Passw0rd!", Permanent=True)
+            token = _sign_in_as(cognito_idp, cid, mine)
+            for call, kwargs_ in ((cognito_idp.update_user_attributes, {"AccessToken": token}),
+                                  (cognito_idp.admin_update_user_attributes, {"UserPoolId": pid, "Username": mine})):
+                with pytest.raises(ClientError) as exc:
+                    call(UserAttributes=[{"Name": attribute, "Value": theirs}], **kwargs_)
+                assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                    "AliasExistsException", f"An account with the given {attribute} already exists.")
+    finally:
+        for pid in pids:
+            cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_an_email_alias_moves_to_the_user_who_verifies_it(cognito_idp):
+    pid = cognito_idp.create_user_pool(
+        PoolName=f"alias-{_uuid_mod.uuid4().hex[:8]}", AliasAttributes=["email"], AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+    try:
+        shared = f"shared-{_uuid_mod.uuid4().hex[:8]}@example.com"
+
+        def user(name, email, verified):
+            attrs = [{"Name": "email", "Value": email}] + ([{"Name": "email_verified", "Value": "true"}] if verified else [])
+            cognito_idp.admin_create_user(UserPoolId=pid, Username=name, MessageAction="SUPPRESS", UserAttributes=attrs)
+            cognito_idp.admin_set_user_password(UserPoolId=pid, Username=name, Password="Probe-Passw0rd!", Permanent=True)
+            return _sign_in_as(cognito_idp, cid, name)
+
+        def attrs(name):
+            got = {a["Name"]: a["Value"] for a in cognito_idp.admin_get_user(UserPoolId=pid, Username=name)["UserAttributes"]}
+            return got["email"], got.get("email_verified")
+
+        user("first", shared, verified=False)
+        second = user("second", f"second-{shared}", verified=True)
+        cognito_idp.update_user_attributes(AccessToken=second, UserAttributes=[{"Name": "email", "Value": shared}])
+        assert attrs("second") == (shared, "false")
+        cognito_idp.verify_user_attribute(AccessToken=second, AttributeName="email", Code="123456")
+        assert (attrs("first"), attrs("second")) == ((shared, None), (shared, "true"))
+
+        third = user("third", f"third-{shared}", verified=True)
+        assert "CodeDeliveryDetailsList" in cognito_idp.update_user_attributes(
+            AccessToken=third, UserAttributes=[{"Name": "email", "Value": shared}])
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username="third", UserAttributes=[
+            {"Name": "email", "Value": shared}, {"Name": "email_verified", "Value": "true"}])
+        assert (attrs("second"), attrs("third")) == ((shared, "false"), (shared, "true"))
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_an_admin_may_mark_an_email_verified_in_any_case(cognito_idp):
+    pid, cid = _verifying_pool(cognito_idp)
+    try:
+        old, new = (f"{n}-{_uuid_mod.uuid4().hex[:8]}@example.com" for n in ("old", "new"))
+        token = _verifying_user(cognito_idp, pid, cid, old, verified="true")
+        cognito_idp.admin_update_user_attributes(UserPoolId=pid, Username=old, UserAttributes=[
+            {"Name": "email", "Value": new}, {"Name": "email_verified", "Value": "True"}])
+        assert _messages_to(new) == []
+        assert {k: v for k, v in _attrs_of(cognito_idp, token).items() if k.startswith("email")} == {
+            "email": new, "email_verified": "True"}
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_attributes_kept_until_verified_must_be_auto_verified(cognito_idp):
+    message = "All attributes in AttributesRequireVerificationBeforeUpdate must exist in AutoVerifiedAttributes"
+    for kwargs in ({}, {"AutoVerifiedAttributes": ["email"]}):
+        kept = ["email"] if not kwargs else ["phone_number"]
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.create_user_pool(PoolName=f"keep-{_uuid_mod.uuid4().hex[:8]}", **kwargs,
+                                         UserAttributeUpdateSettings={"AttributesRequireVerificationBeforeUpdate": kept})
+        assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == ("InvalidParameterException", message)
+    plain = cognito_idp.create_user_pool(PoolName=f"keep-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
+    verifying = cognito_idp.create_user_pool(PoolName=f"keep-{_uuid_mod.uuid4().hex[:8]}", AutoVerifiedAttributes=["email"],
+                                             UserAttributeUpdateSettings={"AttributesRequireVerificationBeforeUpdate": ["email"]})["UserPool"]["Id"]
+    try:
+        for update in (
+            {"UserPoolId": plain, "UserAttributeUpdateSettings": {"AttributesRequireVerificationBeforeUpdate": ["email"]}},
+            {"UserPoolId": verifying, "UserAttributeUpdateSettings": {"AttributesRequireVerificationBeforeUpdate": ["email"]}},
+            {"UserPoolId": verifying, "AutoVerifiedAttributes": []},
+        ):
+            with pytest.raises(ClientError) as exc:
+                cognito_idp.update_user_pool(**update)
+            assert exc.value.response["Error"]["Message"] == message
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=plain)
+        cognito_idp.delete_user_pool(UserPoolId=verifying)
+
+
+def test_a_link_verification_pool_sends_a_code_for_a_changed_email(cognito_idp):
+    pid, cid = _verifying_pool(cognito_idp, VerificationMessageTemplate={"DefaultEmailOption": "CONFIRM_WITH_LINK"})
+    try:
+        old, new = (f"{n}-{_uuid_mod.uuid4().hex[:8]}@example.com" for n in ("old", "new"))
+        token = _verifying_user(cognito_idp, pid, cid, old, verified="true")
+        cognito_idp.update_user_attributes(AccessToken=token, UserAttributes=[{"Name": "email", "Value": new}])
+        (message,) = _messages_to(new, "CognitoVerificationMessage")
+        assert "123456" in (message["BodyText"] or message["BodyHtml"])
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+# Hosted UI forgot password and MFA (pages and answers as AWS's classic hosted
+# UI gave them in eu-west-2, 2026-11-04)
+# ---------------------------------------------------------------------------
+
+def _hosted_oauth(client_id):
+    return {"client_id": client_id, "redirect_uri": "http://localhost:3000/callback", "scope": "openid",
+            "state": "st", "response_type": "code"}
+
+
+def _hidden(html, name):
+    import re
+    match = re.search(rf'name="{name}" value="([^"]*)"', html)
+    return match.group(1) if match else None
+
+
+def _hosted_sign_in(client_id, password="TestPass1!", username="testuser"):
+    return _post_form(f"{ENDPOINT}/login", {**_hosted_oauth(client_id), "username": username, "password": password},
+                      follow_redirects=False)
+
+
+def _hosted_mfa(mfa_token, client_id, **fields):
+    return _post_form(f"{ENDPOINT}/login", {**_hosted_oauth(client_id), "mfa_token": mfa_token, **fields},
+                      follow_redirects=False)
+
+
+def _hosted_email_pool(cognito_idp, prevent_user_existence_errors="LEGACY"):
+    pool_id = cognito_idp.create_user_pool(PoolName="HostedEmailPool", UsernameAttributes=["email"])["UserPool"]["Id"]
+    client_id = cognito_idp.create_user_pool_client(
+        UserPoolId=pool_id, ClientName="hosted", GenerateSecret=False, AllowedOAuthFlows=["code"],
+        AllowedOAuthScopes=["openid", "email"], AllowedOAuthFlowsUserPoolClient=True,
+        CallbackURLs=["http://localhost:3000/callback"], ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"],
+        PreventUserExistenceErrors=prevent_user_existence_errors)["UserPoolClient"]["ClientId"]
+    return pool_id, client_id
+
+
+def _hosted_user(cognito_idp, pool_id, username, attributes, permanent=True):
+    cognito_idp.admin_create_user(UserPoolId=pool_id, Username=username, MessageAction="SUPPRESS",
+                                  TemporaryPassword="TempPass1!", UserAttributes=attributes)
+    if permanent:
+        cognito_idp.admin_set_user_password(UserPoolId=pool_id, Username=username, Password="TestPass1!", Permanent=True)
+
+
+def _hosted_forgot(client_id, username):
+    return _post_form(f"{ENDPOINT}/login", {**_hosted_oauth(client_id), "step": "forgot_password", "username": username})
+
+
+def _hosted_confirm(client_id, username, code, password, confirm=None, destination="t****@e****", medium="EMAIL"):
+    return _post_form(f"{ENDPOINT}/login", {
+        **_hosted_oauth(client_id), "step": "confirm_forgot_password", "username": username, "code": code,
+        "destination": destination, "deliveryMedium": medium, "password": password,
+        "confirmPassword": password if confirm is None else confirm}, follow_redirects=False)
+
+
+def test_hosted_ui_forgot_password(cognito_idp):
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    cid = client["ClientId"]
+    oauth = _hosted_oauth(cid)
+    try:
+        status, _h, body = _get(f"{ENDPOINT}/oauth2/authorize?{_urlencode(oauth)}")
+        assert "/forgotPassword?" in body.decode() and "Forgot your password?" in body.decode()
+        status, _h, body = _get(f"{ENDPOINT}/forgotPassword?{_urlencode(oauth)}")
+        page = body.decode()
+        assert status == 200 and "Reset my password" in page
+        assert "Enter your Username below and we will send a message to reset your password" in page
+
+        status, _h, body = _hosted_forgot(cid, "nobody")
+        assert "Could not reset password for the account, please contact support or try again" in body.decode()
+
+        status, _h, body = _hosted_forgot(cid, "testuser")
+        page = body.decode()
+        destination = _hidden(page, "destination")
+        assert destination.startswith("t*") and "@e*" in destination and _hidden(page, "deliveryMedium") == "EMAIL"
+        assert f"We have sent a password reset code by email to {destination}. Enter it below to reset your password." in page
+        assert 'type="password" id="code" name="code"' in page
+
+        status, _h, body = _hosted_confirm(cid, "testuser", "654321", "NewPass1!", "Other1!aa", destination)
+        page = body.decode()
+        assert "Password does not match the confirm password." in page
+        assert f"We have sent a password reset code by {destination} to EMAIL." in page
+        assert (_hidden(page, "destination"), _hidden(page, "deliveryMedium")) == ("EMAIL", destination)
+        for password, reason in (("Ab1!", "Password not long enough"),
+                                 ("newpassw0rd!longenough", "Password must have uppercase characters")):
+            status, _h, body = _hosted_confirm(cid, "testuser", "654321", password, destination=destination)
+            page = body.decode()
+            assert f"Password does not conform to policy: {reason}" in page
+            assert f"We have sent a password reset code by email to {destination}." in page
+        status, headers, _body = _hosted_confirm(cid, "testuser", "654321", "NewPass1!", destination=destination)
+        assert status == 302 and headers["location"].startswith("/oauth2/authorize?client_id=")
+        status, headers, _body = _hosted_sign_in(cid, "NewPass1!")
+        assert status == 302 and "code=" in headers["location"]
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_hosted_ui_forgot_password_refuses_users_it_cannot_reset(cognito_idp):
+    tag = _uuid_mod.uuid4().hex[:8]
+    pool_id, cid = _hosted_email_pool(cognito_idp)
+    username_pool_id, username_client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    refused = "Could not reset password for the account, please contact support or try again"
+    try:
+        disabled, force, unverified = (f"{tag}-{n}@example.com" for n in ("disabled", "force", "unverified"))
+        for email in (disabled, force):
+            _hosted_user(cognito_idp, pool_id, email, [{"Name": "email", "Value": email},
+                                                        {"Name": "email_verified", "Value": "true"}],
+                         permanent=email != force)
+        _hosted_user(cognito_idp, pool_id, unverified, [{"Name": "email", "Value": unverified}])
+        cognito_idp.admin_disable_user(UserPoolId=pool_id, Username=disabled)
+        for email in (disabled, force, unverified, f"{tag}-unknown@example.com"):
+            status, _h, body = _hosted_forgot(cid, email)
+            page = body.decode()
+            assert status == 200 and refused in page
+            assert "Enter your Email below and we will send a message to reset your password" in page
+            assert _messages_to(email, "CognitoVerificationMessage") == []
+
+        _hosted_user(cognito_idp, username_pool_id, "noemail", [])
+        status, _h, body = _hosted_forgot(username_client["ClientId"], "noemail")
+        assert refused in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+        cognito_idp.delete_user_pool(UserPoolId=username_pool_id)
+
+
+def test_hosted_ui_forgot_password_hides_unknown_users_where_the_client_asks(cognito_idp):
+    tag = _uuid_mod.uuid4().hex[:8]
+    pool_id, cid = _hosted_email_pool(cognito_idp, "ENABLED")
+    known, unknown = f"m{tag}-known@example.com", f"m{tag}-unknown@example.com"
+    try:
+        _hosted_user(cognito_idp, pool_id, known, [{"Name": "email", "Value": known},
+                                                   {"Name": "email_verified", "Value": "true"}])
+        for email in (unknown, known):
+            status, _h, body = _hosted_forgot(cid, email)
+            page = body.decode()
+            destination = _hidden(page, "destination")
+            assert destination.startswith("m*") and "@e*" in destination and _hidden(page, "deliveryMedium") == "EMAIL"
+            assert f"We have sent a password reset code by email to {destination}." in page
+        assert _messages_to(unknown, "CognitoVerificationMessage") == []
+        assert len(_messages_to(known, "CognitoVerificationMessage")) == 1
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+@pytest.mark.auth_contract
+def test_hosted_ui_forgot_password_checks_the_code_under_auth(auth_enabled, cognito_idp):
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    cid = client["ClientId"]
+    invalid = "Invalid verification code provided, please try again."
+    try:
+        _hosted_user(cognito_idp, pool_id, "never-asked", [{"Name": "email", "Value": "never@example.com"},
+                                                           {"Name": "email_verified", "Value": "true"}])
+        _hosted_forgot(cid, "testuser")
+        status, _h, body = _hosted_confirm(cid, "testuser", "000000", "NewPass1!", "Other1!aa")
+        assert "Password does not match the confirm password." in body.decode()
+        status, _h, body = _hosted_confirm(cid, "testuser", "000000", "short")
+        assert (invalid if auth_enabled else "Password does not conform to policy: Password not long enough") \
+            in body.decode()
+        status, headers, body = _hosted_confirm(cid, "testuser", "000000", "NewPass1!")
+        if auth_enabled:
+            assert status == 200 and invalid in body.decode()
+            assert "We have sent a password reset code by email to " in body.decode()
+            status, headers, _body = _hosted_confirm(cid, "testuser", "654321", "NewPass1!")
+        assert status == 302 and headers["location"].startswith("/oauth2/authorize?")
+        status, headers, body = _hosted_confirm(cid, "never-asked", "654321", "NewPass1!")
+        if auth_enabled:
+            assert status == 200 and invalid in body.decode()
+        else:
+            assert status == 302
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_hosted_ui_forgot_password_page_refuses_a_bad_request(cognito_idp):
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    oauth = _hosted_oauth(client["ClientId"])
+    try:
+        for params, error in (({"redirect_uri": "https://evil.example.net/cb"}, "redirect_mismatch"),
+                              ({"response_type": "token"}, "unauthorized_client")):
+            status, headers, body = _get(f"{ENDPOINT}/forgotPassword?{_urlencode({**oauth, **params})}")
+            assert status == 400 and headers["content-type"].startswith("text/html")
+            assert "An error was encountered with the requested page." in body.decode() and error in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def _enrol_totp_by_api(cognito_idp, client_id, username="testuser"):
+    token = cognito_idp.initiate_auth(ClientId=client_id, AuthFlow="USER_PASSWORD_AUTH", AuthParameters={
+        "USERNAME": username, "PASSWORD": "TestPass1!"})["AuthenticationResult"]["AccessToken"]
+    secret = cognito_idp.associate_software_token(AccessToken=token)["SecretCode"]
+    cognito_idp.verify_software_token(AccessToken=token, UserCode=_totp_code(secret))
+    cognito_idp.set_user_mfa_preference(AccessToken=token, SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": True})
+    return secret
+
+
+def _totp_pool(cognito_idp, mfa="OPTIONAL"):
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False, mfa_configuration="OPTIONAL")
+    cognito_idp.set_user_pool_mfa_config(UserPoolId=pool_id, MfaConfiguration=mfa,
+                                         SoftwareTokenMfaConfiguration={"Enabled": True})
+    return pool_id, client["ClientId"]
+
+
+def test_hosted_ui_asks_an_enrolled_user_for_their_totp_code(cognito_idp):
+    pool_id, cid = _totp_pool(cognito_idp)
+    try:
+        secret = _enrol_totp_by_api(cognito_idp, cid)
+        status, _h, body = _hosted_sign_in(cid)
+        page = body.decode()
+        assert status == 200 and "Please enter the code from your passcode app." in page
+        mfa_token = _hidden(page, "mfa_token")
+        for fields in ({}, {"authentication_code": ""}):
+            status, _h, body = _hosted_mfa(mfa_token, cid, **fields)
+            assert "Missing required parameter SOFTWARE_TOKEN_MFA_CODE" in body.decode()
+        status, _h, body = _hosted_mfa(mfa_token, cid, authentication_code="000000")
+        assert "The code entered is invalid, please try again." in body.decode()
+        code = _totp_code(secret)
+        status, headers, _body = _hosted_mfa(mfa_token, cid, authentication_code=code)
+        assert status == 302 and "code=" in headers["location"]
+
+        status, _h, body = _hosted_sign_in(cid)
+        status, _h, body = _hosted_mfa(_hidden(body.decode(), "mfa_token"), cid, authentication_code=code)
+        assert status == 200 and "Your software token has already been used once." in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_hosted_ui_locks_the_totp_challenge_after_five_wrong_codes(cognito_idp):
+    pool_id, cid = _totp_pool(cognito_idp)
+    try:
+        secret = _enrol_totp_by_api(cognito_idp, cid)
+        status, _h, body = _hosted_sign_in(cid)
+        mfa_token = _hidden(body.decode(), "mfa_token")
+        locked = "Too many invalid credentials attempts. User temporarily locked. Please try again after few seconds."
+        for attempt in range(6):
+            status, _h, body = _hosted_mfa(mfa_token, cid, authentication_code="000000")
+            assert (locked if attempt == 5 else "The code entered is invalid, please try again.") in body.decode()
+        status, _h, body = _hosted_mfa(mfa_token, cid, authentication_code=_totp_code(secret))
+        assert status == 200 and locked in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_hosted_ui_refuses_a_user_disabled_during_the_totp_challenge(cognito_idp):
+    pool_id, cid = _totp_pool(cognito_idp)
+    try:
+        secret = _enrol_totp_by_api(cognito_idp, cid)
+        status, _h, body = _hosted_sign_in(cid)
+        mfa_token = _hidden(body.decode(), "mfa_token")
+        cognito_idp.admin_disable_user(UserPoolId=pool_id, Username="testuser")
+        status, _h, body = _hosted_mfa(mfa_token, cid, authentication_code=_totp_code(secret))
+        assert status == 200 and "User is disabled." in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_hosted_ui_mfa_session_lasts_the_clients_auth_session_validity(monkeypatch):
+    from types import SimpleNamespace
+
+    mod, call = _idp_in_process(monkeypatch, auth=False)
+    monkeypatch.setattr(mod, "_pending_hosted_mfa", {})
+    pid = call("CreateUserPool", PoolName="HostedMfaSessionPool", MfaConfiguration="OPTIONAL")["UserPool"]["Id"]
+    call("SetUserPoolMfaConfig", UserPoolId=pid, MfaConfiguration="OPTIONAL",
+         SoftwareTokenMfaConfiguration={"Enabled": True})
+    cid = call("CreateUserPoolClient", UserPoolId=pid, ClientName="hosted", AllowedOAuthFlows=["code"],
+               AllowedOAuthScopes=["openid"], AllowedOAuthFlowsUserPoolClient=True, AuthSessionValidity=4,
+               CallbackURLs=["http://localhost:3000/callback"],
+               ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+    call("AdminCreateUser", UserPoolId=pid, Username="tim", MessageAction="SUPPRESS")
+    call("AdminSetUserPassword", UserPoolId=pid, Username="tim", Password="TestPass1!", Permanent=True)
+    token = call("InitiateAuth", ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                 AuthParameters={"USERNAME": "tim", "PASSWORD": "TestPass1!"})["AuthenticationResult"]["AccessToken"]
+    secret = call("AssociateSoftwareToken", AccessToken=token)["SecretCode"]
+    call("VerifySoftwareToken", AccessToken=token, UserCode=mod._totp_code(secret))
+
+    oauth = _hosted_oauth(cid)
+
+    def submit(**form):
+        return mod.handle_login_submit("POST", "/login", {}, _urlencode({**oauth, **form}).encode(), {})
+
+    now = [time.time()]
+    monkeypatch.setattr(mod, "time", SimpleNamespace(time=lambda: now[0]))
+    _status, _h, body = submit(username="tim", password="TestPass1!")
+    mfa_token = _hidden(body.decode(), "mfa_token")
+    now[0] += 239
+    _status, _h, body = submit(mfa_token=mfa_token, authentication_code="000000")
+    assert "The code entered is invalid, please try again." in body.decode()
+    now[0] += 2
+    status, headers, _body = submit(mfa_token=mfa_token, authentication_code="000000")
+    assert status == 302 and headers["Location"] == f"/oauth2/authorize?{_urlencode(oauth)}"
+    status, headers, _body = submit(mfa_token="never-issued", authentication_code="000000")
+    assert status == 302 and headers["Location"] == f"/oauth2/authorize?{_urlencode(oauth)}"
+
+
+def test_hosted_ui_sends_sms_users_the_sms_code_page(cognito_idp):
+    sms = {"SmsConfiguration": {"SnsCallerArn": "arn:aws:iam::000000000000:role/sms", "ExternalId": "x"}}
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False, mfa_configuration="OPTIONAL")
+    cid = client["ClientId"]
+    try:
+        cognito_idp.set_user_pool_mfa_config(UserPoolId=pool_id, MfaConfiguration="ON", SmsMfaConfiguration=sms,
+                                             SoftwareTokenMfaConfiguration={"Enabled": False})
+        cognito_idp.admin_update_user_attributes(UserPoolId=pool_id, Username="testuser", UserAttributes=[
+            {"Name": "phone_number", "Value": "+447700900100"}])
+        status, _h, body = _hosted_sign_in(cid)
+        page = body.decode()
+        assert status == 200 and "Enter the code that was sent by sms to +********0100." in page
+        assert "Set up authenticator app MFA" not in page
+        status, headers, _body = _hosted_mfa(_hidden(page, "mfa_token"), cid, authentication_code="123456")
+        assert status == 302 and "code=" in headers["location"]
+
+        cognito_idp.set_user_pool_mfa_config(UserPoolId=pool_id, MfaConfiguration="ON", SmsMfaConfiguration=sms,
+                                             SoftwareTokenMfaConfiguration={"Enabled": True})
+        cognito_idp.admin_set_user_mfa_preference(UserPoolId=pool_id, Username="testuser",
+                                                  SMSMfaSettings={"Enabled": True, "PreferredMfa": True})
+        status, _h, body = _hosted_sign_in(cid)
+        assert "Enter the code that was sent by sms to +********0100." in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def _enrol_on_the_hosted_page(cid, username, device_name=""):
+    import re
+    status, _h, body = _hosted_sign_in(cid, username=username)
+    page = body.decode()
+    secret = re.search(r'id="secretKey"[^>]*>([^<]+)<', page).group(1)
+    status, headers, _body = _hosted_mfa(_hidden(page, "mfa_token"), cid, userCode=_totp_code(secret),
+                                         friendlyDeviceName=device_name)
+    assert status == 302 and "code=" in headers["location"]
+
+
+def test_hosted_ui_enrols_totp_where_the_pool_requires_mfa(cognito_idp):
+    import re
+    pool_id, cid = _totp_pool(cognito_idp, mfa="ON")
+    try:
+        status, _h, body = _hosted_sign_in(cid)
+        page = body.decode()
+        visible = [t.strip() for t in re.sub(r"<(script|style)[^>]*>.*?</\1>", "", page, flags=re.S).split("<")
+                   if ">" in t and t.split(">", 1)[1].strip()]
+        texts = [t.split(">", 1)[1].strip() for t in visible]
+        secret = re.search(r'id="secretKey"[^>]*>([^<]+)<', page).group(1)
+        assert texts[texts.index("1"):] == [
+            "1", "Install an authenticator app on your mobile device.", "2",
+            "Scan this QR code with your authenticator app. Alternatively, you can manually enter a secret key in your authenticator app.",
+            "Show secret key", "Hide secret key", "Secret key", secret, "3", "Enter a code from your authenticator app",
+            "Enter a friendly device name - optional", "Sign in", "Back", "Powered by ministack"]
+        assert re.fullmatch(r"[A-Z2-7]{52}", secret)
+        mfa_token = _hidden(page, "mfa_token")
+        status, _h, body = _hosted_mfa(mfa_token, cid, userCode="000000")
+        assert "Invalid or expired code entered. Try again." in body.decode()
+        status, headers, _body = _hosted_mfa(mfa_token, cid, userCode=_totp_code(secret), friendlyDeviceName="probe-device")
+        assert status == 302 and "code=" in headers["location"]
+        user = cognito_idp.admin_get_user(UserPoolId=pool_id, Username="testuser")
+        assert not user.get("UserMFASettingList") and not user.get("PreferredMfaSetting")
+        status, _h, body = _hosted_sign_in(cid)
+        assert "Please enter the code from probe-device." in body.decode()
+
+        _hosted_user(cognito_idp, pool_id, "nameless", [])
+        _enrol_on_the_hosted_page(cid, "nameless")
+        status, _h, body = _hosted_sign_in(cid, username="nameless")
+        assert "Please enter the code from your passcode app." in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_hosted_ui_asks_for_a_new_password_before_totp_enrolment(cognito_idp):
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False, force_change_password=True,
+                                            mfa_configuration="OPTIONAL")
+    cid = client["ClientId"]
+    try:
+        cognito_idp.set_user_pool_mfa_config(UserPoolId=pool_id, MfaConfiguration="ON",
+                                             SoftwareTokenMfaConfiguration={"Enabled": True})
+        status, _h, body = _hosted_sign_in(cid, "TempPass1!")
+        np_token = _extract_np_token(body.decode())
+        status, _h, body = _post_form(f"{ENDPOINT}/login", {"np_token": np_token, "new_password": "NewPass1!",
+                                                            "confirm_password": "NewPass1!"})
+        assert status == 200 and "Set up authenticator app MFA" in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_hosted_ui_mfa_lockout_is_per_user_not_per_session(cognito_idp):
+    """AWS locks the user, not the sign-in: a fresh sign-in after five wrong codes is still locked."""
+    pool_id, cid = _totp_pool(cognito_idp)
+    try:
+        secret = _enrol_totp_by_api(cognito_idp, cid)
+        status, _h, body = _hosted_sign_in(cid)
+        mfa_token = _hidden(body.decode(), "mfa_token")
+        for _ in range(5):
+            _hosted_mfa(mfa_token, cid, authentication_code="000000")
+        status, _h, body = _hosted_sign_in(cid)
+        status, _h, body = _hosted_mfa(_hidden(body.decode(), "mfa_token"), cid, authentication_code=_totp_code(secret))
+        assert status == 200 and "User temporarily locked." in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_hosted_ui_refuses_required_mfa_without_a_usable_factor(cognito_idp):
+    """MFA required, TOTP off and no SMS: AWS refuses the sign-in instead of letting the user in."""
+    pool_id, client = _setup_pool_with_user(cognito_idp, generate_secret=False, mfa_configuration="OPTIONAL")
+    cid = client["ClientId"]
+    try:
+        cognito_idp.set_user_pool_mfa_config(UserPoolId=pool_id, MfaConfiguration="ON",
+                                             SoftwareTokenMfaConfiguration={"Enabled": False})
+        for attributes in ([], [{"Name": "phone_number", "Value": "+447700900100"}]):
+            if attributes:
+                cognito_idp.admin_update_user_attributes(UserPoolId=pool_id, Username="testuser",
+                                                         UserAttributes=attributes)
+            status, headers, _body = _hosted_sign_in(cid)
+            assert status == 400 and "code=" not in headers.get("location", "")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_totp_enrolled_on_the_hosted_page_is_asked_for_by_the_api(cognito_idp):
+    pool_id, cid = _totp_pool(cognito_idp, mfa="ON")
+    try:
+        _enrol_on_the_hosted_page(cid, "testuser")
+        resp = cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                                         AuthParameters={"USERNAME": "testuser", "PASSWORD": "TestPass1!"})
+        assert resp.get("ChallengeName") == "SOFTWARE_TOKEN_MFA" and "AuthenticationResult" not in resp
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_software_token_mfa_answer_from_a_user_who_never_enrolled_is_refused(cognito_idp):
+    pool_id, cid = _totp_pool(cognito_idp, mfa="ON")
+    try:
+        assert cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH", AuthParameters={
+            "USERNAME": "testuser", "PASSWORD": "TestPass1!"})["ChallengeName"] == "MFA_SETUP"
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.respond_to_auth_challenge(ClientId=cid, ChallengeName="SOFTWARE_TOKEN_MFA", ChallengeResponses={
+                "USERNAME": "testuser", "SOFTWARE_TOKEN_MFA_CODE": "123456"})
+        assert exc.value.response["Error"]["Code"] == "CodeMismatchException"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def _postauth_pool(cognito_idp, lam, name: str, handler: str | None, temporary: bool = False):
+    if handler is None:
+        fn_arn = f"arn:aws:lambda:us-east-1:000000000000:function:{name}-missing"
+    else:
+        fn_arn = _pretoken_lambda(lam, name, handler)
+    pid = cognito_idp.create_user_pool(
+        PoolName=name, LambdaConfig={"PostAuthentication": fn_arn})["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app",
+        ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
+    )["UserPoolClient"]["ClientId"]
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="u", TemporaryPassword="Temp1234!",
+                                  MessageAction="SUPPRESS")
+    if not temporary:
+        cognito_idp.admin_set_user_password(UserPoolId=pid, Username="u", Password="Pwd1234!", Permanent=True)
+    return pid, cid
+
+
+_POSTAUTH_ECHO = "import json\ndef handler(event, ctx):\n    raise RuntimeError(json.dumps(event))\n"
+
+
+def _postauth_event(exc):
+    message = exc.value.response["Error"]["Message"]
+    assert exc.value.response["Error"]["Code"] == "UserLambdaValidationException"
+    assert message.startswith("PostAuthentication failed with error ") and message.endswith(".")
+    return json.loads(message[len("PostAuthentication failed with error "):-1])
+
+
+def test_cognito_postauth_runs_on_initiate_auth_without_client_metadata(cognito_idp, lam):
+    """PostAuthentication runs after a password sign-in; InitiateAuth's ClientMetadata is not passed to it."""
+    pid, cid = _postauth_pool(cognito_idp, lam, "ministack-postauth-initiate", _POSTAUTH_ECHO)
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                                  AuthParameters={"USERNAME": "u", "PASSWORD": "Pwd1234!"},
+                                  ClientMetadata={"k": "v"})
+    event = _postauth_event(exc)
+    assert event["triggerSource"] == "PostAuthentication_Authentication"
+    assert event["userPoolId"] == pid and event["userName"] == "u"
+    assert event["callerContext"]["clientId"] == cid
+    assert event["response"] == {}
+    assert "clientMetadata" not in event["request"]
+    assert event["request"]["newDeviceUsed"] is False
+    assert event["request"]["userAttributes"]["cognito:user_status"] == "CONFIRMED"
+
+
+def test_cognito_postauth_runs_before_new_password_required(cognito_idp, lam):
+    """A temporary-password sign-in invokes PostAuthentication before AWS answers NEW_PASSWORD_REQUIRED."""
+    _, cid = _postauth_pool(cognito_idp, lam, "ministack-postauth-temp", _POSTAUTH_ECHO, temporary=True)
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                                  AuthParameters={"USERNAME": "u", "PASSWORD": "Temp1234!"})
+    request = _postauth_event(exc)["request"]
+    assert request["userAttributes"]["cognito:user_status"] == "FORCE_CHANGE_PASSWORD"
+    assert request["newDeviceUsed"] is False and "clientMetadata" not in request
+
+
+def test_cognito_postauth_new_password_response(cognito_idp, lam):
+    """Setting the new password invokes PostAuthentication again, with newDeviceUsed and the response's ClientMetadata."""
+    handler = ("import json\ndef handler(event, ctx):\n"
+               "    if event['request']['userAttributes']['cognito:user_status'] == 'CONFIRMED':\n"
+               "        raise RuntimeError(json.dumps(event))\n    return event\n")
+    _, cid = _postauth_pool(cognito_idp, lam, "ministack-postauth-newpw", handler, temporary=True)
+    session = cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                                        AuthParameters={"USERNAME": "u", "PASSWORD": "Temp1234!"})["Session"]
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.respond_to_auth_challenge(
+            ClientId=cid, ChallengeName="NEW_PASSWORD_REQUIRED", Session=session,
+            ChallengeResponses={"USERNAME": "u", "NEW_PASSWORD": "Pwd1234!"}, ClientMetadata={"k": "v"})
+    request = _postauth_event(exc)["request"]
+    assert request["newDeviceUsed"] is True
+    assert request["clientMetadata"] == {"k": "v"}
+
+
+def test_cognito_postauth_not_run_on_refresh(cognito_idp, lam):
+    """Refreshing tokens does not invoke PostAuthentication."""
+    allow = _pretoken_lambda(lam, "ministack-postauth-refresh-allow", "def handler(event, ctx):\n    return event\n")
+    reject = _pretoken_lambda(lam, "ministack-postauth-refresh-reject",
+                              "def handler(event, ctx):\n    raise RuntimeError('boom')\n")
+    pid = cognito_idp.create_user_pool(
+        PoolName="postauth-refresh", LambdaConfig={"PostAuthentication": allow})["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app",
+        ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])["UserPoolClient"]["ClientId"]
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="u", TemporaryPassword="Temp1234!", MessageAction="SUPPRESS")
+    cognito_idp.admin_set_user_password(UserPoolId=pid, Username="u", Password="Pwd1234!", Permanent=True)
+    refresh_token = cognito_idp.initiate_auth(
+        ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+        AuthParameters={"USERNAME": "u", "PASSWORD": "Pwd1234!"})["AuthenticationResult"]["RefreshToken"]
+    cognito_idp.update_user_pool(UserPoolId=pid, LambdaConfig={"PostAuthentication": reject})
+    assert cognito_idp.initiate_auth(ClientId=cid, AuthFlow="REFRESH_TOKEN_AUTH",
+                                     AuthParameters={"REFRESH_TOKEN": refresh_token})["AuthenticationResult"]
+    assert cognito_idp.get_tokens_from_refresh_token(ClientId=cid, RefreshToken=refresh_token)["AuthenticationResult"]
+
+
+def test_cognito_postauth_runs_on_hosted_ui_sign_in(cognito_idp, lam):
+    """Measured live (eu-north-1, 2026-11-20): a passing trigger lets /login issue a code, a throwing one
+    issues none and shows its error on the sign-in page with 401."""
+    allow = _pretoken_lambda(lam, "ministack-postauth-hosted-allow", "def handler(event, ctx):\n    return event\n")
+    reject = _pretoken_lambda(lam, "ministack-postauth-hosted-reject",
+                              "def handler(event, ctx):\n    raise RuntimeError('hosted refuses')\n")
+    pool_id, client = _setup_pool_with_user(cognito_idp, lambda_config={"PostAuthentication": allow})
+    form = {"username": "testuser", "password": "TestPass1!", "client_id": client["ClientId"],
+            "redirect_uri": "http://localhost:3000/callback", "scope": "openid", "response_type": "code"}
+    try:
+        status, headers, _ = _post_form(f"{ENDPOINT}/login", form, follow_redirects=False)
+        assert status == 302 and "code=" in headers.get("location", "")
+        cognito_idp.update_user_pool(UserPoolId=pool_id, LambdaConfig={"PostAuthentication": reject})
+        status, headers, body = _post_form(f"{ENDPOINT}/login", form, follow_redirects=False)
+        assert status == 401
+        assert "location" not in headers
+        assert "PostAuthentication failed with error hosted refuses." in body.decode()
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pool_id)
+
+
+def test_cognito_postauth_missing_lambda_fails_sign_in(cognito_idp, lam):
+    """A PostAuthentication Lambda that cannot be invoked fails the sign-in."""
+    _, cid = _postauth_pool(cognito_idp, lam, "ministack-postauth-missing", None)
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                                  AuthParameters={"USERNAME": "u", "PASSWORD": "Pwd1234!"})
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert exc.value.response["Error"]["Code"] == "UnexpectedLambdaException"
+    assert exc.value.response["Error"]["Message"] == \
+        "PostAuthentication invocation failed due to error AccessDeniedException."
+
+
+def test_cognito_postauth_not_returning_the_event_fails_sign_in(cognito_idp, lam):
+    """A PostAuthentication Lambda that does not return the event fails the sign-in."""
+    _, cid = _postauth_pool(cognito_idp, lam, "ministack-postauth-null", "def handler(event, ctx):\n    return None\n")
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                                  AuthParameters={"USERNAME": "u", "PASSWORD": "Pwd1234!"})
+    assert exc.value.response["Error"]["Code"] == "InvalidLambdaResponseException"
+
+
+# -- Behaviour recorded on AWS (eu-north-1, 2026-11-18) ----------------------
+
+_OIDC_DETAILS = {"client_id": "abc", "client_secret": "def", "authorize_scopes": "openid email",
+                 "attributes_request_method": "GET", "oidc_issuer": "https://idp.example.com",
+                 "authorize_url": "https://idp.example.com/authorize", "token_url": "https://idp.example.com/token",
+                 "attributes_url": "https://idp.example.com/userinfo", "jwks_uri": "https://idp.example.com/jwks"}
+
+
+def test_cognito_oidc_endpoint_with_a_query_is_refused(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName="oidc-query")["UserPool"]["Id"]
+    for key in ("authorize_url", "token_url", "attributes_url", "jwks_uri", "oidc_issuer"):
+        with pytest.raises(ClientError) as exc:
+            cognito_idp.create_identity_provider(
+                UserPoolId=pid, ProviderName=f"Q{key[:4]}", ProviderType="OIDC",
+                ProviderDetails={**_OIDC_DETAILS, key: _OIDC_DETAILS[key] + "?prompt=login"})
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+        assert exc.value.response["Error"]["Message"] == "Endpoint can not contain queries"
+    cognito_idp.create_identity_provider(UserPoolId=pid, ProviderName="Corp", ProviderType="OIDC",
+                                         ProviderDetails=_OIDC_DETAILS)
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.update_identity_provider(
+            UserPoolId=pid, ProviderName="Corp",
+            ProviderDetails={**_OIDC_DETAILS, "authorize_url": "https://idp.example.com/authorize?prompt=login"})
+    assert exc.value.response["Error"]["Message"] == "Endpoint can not contain queries"
+
+
+def _secret_hash(username, cid, secret):
+    return base64.b64encode(hmac.new(secret.encode(), (username + cid).encode(), hashlib.sha256).digest()).decode()
+
+
+def test_cognito_client_secret_rotation(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName="secret-rotation")["UserPool"]["Id"]
+    client = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="c", GenerateSecret=True,
+        ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])["UserPoolClient"]
+    cid, first = client["ClientId"], client["ClientSecret"]
+    listed = cognito_idp.list_user_pool_client_secrets(UserPoolId=pid, ClientId=cid)["ClientSecrets"]
+    assert len(listed) == 1 and listed[0]["ClientSecretId"].startswith(f"{cid}--")
+    assert "ClientSecretValue" not in listed[0]
+
+    added = cognito_idp.add_user_pool_client_secret(UserPoolId=pid, ClientId=cid)["ClientSecretDescriptor"]
+    second = added["ClientSecretValue"]
+    assert len(second) == 51
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.add_user_pool_client_secret(UserPoolId=pid, ClientId=cid)
+    assert exc.value.response["Error"]["Code"] == "LimitExceededException"
+    assert exc.value.response["Error"]["Message"] == "Client secrets cannot exceed limit of 2 secrets."
+    assert cognito_idp.describe_user_pool_client(UserPoolId=pid, ClientId=cid)["UserPoolClient"]["ClientSecret"] == first
+
+    ids = [s["ClientSecretId"] for s in cognito_idp.list_user_pool_client_secrets(
+        UserPoolId=pid, ClientId=cid)["ClientSecrets"]]
+    cognito_idp.delete_user_pool_client_secret(UserPoolId=pid, ClientId=cid, ClientSecretId=ids[0])
+    assert "ClientSecret" not in cognito_idp.describe_user_pool_client(UserPoolId=pid, ClientId=cid)["UserPoolClient"]
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.delete_user_pool_client_secret(UserPoolId=pid, ClientId=cid, ClientSecretId=ids[1])
+    assert exc.value.response["Error"]["Message"] == "Cannot delete the only client secret."
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.delete_user_pool_client_secret(UserPoolId=pid, ClientId=cid, ClientSecretId=f"{cid}--1")
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_cognito_authorize_goes_to_the_only_external_provider(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName="sole-idp")["UserPool"]["Id"]
+    cognito_idp.create_identity_provider(UserPoolId=pid, ProviderName="Corp", ProviderType="OIDC",
+                                         ProviderDetails=_OIDC_DETAILS)
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="c", SupportedIdentityProviders=["Corp"],
+        CallbackURLs=["http://localhost:3000/callback"], AllowedOAuthFlows=["code"], AllowedOAuthScopes=["openid"],
+        AllowedOAuthFlowsUserPoolClient=True)["UserPoolClient"]["ClientId"]
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        _no_redirect_opener.open(f"{ENDPOINT}/oauth2/authorize?response_type=code&client_id={cid}"
+                                 f"&redirect_uri=http://localhost:3000/callback&scope=openid&state=s1")
+    assert exc.value.code == 302
+    assert exc.value.headers["Location"].startswith("https://idp.example.com/authorize?")
+
+
+def _revoke(data: bytes, headers: dict):
+    req = urllib.request.Request(f"{ENDPOINT}/oauth2/revoke", data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def test_cognito_oauth2_revoke(cognito_idp):
+    pid = cognito_idp.create_user_pool(PoolName="revoke")["UserPool"]["Id"]
+    client = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="c", GenerateSecret=True,
+        ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])["UserPoolClient"]
+    cid, sec = client["ClientId"], client["ClientSecret"]
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="u1", MessageAction="SUPPRESS")
+    cognito_idp.admin_set_user_password(UserPoolId=pid, Username="u1", Password="Passw0rd!Passw0rd", Permanent=True)
+    sh = _secret_hash("u1", cid, sec)
+    refresh = cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH", AuthParameters={
+        "USERNAME": "u1", "PASSWORD": "Passw0rd!Passw0rd", "SECRET_HASH": sh})["AuthenticationResult"]["RefreshToken"]
+    basic = "Basic " + base64.b64encode(f"{cid}:{sec}".encode()).decode()
+    form = {"Content-Type": "application/x-www-form-urlencoded", "Authorization": basic}
+    status, body = _revoke(b"", form)
+    assert status == 400
+    assert json.loads(body) == {"error": "invalid_request", "error_description": "Invalid parameter in request"}
+    status, body = _revoke(_urlencode({"token": refresh}).encode(), {
+        **form, "Authorization": "Basic " + base64.b64encode(f"{cid}:wrong".encode()).decode()})
+    assert status == 401 and json.loads(body)["error"] == "invalid_client"
+    assert _revoke(json.dumps({"token": refresh}).encode(), {**form, "Content-Type": "application/json"}) == (415, b"")
+    assert _revoke(_urlencode({"token": refresh}).encode(), form) == (200, b"")
+    assert _revoke(_urlencode({"token": refresh}).encode(), form) == (200, b"")
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.initiate_auth(ClientId=cid, AuthFlow="REFRESH_TOKEN_AUTH",
+                                  AuthParameters={"REFRESH_TOKEN": refresh, "SECRET_HASH": sh})
+    assert exc.value.response["Error"]["Code"] == "NotAuthorizedException"
+
+
+def test_cognito_oidc_token_refusal_returns_to_the_app(cognito_idp):
+    import http.server
+    import threading
+
+    class _Refuse(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            payload = b'{"error":"invalid_client","error_description":"invalid_client_secret"}'
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Refuse)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        _pid, cid = _setup_oidc_pool(cognito_idp, f"http://127.0.0.1:{srv.server_address[1]}/token")
+        status, location = _oidc_idpresponse(cid)
+        assert status == 302
+        query = _parse_qs(urlparse(location).query)
+        assert location.startswith("http://localhost:3000/callback?")
+        assert query == {"error": ["invalid_request"], "state": ["s"],
+                         "error_description": ["TestOIDC Error - 400 invalid_client invalid_client_secret"]}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    _pid, cid = _setup_oidc_pool(cognito_idp, "http://token.unreachable.invalid/token")
+    status, location = _oidc_idpresponse(cid)
+    assert status == 302
+    assert _parse_qs(urlparse(location).query)["error_description"] == ["token.unreachable.invalid"]
+
+
+def test_cognito_oidc_federation_stores_only_mapped_claims(cognito_idp):
+    token_url, _recorded, stop = _start_fake_oidc_idp({
+        "sub": "staff-1", "email": "staff@example.com", "email_verified": True, "nickname": "nick",
+        "given_name": "Given", "department": "ops"})
+    try:
+        pid, cid = _setup_oidc_pool(cognito_idp, token_url, attribute_mapping={"email": "email"})
+        status, _ = _oidc_idpresponse(cid)
+        assert status == 302
+        user = cognito_idp.admin_get_user(UserPoolId=pid, Username="TestOIDC_staff-1")
+        attrs = {a["Name"]: a["Value"] for a in user["UserAttributes"]}
+        assert set(attrs) == {"email", "email_verified", "sub", "identities"}
+        assert attrs["email"] == "staff@example.com" and attrs["email_verified"] == "false"
+    finally:
+        stop()
+
+
+def test_cognito_secret_hash_accepts_every_active_client_secret(monkeypatch):
+    import ministack.app as app_mod
+    from ministack.core.responses import AccountRegionScopedDict
+
+    mod = _cognito_module()
+    monkeypatch.setattr(app_mod, "AUTH", True)
+    monkeypatch.setattr(mod, "_user_pools", AccountRegionScopedDict())
+    pid = json.loads(mod._create_user_pool({"PoolName": "two-secrets"})[2])["UserPool"]["Id"]
+    client = json.loads(mod._create_user_pool_client({
+        "UserPoolId": pid, "ClientName": "c", "GenerateSecret": True})[2])["UserPoolClient"]
+    cid, first = client["ClientId"], client["ClientSecret"]
+    second = json.loads(mod._add_user_pool_client_secret({"UserPoolId": pid, "ClientId": cid})[2])[
+        "ClientSecretDescriptor"]["ClientSecretValue"]
+
+    def check(secret):
+        return mod._validate_client_secret_hash("SignUp", {
+            "ClientId": cid, "Username": "u1", "SecretHash": _secret_hash("u1", cid, secret)})
+
+    assert check(first) is None and check(second) is None
+    ids = [s["ClientSecretId"] for s in json.loads(mod._list_user_pool_client_secrets(
+        {"UserPoolId": pid, "ClientId": cid})[2])["ClientSecrets"]]
+    mod._delete_user_pool_client_secret({"UserPoolId": pid, "ClientId": cid, "ClientSecretId": ids[0]})
+    assert check(second) is None
+    refused = check(first)
+    assert refused[0] == 400 and json.loads(refused[2])["message"] == f"Unable to verify secret hash for client {cid}"

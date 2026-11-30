@@ -233,6 +233,9 @@ def _seed_aws_managed_policies() -> None:
         # A path-less spelling of them does not exist on AWS and answers
         # NoSuchEntity here too; the one-line fix for a template written
         # against the old seeds is to attach the real service-role/ ARN.
+        ('aws-service-role/AWSECRPullThroughCache_ServiceRolePolicy',
+         '{"Version":"2012-10-17","Statement":[{"Sid":"ECR","Effect":"Allow","Action":["ecr:GetAuthorizationToken","ecr:BatchCheckLayerAvailability","ecr:InitiateLayerUpload","ecr:UploadLayerPart","ecr:CompleteLayerUpload","ecr:PutImage","ecr:BatchGetImage","ecr:BatchImportUpstreamImage","ecr:GetDownloadUrlForLayer","ecr:GetImageCopyStatus"],"Resource":"*","Condition":{"StringEquals":{"aws:ResourceAccount":"${aws:PrincipalAccount}"}}},{"Sid":"SecretsManager","Effect":"Allow","Action":["secretsmanager:GetSecretValue"],"Resource":"arn:aws:secretsmanager:*:*:secret:ecr-pullthroughcache/*","Condition":{"StringEquals":{"aws:ResourceAccount":"${aws:PrincipalAccount}"}}}]}',
+         "Enables access to AWS services and resources used or managed by AWS ECR pull through cache"),
         ('service-role/AWSLambdaBasicExecutionRole',
          '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}',
          "Provides write permissions to CloudWatch Logs."),
@@ -492,14 +495,15 @@ def _get_user(p):
 
 def _list_users(p):
     prefix = _p(p, "PathPrefix") or "/"
-    members = "".join(
+    members = list(
         f"<member>{_user_xml(n, boundary=False)}</member>"
         for n, u in _users.items()
         if u.get("Path", "/").startswith(prefix)
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListUsersResponse",
                 f"<ListUsersResult><Users>{members}</Users>"
-                "<IsTruncated>false</IsTruncated></ListUsersResult>",
+                f"{tail}</ListUsersResult>",
                 ns="iam")
 
 
@@ -647,14 +651,15 @@ def _get_role(p):
 
 def _list_roles(p):
     prefix = _p(p, "PathPrefix") or "/"
-    members = "".join(
+    members = list(
         f"<member>{_role_xml(n, boundary=False)}</member>"
         for n, r in _roles.items()
         if r.get("Path", "/").startswith(prefix)
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListRolesResponse",
                 f"<ListRolesResult><Roles>{members}</Roles>"
-                "<IsTruncated>false</IsTruncated></ListRolesResult>",
+                f"{tail}</ListRolesResult>",
                 ns="iam")
 
 
@@ -883,15 +888,16 @@ def _list_policy_versions(p):
     pol = _lookup_policy(arn)
     if not pol:
         return _error(404, "NoSuchEntity", "Policy not found.", ns="iam")
-    members = ""
+    members = []
     for vid, ver in pol["Versions"].items():
         is_default = "true" if ver.get("IsDefaultVersion") else "false"
-        members += (f"<member><VersionId>{vid}</VersionId>"
+        members.append(f"<member><VersionId>{vid}</VersionId>"
                     f"<IsDefaultVersion>{is_default}</IsDefaultVersion>"
                     f"<CreateDate>{ver['CreateDate']}</CreateDate></member>")
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListPolicyVersionsResponse",
                 f"<ListPolicyVersionsResult><Versions>{members}</Versions>"
-                "<IsTruncated>false</IsTruncated></ListPolicyVersionsResult>",
+                f"{tail}</ListPolicyVersionsResult>",
                 ns="iam")
 
 
@@ -960,23 +966,24 @@ def _delete_policy_version(p):
 def _list_policies(p):
     scope = _p(p, "Scope") or "All"
     prefix = _p(p, "PathPrefix") or "/"
-    members = ""
+    members = []
     usage_counts = _boundary_usage_counts()
     # Customer-managed policies — always returned unless scope == "AWS".
     if scope != "AWS":
         for arn, pol in _policies.items():
             if not pol.get("Path", "/").startswith(prefix):
                 continue
-            members += f"<member>{_managed_policy_xml(arn, usage_counts)}</member>"
+            members.append(f"<member>{_managed_policy_xml(arn, usage_counts)}</member>")
     # AWS-managed policies — returned for scope "All" or "AWS".
     if scope != "Local":
         for arn, pol in _aws_managed_policies.items():
             if not pol.get("Path", "/").startswith(prefix):
                 continue
-            members += f"<member>{_managed_policy_xml(arn, usage_counts)}</member>"
+            members.append(f"<member>{_managed_policy_xml(arn, usage_counts)}</member>")
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListPoliciesResponse",
                 f"<ListPoliciesResult><Policies>{members}</Policies>"
-                "<IsTruncated>false</IsTruncated></ListPoliciesResult>",
+                f"{tail}</ListPoliciesResult>",
                 ns="iam")
 
 
@@ -1010,44 +1017,51 @@ def _list_entities_for_policy(p):
         return ((usage_filter != "PermissionsBoundary" and arn in entity.get("AttachedPolicies", []))
                 or (usage_filter != "PermissionsPolicy" and entity.get("PermissionsBoundary") == arn))
 
-    groups_xml = ""
+    groups_xml = []
     if entity_filter in ("", "Group"):
         for g in _groups.values():
             if not g.get("Path", "/").startswith(path_prefix):
                 continue
             if uses(g):
-                groups_xml += (f"<member><GroupName>{g['GroupName']}</GroupName>"
+                groups_xml.append(f"<member><GroupName>{g['GroupName']}</GroupName>"
                                f"<GroupId>{g['GroupId']}</GroupId></member>")
 
-    roles_xml = ""
+    roles_xml = []
     if entity_filter in ("", "Role"):
         for r in _roles.values():
             if not r.get("Path", "/").startswith(path_prefix):
                 continue
             if uses(r):
-                roles_xml += (f"<member><RoleName>{r['RoleName']}</RoleName>"
+                roles_xml.append(f"<member><RoleName>{r['RoleName']}</RoleName>"
                               f"<RoleId>{r['RoleId']}</RoleId></member>")
 
-    users_xml = ""
+    users_xml = []
     if entity_filter in ("", "User"):
         for u in _users.values():
             if not u.get("Path", "/").startswith(path_prefix):
                 continue
             if uses(u):
-                users_xml += (f"<member><UserName>{u['UserName']}</UserName>"
+                users_xml.append(f"<member><UserName>{u['UserName']}</UserName>"
                               f"<UserId>{u['UserId']}</UserId></member>")
 
+    groups_xml, roles_xml, users_xml, tail = _iam_page(p, groups_xml, roles_xml, users_xml)
     return _xml(200, "ListEntitiesForPolicyResponse",
                 f"<ListEntitiesForPolicyResult>"
                 f"<PolicyGroups>{groups_xml}</PolicyGroups>"
                 f"<PolicyRoles>{roles_xml}</PolicyRoles>"
                 f"<PolicyUsers>{users_xml}</PolicyUsers>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</ListEntitiesForPolicyResult>",
                 ns="iam")
 
 
 # -------------------- Attached role policies --------------------
+
+def _unattachable_policy_error(policy_arn: str):
+    if _is_aws_managed_arn(policy_arn) or policy_arn in _policies:
+        return None
+    return _error(404, "NoSuchEntity", f"Policy {policy_arn} does not exist or is not attachable.", ns="iam")
+
 
 def attach_managed_policy(entity: dict, policy_arn: str) -> None:
     """Attach a managed policy to a role, user or group record.
@@ -1093,6 +1107,8 @@ def _attach_role_policy(p):
     if not role:
         return _error(404, "NoSuchEntity",
                       f"Role {role_name} not found.", ns="iam")
+    if err := _unattachable_policy_error(policy_arn):
+        return err
     attach_managed_policy(role, policy_arn)
     return _xml(200, "AttachRolePolicyResponse", "", ns="iam")
 
@@ -1123,15 +1139,16 @@ def _list_attached_role_policies(p):
     if not role:
         return _error(404, "NoSuchEntity",
                       f"Role {role_name} not found.", ns="iam")
-    members = ""
+    members = []
     for arn in role["AttachedPolicies"]:
         pol = _lookup_policy(arn)
         pname = pol["PolicyName"] if pol else arn.rsplit("/", 1)[-1]
-        members += (f"<member><PolicyName>{pname}</PolicyName>"
+        members.append(f"<member><PolicyName>{pname}</PolicyName>"
                     f"<PolicyArn>{arn}</PolicyArn></member>")
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListAttachedRolePoliciesResponse",
                 f"<ListAttachedRolePoliciesResult><AttachedPolicies>{members}</AttachedPolicies>"
-                "<IsTruncated>false</IsTruncated></ListAttachedRolePoliciesResult>",
+                f"{tail}</ListAttachedRolePoliciesResult>",
                 ns="iam")
 
 
@@ -1203,13 +1220,14 @@ def _list_role_policies(p):
     if not role:
         return _error(404, "NoSuchEntity",
                       f"Role {role_name} not found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member>{name}</member>"
         for name in role["InlinePolicies"]
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListRolePoliciesResponse",
                 f"<ListRolePoliciesResult><PolicyNames>{members}</PolicyNames>"
-                "<IsTruncated>false</IsTruncated></ListRolePoliciesResult>",
+                f"{tail}</ListRolePoliciesResult>",
                 ns="iam")
 
 
@@ -1222,6 +1240,8 @@ def _attach_user_policy(p):
     if not user:
         return _error(404, "NoSuchEntity",
                       f"The user with name {user_name} cannot be found.", ns="iam")
+    if err := _unattachable_policy_error(policy_arn):
+        return err
     if policy_arn not in user["AttachedPolicies"]:
         user["AttachedPolicies"].append(policy_arn)
         if _is_aws_managed_arn(policy_arn):
@@ -1259,15 +1279,16 @@ def _list_attached_user_policies(p):
     if not user:
         return _error(404, "NoSuchEntity",
                       f"The user with name {user_name} cannot be found.", ns="iam")
-    members = ""
+    members = []
     for arn in user["AttachedPolicies"]:
         pol = _lookup_policy(arn)
         pname = pol["PolicyName"] if pol else arn.rsplit("/", 1)[-1]
-        members += (f"<member><PolicyName>{pname}</PolicyName>"
+        members.append(f"<member><PolicyName>{pname}</PolicyName>"
                     f"<PolicyArn>{arn}</PolicyArn></member>")
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListAttachedUserPoliciesResponse",
                 f"<ListAttachedUserPoliciesResult><AttachedPolicies>{members}</AttachedPolicies>"
-                "<IsTruncated>false</IsTruncated></ListAttachedUserPoliciesResult>",
+                f"{tail}</ListAttachedUserPoliciesResult>",
                 ns="iam")
 
 
@@ -1302,17 +1323,18 @@ def _create_access_key(p):
 
 def _list_access_keys(p):
     user_name = _p(p, "UserName") or "default"
-    members = ""
+    members = []
     for kid, v in _access_keys.items():
         if v["UserName"] == user_name:
-            members += (f"<member><AccessKeyId>{kid}</AccessKeyId>"
+            members.append(f"<member><AccessKeyId>{kid}</AccessKeyId>"
                         f"<Status>{v['Status']}</Status>"
                         f"<UserName>{user_name}</UserName>"
                         f"<CreateDate>{v['CreateDate']}</CreateDate>"
                         f"</member>")
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListAccessKeysResponse",
                 f"<ListAccessKeysResult><AccessKeyMetadata>{members}</AccessKeyMetadata>"
-                "<IsTruncated>false</IsTruncated></ListAccessKeysResult>",
+                f"{tail}</ListAccessKeysResult>",
                 ns="iam")
 
 
@@ -1477,14 +1499,15 @@ def _remove_role_from_instance_profile(p):
 
 def _list_instance_profiles(p):
     prefix = _p(p, "PathPrefix") or "/"
-    members = "".join(
+    members = list(
         f"<member>{_instance_profile_xml(name)}</member>"
         for name, ip in _instance_profiles.items()
         if ip["Path"].startswith(prefix)
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListInstanceProfilesResponse",
                 f"<ListInstanceProfilesResult><InstanceProfiles>{members}</InstanceProfiles>"
-                "<IsTruncated>false</IsTruncated></ListInstanceProfilesResult>",
+                f"{tail}</ListInstanceProfilesResult>",
                 ns="iam")
 
 
@@ -1493,14 +1516,15 @@ def _list_instance_profiles_for_role(p):
     if role_name not in _roles:
         return _error(404, "NoSuchEntity",
                       f"Role {role_name} not found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member>{_instance_profile_xml(name)}</member>"
         for name, ip in _instance_profiles.items()
         if role_name in ip["Roles"]
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListInstanceProfilesForRoleResponse",
                 f"<ListInstanceProfilesForRoleResult><InstanceProfiles>{members}</InstanceProfiles>"
-                "<IsTruncated>false</IsTruncated></ListInstanceProfilesForRoleResult>",
+                f"{tail}</ListInstanceProfilesForRoleResult>",
                 ns="iam")
 
 
@@ -1537,13 +1561,14 @@ def _list_instance_profile_tags(p):
     if not ip:
         return _error(404, "NoSuchEntity",
                       f"Instance profile {ip_name} not found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value></member>"
         for t in ip.get("Tags", [])
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListInstanceProfileTagsResponse",
                 f"<ListInstanceProfileTagsResult><Tags>{members}</Tags>"
-                "<IsTruncated>false</IsTruncated></ListInstanceProfileTagsResult>",
+                f"{tail}</ListInstanceProfileTagsResult>",
                 ns="iam")
 
 
@@ -1582,13 +1607,14 @@ def _list_role_tags(p):
     if not role:
         return _error(404, "NoSuchEntity",
                       f"Role {role_name} not found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value></member>"
         for t in role["Tags"]
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListRoleTagsResponse",
                 f"<ListRoleTagsResult><Tags>{members}</Tags>"
-                "<IsTruncated>false</IsTruncated></ListRoleTagsResult>",
+                f"{tail}</ListRoleTagsResult>",
                 ns="iam")
 
 
@@ -1640,13 +1666,14 @@ def _list_user_tags(p):
     if not user:
         return _error(404, "NoSuchEntity",
                       f"The user with name {user_name} cannot be found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value></member>"
         for t in user["Tags"]
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListUserTagsResponse",
                 f"<ListUserTagsResult><Tags>{members}</Tags>"
-                "<IsTruncated>false</IsTruncated></ListUserTagsResult>",
+                f"{tail}</ListUserTagsResult>",
                 ns="iam")
 
 
@@ -1674,10 +1701,11 @@ def _simulate_principal_policy(p):
             policies = _gather_role_policies(resource.split("/", 1)[1], account_id)
     results = _build_simulate_results_real(actions, resource_arn, principal_arn,
                                            account_id, policies)
+    results, tail = _iam_page(p, results)
     return _xml(200, "SimulatePrincipalPolicyResponse",
                 f"<SimulatePrincipalPolicyResult>"
                 f"<EvaluationResults>{results}</EvaluationResults>"
-                "<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</SimulatePrincipalPolicyResult>",
                 ns="iam")
 
@@ -1701,10 +1729,11 @@ def _simulate_custom_policy(p):
     results = _build_simulate_results_real(
         actions, resource_arn,
         f"arn:aws:iam::{account_id}:root", account_id, policies)
+    results, tail = _iam_page(p, results)
     return _xml(200, "SimulateCustomPolicyResponse",
                 f"<SimulateCustomPolicyResult>"
                 f"<EvaluationResults>{results}</EvaluationResults>"
-                "<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</SimulateCustomPolicyResult>",
                 ns="iam")
 
@@ -1727,7 +1756,7 @@ def _extract_simulate_params(p):
 def _build_simulate_results_real(actions, resource_arn, principal_arn,
                                  account_id, policies):
     from ministack.core.iam_evaluator import EvalContext, evaluate
-    members = ""
+    members = []
     for action in actions:
         if policies:
             ctx = EvalContext(
@@ -1750,7 +1779,7 @@ def _build_simulate_results_real(actions, resource_arn, principal_arn,
                 decision = "implicitDeny"
         else:
             decision = "implicitDeny"
-        members += (f"<member>"
+        members.append(f"<member>"
                     f"<EvalActionName>{action}</EvalActionName>"
                     f"<EvalResourceName>{resource_arn}</EvalResourceName>"
                     f"<EvalDecision>{decision}</EvalDecision>"
@@ -1788,15 +1817,16 @@ def _get_group(p):
         return _error(404, "NoSuchEntity",
                       f"The group with name {name} cannot be found.", ns="iam")
     g = _groups[name]
-    user_members = ""
+    user_members = []
     for uname in g["Users"]:
         if uname in _users:
-            user_members += f"<member>{_user_xml(uname)}</member>"
+            user_members.append(f"<member>{_user_xml(uname)}</member>")
+    user_members, tail = _iam_page(p, user_members)
     return _xml(200, "GetGroupResponse",
                 f"<GetGroupResult>"
                 f"<Group>{_group_xml(name)}</Group>"
                 f"<Users>{user_members}</Users>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</GetGroupResult>",
                 ns="iam")
 
@@ -1813,14 +1843,15 @@ def _delete_group(p):
 
 def _list_groups(p):
     prefix = _p(p, "PathPrefix") or "/"
-    members = "".join(
+    members = list(
         f"<member>{_group_xml(n)}</member>"
         for n, g in _groups.items()
         if g.get("Path", "/").startswith(prefix)
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListGroupsResponse",
                 f"<ListGroupsResult><Groups>{members}</Groups>"
-                "<IsTruncated>false</IsTruncated></ListGroupsResult>",
+                f"{tail}</ListGroupsResult>",
                 ns="iam")
 
 
@@ -1858,14 +1889,15 @@ def _list_groups_for_user(p):
     if user_name not in _users:
         return _error(404, "NoSuchEntity",
                       f"The user with name {user_name} cannot be found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member>{_group_xml(n)}</member>"
         for n, g in _groups.items()
         if user_name in g["Users"]
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListGroupsForUserResponse",
                 f"<ListGroupsForUserResult><Groups>{members}</Groups>"
-                "<IsTruncated>false</IsTruncated></ListGroupsForUserResult>",
+                f"{tail}</ListGroupsForUserResult>",
                 ns="iam")
 
 
@@ -1878,6 +1910,8 @@ def _attach_group_policy(p):
     if not group:
         return _error(404, "NoSuchEntity",
                       f"The group with name {group_name} cannot be found.", ns="iam")
+    if err := _unattachable_policy_error(policy_arn):
+        return err
     attached = group.setdefault("AttachedPolicies", [])
     if policy_arn not in attached:
         attached.append(policy_arn)
@@ -1917,15 +1951,16 @@ def _list_attached_group_policies(p):
     if not group:
         return _error(404, "NoSuchEntity",
                       f"The group with name {group_name} cannot be found.", ns="iam")
-    members = ""
+    members = []
     for arn in group.get("AttachedPolicies", []):
         pol = _lookup_policy(arn)
         pname = pol["PolicyName"] if pol else arn.rsplit("/", 1)[-1]
-        members += (f"<member><PolicyName>{pname}</PolicyName>"
+        members.append(f"<member><PolicyName>{pname}</PolicyName>"
                     f"<PolicyArn>{arn}</PolicyArn></member>")
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListAttachedGroupPoliciesResponse",
                 f"<ListAttachedGroupPoliciesResult><AttachedPolicies>{members}</AttachedPolicies>"
-                "<IsTruncated>false</IsTruncated></ListAttachedGroupPoliciesResult>",
+                f"{tail}</ListAttachedGroupPoliciesResult>",
                 ns="iam")
 
 
@@ -1995,13 +2030,14 @@ def _list_group_policies(p):
     if group_name not in _groups:
         return _error(404, "NoSuchEntity",
                       f"The group with name {group_name} cannot be found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member>{pname}</member>"
         for pname in (_group_inline_policies.get(group_name) or {})
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListGroupPoliciesResponse",
                 f"<ListGroupPoliciesResult><PolicyNames>{members}</PolicyNames>"
-                "<IsTruncated>false</IsTruncated></ListGroupPoliciesResult>",
+                f"{tail}</ListGroupPoliciesResult>",
                 ns="iam")
 
 
@@ -2071,13 +2107,14 @@ def _list_user_policies(p):
     if user_name not in _users:
         return _error(404, "NoSuchEntity",
                       f"The user with name {user_name} cannot be found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member>{pname}</member>"
         for pname in (_user_inline_policies.get(user_name) or {})
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListUserPoliciesResponse",
                 f"<ListUserPoliciesResult><PolicyNames>{members}</PolicyNames>"
-                "<IsTruncated>false</IsTruncated></ListUserPoliciesResult>",
+                f"{tail}</ListUserPoliciesResult>",
                 ns="iam")
 
 
@@ -2087,6 +2124,8 @@ def _create_service_linked_role(p):
     service_name = _p(p, "AWSServiceName")
     suffix = service_name.split(".")[0] if "." in service_name else service_name
     role_name = f"AWSServiceRoleFor{suffix.capitalize()}"
+    if _p(p, "CustomSuffix"):
+        role_name += f"_{_p(p, 'CustomSuffix')}"
     path = f"/aws-service-role/{service_name}/"
 
     if role_name in _roles:
@@ -2109,7 +2148,7 @@ def _create_service_linked_role(p):
         "CreateDate": _now(),
         "Path": path,
         "AssumeRolePolicyDocument": trust_policy,
-        "Description": f"Service-linked role for {service_name}",
+        "Description": _p(p, "Description"),
         "MaxSessionDuration": 3600,
         "AttachedPolicies": [],
         "InlinePolicies": {},
@@ -2118,6 +2157,28 @@ def _create_service_linked_role(p):
     return _xml(200, "CreateServiceLinkedRoleResponse",
                 f"<CreateServiceLinkedRoleResult><Role>{_role_xml(role_name)}</Role></CreateServiceLinkedRoleResult>",
                 ns="iam")
+
+
+def ensure_service_linked_role(service_name, role_name, policy_arn):
+    """Create *role_name*, the service-linked role of *service_name*, in the caller's account unless it exists."""
+    if role_name in _roles:
+        return
+    path = f"/aws-service-role/{service_name}/"
+    _roles[role_name] = {
+        "RoleName": role_name,
+        "Arn": f"arn:aws:iam::{get_account_id()}:role{path}{role_name}",
+        "RoleId": _gen_id("AROA"),
+        "CreateDate": _now(),
+        "Path": path,
+        "AssumeRolePolicyDocument": json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Principal": {"Service": service_name}, "Action": "sts:AssumeRole"}]}),
+        "Description": "",
+        "MaxSessionDuration": 3600,
+        "AttachedPolicies": [],
+        "InlinePolicies": {},
+        "Tags": [],
+    }
+    attach_managed_policy(_roles[role_name], policy_arn)
 
 
 def _delete_service_linked_role(p):
@@ -2177,7 +2238,7 @@ def _get_account_authorization_details(p):
     include_all = not filters
 
     # ---- UserDetailList ----
-    user_detail_xml = ""
+    user_detail_xml = []
     if include_all or "User" in filters:
         for name, user in _users.items():
             # Inline user policies
@@ -2213,7 +2274,7 @@ def _get_account_authorization_details(p):
                 f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value></member>"
                 for t in user.get("Tags", [])
             )
-            user_detail_xml += (
+            user_detail_xml.append(
                 f"<member>"
                 f"<UserName>{user['UserName']}</UserName>"
                 f"<UserId>{user['UserId']}</UserId>"
@@ -2228,7 +2289,7 @@ def _get_account_authorization_details(p):
             )
 
     # ---- GroupDetailList ----
-    group_detail_xml = ""
+    group_detail_xml = []
     if include_all or "Group" in filters:
         for name, g in _groups.items():
             # Inline group policies
@@ -2253,7 +2314,7 @@ def _get_account_authorization_details(p):
                                  f"<PolicyName>{pname}</PolicyName>"
                                  f"<PolicyArn>{arn}</PolicyArn>"
                                  f"</member>")
-            group_detail_xml += (
+            group_detail_xml.append(
                 f"<member>"
                 f"<GroupName>{g['GroupName']}</GroupName>"
                 f"<GroupId>{g['GroupId']}</GroupId>"
@@ -2266,7 +2327,7 @@ def _get_account_authorization_details(p):
             )
 
     # ---- RoleDetailList ----
-    role_detail_xml = ""
+    role_detail_xml = []
     if include_all or "Role" in filters:
         for name, role in _roles.items():
             assume_doc = _url_quote(role.get("AssumeRolePolicyDocument") or "{}", safe="")
@@ -2302,7 +2363,7 @@ def _get_account_authorization_details(p):
                 f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value></member>"
                 for t in role.get("Tags", [])
             )
-            role_detail_xml += (
+            role_detail_xml.append(
                 f"<member>"
                 f"<RoleName>{role['RoleName']}</RoleName>"
                 f"<RoleId>{role['RoleId']}</RoleId>"
@@ -2318,7 +2379,7 @@ def _get_account_authorization_details(p):
             )
 
     # ---- Policies (customer-managed) ----
-    policies_xml = ""
+    policies_xml = []
     if include_all or "LocalManagedPolicy" in filters:
         for arn, pol in _policies.items():
             default_vid = pol.get("DefaultVersionId", "v1")
@@ -2330,7 +2391,7 @@ def _get_account_authorization_details(p):
                 f"</member>"
                 for v in pol.get("Versions", {}).values()
             )
-            policies_xml += (
+            policies_xml.append(
                 f"<member>"
                 f"<PolicyName>{pol['PolicyName']}</PolicyName>"
                 f"<PolicyId>{pol['PolicyId']}</PolicyId>"
@@ -2341,13 +2402,15 @@ def _get_account_authorization_details(p):
                 f"</member>"
             )
 
+    user_detail_xml, group_detail_xml, role_detail_xml, policies_xml, tail = _iam_page(
+        p, user_detail_xml, group_detail_xml, role_detail_xml, policies_xml)
     return _xml(200, "GetAccountAuthorizationDetailsResponse",
                 f"<GetAccountAuthorizationDetailsResult>"
                 f"<UserDetailList>{user_detail_xml}</UserDetailList>"
                 f"<GroupDetailList>{group_detail_xml}</GroupDetailList>"
                 f"<RoleDetailList>{role_detail_xml}</RoleDetailList>"
                 f"<Policies>{policies_xml}</Policies>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</GetAccountAuthorizationDetailsResult>",
                 ns="iam")
 
@@ -2441,25 +2504,26 @@ def _resync_mfa_device(p):
 
 def _list_mfa_devices(p):
     user_name = _p(p, "UserName")
-    members = ""
+    members = []
     for serial, dev in _mfa_devices.items():
         if dev.get("User") == user_name:
-            members += (f"<member>"
+            members.append(f"<member>"
                         f"<UserName>{dev['User']}</UserName>"
                         f"<SerialNumber>{dev['SerialNumber']}</SerialNumber>"
                         f"<EnableDate>{dev['EnableDate']}</EnableDate>"
                         f"</member>")
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListMFADevicesResponse",
                 f"<ListMFADevicesResult>"
                 f"<MFADevices>{members}</MFADevices>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</ListMFADevicesResult>",
                 ns="iam")
 
 
 def _list_virtual_mfa_devices(p):
     status = _p(p, "AssignmentStatus") or "Assigned"
-    members = ""
+    members = []
     for serial, dev in _mfa_devices.items():
         is_assigned = dev.get("User") is not None
         if status == "Assigned" and not is_assigned:
@@ -2472,11 +2536,12 @@ def _list_virtual_mfa_devices(p):
             if user_name in _users:
                 member_xml += f"<User>{_user_xml(user_name)}</User>"
             member_xml += f"<EnableDate>{dev['EnableDate']}</EnableDate>"
-        members += f"<member>{member_xml}</member>"
+        members.append(f"<member>{member_xml}</member>")
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListVirtualMFADevicesResponse",
                 f"<ListVirtualMFADevicesResult>"
                 f"<VirtualMFADevices>{members}</VirtualMFADevices>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</ListVirtualMFADevicesResult>",
                 ns="iam")
 
@@ -2779,6 +2844,7 @@ def _create_saml_provider(p):
         "Arn": arn,
         "Name": name,
         "SAMLMetadataDocument": metadata,
+        "AssertionEncryptionMode": _p(p, "AssertionEncryptionMode") or None,
         "CreateDate": _now(),
         "ValidUntil": _future(365 * 24 * 3600),
         "Tags": _extract_tags(p),
@@ -2806,7 +2872,9 @@ def _get_saml_provider(p):
                 f"<CreateDate>{prov['CreateDate']}</CreateDate>"
                 f"<ValidUntil>{prov['ValidUntil']}</ValidUntil>"
                 f"<Tags>{tag_members}</Tags>"
-                f"</GetSAMLProviderResult>",
+                + (f"<AssertionEncryptionMode>{prov['AssertionEncryptionMode']}</AssertionEncryptionMode>"
+                   if prov.get("AssertionEncryptionMode") else "")
+                + "</GetSAMLProviderResult>",
                 ns="iam")
 
 
@@ -2832,7 +2900,10 @@ def _update_saml_provider(p):
     if not prov:
         return _error(404, "NoSuchEntity",
                       f"SAML provider {arn} not found.", ns="iam")
-    prov["SAMLMetadataDocument"] = _p(p, "SAMLMetadataDocument")
+    if _p(p, "SAMLMetadataDocument"):
+        prov["SAMLMetadataDocument"] = _p(p, "SAMLMetadataDocument")
+    if _p(p, "AssertionEncryptionMode"):
+        prov["AssertionEncryptionMode"] = _p(p, "AssertionEncryptionMode")
     return _xml(200, "UpdateSAMLProviderResponse",
                 f"<UpdateSAMLProviderResult>"
                 f"<SAMLProviderArn>{arn}</SAMLProviderArn>"
@@ -2965,15 +3036,16 @@ def _list_service_specific_credentials(p):
     unsupported = service and _unsupported_service(service)
     if unsupported:
         return unsupported
-    members = "".join(
+    members = list(
         f"<member>{_service_credential_fields(c)}</member>"
         for c in _service_specific_credentials.values()
         if c["UserName"] == user and (not service or c["ServiceName"] == service)
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListServiceSpecificCredentialsResponse",
                 f"<ListServiceSpecificCredentialsResult>"
                 f"<ServiceSpecificCredentials>{members}</ServiceSpecificCredentials>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</ListServiceSpecificCredentialsResult>",
                 ns="iam")
 
@@ -3110,16 +3182,17 @@ def _upload_server_certificate(p):
 
 def _list_server_certificates(p):
     prefix = _p(p, "PathPrefix")
-    members = "".join(
+    members = list(
         f"<member>{_server_cert_metadata(c)}</member>"
         for c in _server_certificates.values()
         if not prefix or c["Path"].startswith(prefix)
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListServerCertificatesResponse",
                 f"<ListServerCertificatesResult>"
                 f"<ServerCertificateMetadataList>{members}"
                 f"</ServerCertificateMetadataList>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</ListServerCertificatesResult>",
                 ns="iam")
 
@@ -3191,10 +3264,12 @@ def _list_server_certificate_tags(p):
     cert, err = _lookup_server_certificate(p)
     if err:
         return err
+    tags = [_tags_xml([t]) for t in cert.get("Tags", [])]
+    tags, tail = _iam_page(p, tags)
     return _xml(200, "ListServerCertificateTagsResponse",
                 f"<ListServerCertificateTagsResult>"
-                f"<Tags>{_tags_xml(cert.get('Tags', []))}</Tags>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"<Tags>{tags}</Tags>"
+                f"{tail}"
                 f"</ListServerCertificateTagsResult>",
                 ns="iam")
 
@@ -3258,7 +3333,7 @@ def _get_account_password_policy(p):
         return _error(404, "NoSuchEntity",
                       "The account password policy does not exist.", ns="iam")
     fields = (
-        f"<MinimumPasswordLength>{pol.get('MinimumPasswordLength', 8)}</MinimumPasswordLength>"
+        f"<MinimumPasswordLength>{pol.get('MinimumPasswordLength', 6)}</MinimumPasswordLength>"
         f"<RequireSymbols>{'true' if pol.get('RequireSymbols') else 'false'}</RequireSymbols>"
         f"<RequireNumbers>{'true' if pol.get('RequireNumbers') else 'false'}</RequireNumbers>"
         f"<RequireUppercaseCharacters>{'true' if pol.get('RequireUppercaseCharacters') else 'false'}</RequireUppercaseCharacters>"
@@ -3279,7 +3354,8 @@ def _get_account_password_policy(p):
 
 
 def _update_account_password_policy(p):
-    pol = _account_password_policy.get("policy") or {}
+    # No partial updates: every omitted parameter reverts to its default.
+    pol = {"MinimumPasswordLength": 6}
     for field in ("MinimumPasswordLength", "MaxPasswordAge", "PasswordReusePrevention"):
         val = _p(p, field, "")
         if val:
@@ -3303,11 +3379,12 @@ def _delete_account_password_policy(p):
 
 def _list_account_aliases(p):
     aliases = _account_aliases.get("aliases") or []
-    members = "".join(f"<member>{a}</member>" for a in aliases)
+    members = list(f"<member>{a}</member>" for a in aliases)
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListAccountAliasesResponse",
                 f"<ListAccountAliasesResult>"
                 f"<AccountAliases>{members}</AccountAliases>"
-                f"<IsTruncated>false</IsTruncated>"
+                f"{tail}"
                 f"</ListAccountAliasesResult>",
                 ns="iam")
 
@@ -3366,13 +3443,14 @@ def _list_policy_tags(p):
     if not pol:
         return _error(404, "NoSuchEntity",
                       f"Policy {arn} not found.", ns="iam")
-    members = "".join(
+    members = list(
         f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value></member>"
         for t in pol.get("Tags", [])
     )
+    members, tail = _iam_page(p, members)
     return _xml(200, "ListPolicyTagsResponse",
                 f"<ListPolicyTagsResult><Tags>{members}</Tags>"
-                "<IsTruncated>false</IsTruncated></ListPolicyTagsResult>",
+                f"{tail}</ListPolicyTagsResult>",
                 ns="iam")
 
 
@@ -3384,6 +3462,24 @@ def _list_policy_tags(p):
 def _p(params, key, default=""):
     val = params.get(key, [default])
     return val[0] if isinstance(val, list) else val
+
+
+def _iam_page(p, *groups):
+    items = [(n, m) for n, g in enumerate(groups) for m in g]
+    try:
+        limit = max(int(_p(p, "MaxItems") or 100), 1)
+    except ValueError:
+        limit = 100
+    try:
+        start = max(int(base64.b64decode(_p(p, "Marker"), validate=True).decode()), 0)
+    except (ValueError, binascii.Error):
+        start = 0
+    end = start + limit
+    pages = ["".join(m for n, m in items[start:end] if n == g) for g in range(len(groups))]
+    if end < len(items):
+        marker = base64.b64encode(str(end).encode()).decode()
+        return (*pages, f"<IsTruncated>true</IsTruncated><Marker>{marker}</Marker>")
+    return (*pages, "<IsTruncated>false</IsTruncated>")
 
 
 def _now():
@@ -3478,7 +3574,7 @@ def _role_xml(name, boundary=True):
     tags_xml = ""
     if r.get("Tags"):
         tag_members = "".join(
-            f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value></member>"
+            f"<member><Key>{_xml_escape(t['Key'])}</Key><Value>{_xml_escape(t['Value'])}</Value></member>"
             for t in r["Tags"]
         )
         tags_xml = f"<Tags>{tag_members}</Tags>"
@@ -3496,8 +3592,8 @@ def _role_xml(name, boundary=True):
             f"<Path>{r['Path']}</Path>"
             f"<CreateDate>{r['CreateDate']}</CreateDate>"
             f"<AssumeRolePolicyDocument>{assume_doc}</AssumeRolePolicyDocument>"
-            f"<Description>{desc}</Description>"
-            f"<MaxSessionDuration>{max_dur}</MaxSessionDuration>"
+            + (f"<Description>{_xml_escape(desc)}</Description>" if desc else "")
+            + f"<MaxSessionDuration>{max_dur}</MaxSessionDuration>"
             f"{boundary_xml}"
             f"{tags_xml}")
 
@@ -3764,3 +3860,21 @@ def reset():
 # scope (``_make_aws_managed_record`` references ``_now`` / ``_gen_id``
 # defined further down).
 _seed_aws_managed_policies()
+
+
+def role_trusts_service(role_arn, service_principal):
+    """True when *role_arn* names a role of the caller's account whose trust policy lets *service_principal* assume it."""
+    role = _roles.get(role_arn.rsplit("/", 1)[-1])
+    if role is None or role.get("Arn") != role_arn:
+        return False
+    try:
+        document = json.loads(role.get("AssumeRolePolicyDocument") or "{}")
+    except (TypeError, ValueError):
+        return False
+    statements = document.get("Statement", [])
+    for statement in [statements] if isinstance(statements, dict) else statements:
+        principal = statement.get("Principal") if statement.get("Effect") == "Allow" else None
+        services = principal.get("Service", []) if isinstance(principal, dict) else []
+        if service_principal in ([services] if isinstance(services, str) else services):
+            return True
+    return False

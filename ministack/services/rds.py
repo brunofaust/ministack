@@ -41,6 +41,7 @@ clients can call DescribeDBInstances and other operations without ``Action=`` qu
 parameters.
 """
 
+import base64
 import contextlib
 import contextvars
 import copy
@@ -218,7 +219,7 @@ exec gosu postgres postgres
 """
 
 # Aurora MySQL versions are the creatable set returned by AWS RDS as of
-# 2026-07-09. Refresh with:
+# 2026-11-16. Refresh with:
 #   aws rds describe-db-engine-versions --engine aurora-mysql \
 #     --query 'DBEngineVersions[].[EngineVersion,DBParameterGroupFamily]' \
 #     --output text | sort -V
@@ -254,9 +255,15 @@ AURORA_MYSQL_ENGINE_VERSIONS = [
     ("8.0.mysql_aurora.3.10.2", "aurora-mysql8.0"),
     ("8.0.mysql_aurora.3.10.3", "aurora-mysql8.0"),
     ("8.0.mysql_aurora.3.10.4", "aurora-mysql8.0"),
+    ("8.0.mysql_aurora.3.10.5", "aurora-mysql8.0"),
+    ("8.0.mysql_aurora.3.10.6", "aurora-mysql8.0"),
     ("8.0.mysql_aurora.3.11.1", "aurora-mysql8.0"),
     ("8.0.mysql_aurora.3.12.0", "aurora-mysql8.0"),
+    ("8.0.mysql_aurora.3.13.0", "aurora-mysql8.0"),
+    ("8.0.mysql_aurora.3.14.0", "aurora-mysql8.0"),
     ("8.4.mysql_aurora.8.4.7", "aurora-mysql8.4"),
+    ("8.4.mysql_aurora.8.4.8", "aurora-mysql8.4"),
+    ("8.4.mysql_aurora.8.4.10", "aurora-mysql8.4"),
 ]
 AURORA_MYSQL_ENGINE_VERSION_SET = {version for version, _ in AURORA_MYSQL_ENGINE_VERSIONS}
 
@@ -328,6 +335,171 @@ AURORA_POSTGRESQL_ENGINE_VERSION_SET = {
 AURORA_POSTGRESQL_DEFAULT_ENGINE_VERSIONS = {
     "16": "16.11",
     "17": "17.9",
+}
+
+# Non-Aurora versions are the creatable set returned by AWS RDS (us-east-1) as
+# of 2026-11-16, for DescribeDBEngineVersions only. Refresh with:
+#   aws rds describe-db-engine-versions --engine <engine> \
+#     --query 'DBEngineVersions[].[EngineVersion,DBParameterGroupFamily]' \
+#     --output text
+# The create paths keep their own defaults (_default_engine_version) because
+# they select the Docker image.
+POSTGRES_ENGINE_VERSIONS = [
+    ("11.22-rds.20241121", "postgres11"),
+    ("11.22-rds.20250220", "postgres11"),
+    ("11.22-rds.20250508", "postgres11"),
+    ("11.22-rds.20250814", "postgres11"),
+    ("11.22-rds.20251114", "postgres11"),
+    ("11.22-rds.20260224", "postgres11"),
+    ("11.22-rds.20260514", "postgres11"),
+    ("11.22-rds.20260822", "postgres11"),
+    ("12.22", "postgres12"),
+    ("12.22-rds.20250220", "postgres12"),
+    ("12.22-rds.20250508", "postgres12"),
+    ("12.22-rds.20250814", "postgres12"),
+    ("12.22-rds.20251114", "postgres12"),
+    ("12.22-rds.20260224", "postgres12"),
+    ("12.22-rds.20260514", "postgres12"),
+    ("12.22-rds.20260820", "postgres12"),
+    ("13.23", "postgres13"),
+    ("13.23-rds.20260224", "postgres13"),
+    ("13.23-rds.20260514", "postgres13"),
+    ("13.23-rds.20260819", "postgres13"),
+    ("14.18", "postgres14"),
+    ("14.19", "postgres14"),
+    ("14.20", "postgres14"),
+    ("14.21", "postgres14"),
+    ("14.22", "postgres14"),
+    ("14.23", "postgres14"),
+    ("14.24", "postgres14"),
+    ("15.13", "postgres15"),
+    ("15.14", "postgres15"),
+    ("15.15", "postgres15"),
+    ("15.16", "postgres15"),
+    ("15.17", "postgres15"),
+    ("15.18", "postgres15"),
+    ("15.19", "postgres15"),
+    ("16.9", "postgres16"),
+    ("16.10", "postgres16"),
+    ("16.11", "postgres16"),
+    ("16.12", "postgres16"),
+    ("16.13", "postgres16"),
+    ("16.14", "postgres16"),
+    ("16.15", "postgres16"),
+    ("17.5", "postgres17"),
+    ("17.6", "postgres17"),
+    ("17.7", "postgres17"),
+    ("17.8", "postgres17"),
+    ("17.9", "postgres17"),
+    ("17.10", "postgres17"),
+    ("17.11", "postgres17"),
+    ("18.1", "postgres18"),
+    ("18.2", "postgres18"),
+    ("18.3", "postgres18"),
+    ("18.4", "postgres18"),
+    ("18.6", "postgres18"),
+]
+MYSQL_ENGINE_VERSIONS = [
+    ("5.7.44-rds.20250213", "mysql5.7"),
+    ("5.7.44-rds.20250508", "mysql5.7"),
+    ("5.7.44-rds.20250818", "mysql5.7"),
+    ("5.7.44-rds.20251212", "mysql5.7"),
+    ("5.7.44-rds.20260212", "mysql5.7"),
+    ("5.7.44-rds.20260521", "mysql5.7"),
+    ("5.7.44-rds.20260624", "mysql5.7"),
+    ("5.7.44-rds.20260902", "mysql5.7"),
+    ("8.0.46", "mysql8.0"),
+    ("8.0.46-rds.20260624", "mysql8.0"),
+    ("8.0.46-rds.20260908", "mysql8.0"),
+    ("8.4.5", "mysql8.4"),
+    ("8.4.6", "mysql8.4"),
+    ("8.4.7", "mysql8.4"),
+    ("8.4.8", "mysql8.4"),
+    ("8.4.9", "mysql8.4"),
+    ("8.4.10", "mysql8.4"),
+    ("8.4.11", "mysql8.4"),
+]
+MARIADB_ENGINE_VERSIONS = [
+    ("10.5.28", "mariadb10.5"),
+    ("10.5.29", "mariadb10.5"),
+    ("10.6.22", "mariadb10.6"),
+    ("10.6.23", "mariadb10.6"),
+    ("10.6.24", "mariadb10.6"),
+    ("10.6.25", "mariadb10.6"),
+    ("10.6.27", "mariadb10.6"),
+    ("10.6.28", "mariadb10.6"),
+    ("10.11.13", "mariadb10.11"),
+    ("10.11.14", "mariadb10.11"),
+    ("10.11.15", "mariadb10.11"),
+    ("10.11.16", "mariadb10.11"),
+    ("10.11.18", "mariadb10.11"),
+    ("10.11.19", "mariadb10.11"),
+    ("11.4.7", "mariadb11.4"),
+    ("11.4.8", "mariadb11.4"),
+    ("11.4.9", "mariadb11.4"),
+    ("11.4.10", "mariadb11.4"),
+    ("11.4.12", "mariadb11.4"),
+    ("11.4.13", "mariadb11.4"),
+    ("11.8.3", "mariadb11.8"),
+    ("11.8.5", "mariadb11.8"),
+    ("11.8.6", "mariadb11.8"),
+    ("11.8.8", "mariadb11.8"),
+    ("11.8.9", "mariadb11.8"),
+    ("12.3.2", "mariadb12.3"),
+    ("12.3.3", "mariadb12.3"),
+]
+
+# DescribeDBEngineVersions --default-only answers, as returned by AWS RDS
+# (us-east-1) on 2026-11-16. Aurora engines use _default_engine_version.
+CATALOG_DEFAULT_ENGINE_VERSIONS = {
+    "postgres": "18.3",
+    "mysql": "8.4.11",
+    "mariadb": "11.8.9",
+}
+
+# Engine names that AWS RDS accepts but MiniStack has no catalog for: the
+# CreateDBInstance Engine list in the RDS API reference, plus docdb and neptune,
+# which share this API. AWS rejects any other name with "Unrecognized engine
+# name".
+UNCATALOGUED_RDS_ENGINES = {
+    "custom-oracle-ee", "custom-oracle-ee-cdb", "custom-oracle-se2",
+    "custom-oracle-se2-cdb", "custom-sqlserver-dev", "custom-sqlserver-ee",
+    "custom-sqlserver-se", "custom-sqlserver-web", "db2-ae", "db2-ce", "db2-se", "docdb",
+    "neptune", "oracle-ee", "oracle-ee-cdb", "oracle-se2", "oracle-se2-cdb",
+    "sqlserver-dev-ee", "sqlserver-ee", "sqlserver-ex", "sqlserver-se",
+    "sqlserver-web",
+}
+
+# Per-engine DBEngineVersion attributes, as returned by AWS RDS (us-east-1) on
+# 2026-11-16.
+_ENGINE_VERSION_LOG_TYPES = {
+    "postgres": ("iam-db-auth-error", "postgresql", "upgrade"),
+    "mysql": ("audit", "error", "general", "iam-db-auth-error", "slowquery"),
+    "mariadb": ("audit", "error", "general", "iam-db-auth-error", "slowquery"),
+    "aurora-mysql": (
+        "audit", "error", "general", "iam-db-auth-error", "instance", "slowquery",
+    ),
+    "aurora-postgresql": ("iam-db-auth-error", "instance", "postgresql"),
+}
+# Aurora MySQL 5.7 has no "instance" log.
+_AURORA_MYSQL_57_LOG_TYPES = ("audit", "error", "general", "iam-db-auth-error", "slowquery")
+_ENGINE_VERSION_CA_IDENTIFIERS = ("rds-ca-ecc384-g1", "rds-ca-rsa4096-g1", "rds-ca-rsa2048-g1")
+# MySQL 5.7 does not offer the ECC CA.
+_MYSQL_57_CA_IDENTIFIERS = ("rds-ca-rsa4096-g1", "rds-ca-rsa2048-g1")
+# ServerlessV2FeaturesSupport per Aurora version. Families in
+# _SERVERLESS_V2_UNSUPPORTED_FAMILIES have no value; the versions in the two
+# sets below differ from the usual MinCapacity 0 / MaxCapacity 256.
+_SERVERLESS_V2_UNSUPPORTED_FAMILIES = {
+    "aurora-mysql5.7", "aurora-postgresql11", "aurora-postgresql12",
+}
+_SERVERLESS_V2_MIN_HALF_MAX_128_VERSIONS = {
+    "8.0.mysql_aurora.3.04.0", "8.0.mysql_aurora.3.04.1",
+    "8.0.mysql_aurora.3.04.2", "8.0.mysql_aurora.3.04.3",
+    "8.0.mysql_aurora.3.04.4", "8.0.mysql_aurora.3.04.6", "13.9", "14.6",
+}
+_SERVERLESS_V2_MAX_384_VERSIONS = {
+    "8.0.mysql_aurora.3.14.0", "8.4.mysql_aurora.8.4.10", "14.23", "14.24",
+    "15.18", "15.19", "16.14", "16.15", "17.10", "17.11", "18.4", "18.6",
 }
 
 AURORA_MYSQL_IMAGE_MAP = {
@@ -824,7 +996,11 @@ def _restore_state(data, *, resume_runtime=False):
                     else cluster.get("DatabaseName") or "mydb",
                     _container_alive,
                 )
-                if authenticated_ready and _is_mysql_engine(
+                if authenticated_ready and _is_postgres_engine(
+                    cluster.get("Engine", ""),
+                ):
+                    _ensure_pg_iam_auth(container_id, cluster.get("Engine", ""), cluster_id)
+                elif authenticated_ready and _is_mysql_engine(
                     cluster.get("Engine", ""),
                 ):
                     _ensure_mysql_compatibility(
@@ -1067,14 +1243,15 @@ def _rds_container_is_owned_by(
 
 
 # ---------------------------------------------------------------------------
-# PostgreSQL server TLS. AWS installs the DB server certificate itself and
-# rotates it; there is no way to supply your own ("The CA signs the DB server
+# PostgreSQL and MySQL server TLS. AWS installs the DB server certificate itself
+# and rotates it; there is no way to supply your own ("The CA signs the DB server
 # certificate, which is installed on each DB instance", UsingWithRDS.SSL), and
 # every instance we report already carries CACertificateIdentifier
 # rds-ca-rsa2048-g1. So MiniStack mints its own CA and signs a per-container
-# server certificate, and TLS is always on. The stock postgres image ships no
-# key material and dies with `ssl=on` alone, unlike MySQL, which
-# auto-generates (measured: `auto-generate-certs TRUE`).
+# server certificate, and TLS is always on. Measured on real AWS (us-east-1,
+# RDS MySQL 8.4 and Aurora MySQL 3): MySQL endpoints present a certificate that
+# chains to the regional RDS root and names the endpoint, not one from the CA
+# the stock mysql image auto-generates.
 # ---------------------------------------------------------------------------
 
 _PG_TLS_DIR = "/ministack-rds-tls"
@@ -1120,9 +1297,9 @@ def _pg_server_material(names, ips) -> tuple[str, str]:
     return cert_pem, key_pem
 
 
-def _pg_tls_archive(cert_pem: str, key_pem: str) -> bytes:
+def _pg_tls_archive(cert_pem: str, key_pem: str, postgres: bool) -> bytes:
     """The cert and key as a tar for put_archive: no host path is shared with
-    the daemon, and the key lands outside every PGDATA mount at 0600."""
+    the daemon, and the key lands outside every data mount at 0600."""
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as bundle:
         entry = tarfile.TarInfo(_PG_TLS_DIR.lstrip("/"))
@@ -1135,25 +1312,52 @@ def _pg_tls_archive(cert_pem: str, key_pem: str) -> bytes:
             entry.mode = 0o600
             entry.size = len(data)
             bundle.addfile(entry, io.BytesIO(data))
+        if postgres:
+            # Runs once, when the image initializes a fresh data directory.
+            data = _PG_RDS_INIT.encode()
+            entry = tarfile.TarInfo("docker-entrypoint-initdb.d/ministack-rds.sh")
+            entry.mode = 0o755
+            entry.size = len(data)
+            bundle.addfile(entry, io.BytesIO(data))
     return archive.getvalue()
 
 
-def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tls_ips=()):
-    """Start a backing container, with PostgreSQL TLS enabled.
+# The roles RDS and Aurora PostgreSQL provide, with the master user in rds_superuser (real AWS, Aurora
+# PostgreSQL 16.15, us-west-2: rds_superuser holds rds_replication and rds_password with admin option).
+_PG_RDS_INIT = """#!/bin/sh
+set -e
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'rds_iam') THEN CREATE ROLE rds_iam NOLOGIN; END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'rds_superuser') THEN CREATE ROLE rds_superuser NOLOGIN; END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'rds_replication') THEN CREATE ROLE rds_replication NOLOGIN; END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'rds_password') THEN CREATE ROLE rds_password NOLOGIN; END IF;
+END
+$$;
+GRANT rds_replication, rds_password TO rds_superuser WITH ADMIN OPTION;
+SQL
+# A master user named rds_superuser already is that role; GRANT would make it a member of itself.
+[ "$POSTGRES_USER" = rds_superuser ] || psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -c "GRANT rds_superuser TO \"$POSTGRES_USER\""
+"""
 
-    MySQL needs nothing: its image generates its own material and defaults to
-    ssl=ON. PostgreSQL gets a certificate copied in before it starts, so a
-    client using sslmode=verify-full with our CA connects. Plaintext clients
-    keep working, as they do on AWS without rds.force_ssl.
+
+def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tls_ips=()):
+    """Start a backing container, with TLS enabled.
+
+    PostgreSQL and MySQL get a certificate copied in before they start, so a
+    client verifying the server with our CA connects. PostgreSQL plaintext
+    clients keep working, as they do on AWS without rds.force_ssl.
     """
-    if engine not in ("postgres", "aurora-postgresql"):
-        if _is_mysql_engine(engine):
-            # The IAM auth plugin calls back to a host-run MiniStack.
-            container_kwargs.setdefault("extra_hosts", {}).setdefault(
-                "host.docker.internal", "host-gateway")
+    postgres = engine in ("postgres", "aurora-postgresql")
+    if postgres or _is_mysql_engine(engine):
+        # IAM database authentication calls back to a host-run MiniStack.
+        container_kwargs.setdefault("extra_hosts", {}).setdefault(
+            "host.docker.internal", "host-gateway")
+    if not postgres and engine not in ("mysql", "aurora-mysql"):
         return docker_client.containers.run(**container_kwargs)
     # Injecting the certificate needs create -> put_archive -> start, so a
-    # client that cannot do that keeps the plain launch and serves plaintext.
+    # client that cannot do that keeps the plain launch, without our certificate.
     if not hasattr(docker_client.containers, "create"):
         return docker_client.containers.run(**container_kwargs)
 
@@ -1163,17 +1367,25 @@ def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tl
         names += [n for n in ("localhost", _MINISTACK_HOST) if n and n not in names]
         ips = [i for i in dict.fromkeys(tuple(tls_ips) + ("127.0.0.1", "::1")) if i]
         cert_pem, key_pem = _pg_server_material(names, ips)
-        archive = _pg_tls_archive(cert_pem, key_pem)
+        archive = _pg_tls_archive(cert_pem, key_pem, postgres)
 
         kwargs = dict(container_kwargs)
-        command = list(kwargs.get("command") or ["postgres"])
-        if command[:2] == ["sh", "-c"]:
-            # `sh -c SCRIPT` takes the next argument as $0, so the flags land
-            # in "$@" for the script's own exec.
-            command.append("ministack-pg")
-        command += ["-c", "ssl=on",
-                    "-c", f"ssl_cert_file={_PG_TLS_DIR}/server.crt",
-                    "-c", f"ssl_key_file={_PG_TLS_DIR}/server.key"]
+        if postgres:
+            owner = "postgres"
+            command = list(kwargs.get("command") or ["postgres"])
+            if command[:2] == ["sh", "-c"]:
+                # `sh -c SCRIPT` takes the next argument as $0, so the flags land
+                # in "$@" for the script's own exec.
+                command.append("ministack-pg")
+            command += ["-c", "ssl=on",
+                        "-c", f"ssl_cert_file={_PG_TLS_DIR}/server.crt",
+                        "-c", f"ssl_key_file={_PG_TLS_DIR}/server.key"]
+        else:
+            # The image's entrypoint runs mysqld when the arguments are options.
+            owner = "mysql"
+            command = list(kwargs.get("command") or [])
+            command += [f"--ssl-cert={_PG_TLS_DIR}/server.crt",
+                        f"--ssl-key={_PG_TLS_DIR}/server.key"]
         entrypoint = kwargs.get("entrypoint") or ["docker-entrypoint.sh"]
         if isinstance(entrypoint, str):
             entrypoint = [entrypoint]
@@ -1183,7 +1395,7 @@ def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tl
         kwargs["user"] = "0:0"
         kwargs["entrypoint"] = [
             "sh", "-c",
-            f"chown -R postgres:postgres {_PG_TLS_DIR} && exec \"$@\"",
+            f"chown -R {owner}:{owner} {_PG_TLS_DIR} && exec \"$@\"",
             "ministack-pg-tls",
         ]
         kwargs["command"] = list(entrypoint) + command
@@ -1195,7 +1407,7 @@ def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tl
             docker_client.images.pull(kwargs["image"])
             container = docker_client.containers.create(**kwargs)
         if not container.put_archive("/", archive):
-            raise RuntimeError("Docker rejected the PostgreSQL TLS archive")
+            raise RuntimeError("Docker rejected the RDS TLS archive")
         container.start()
         return container
     except Exception:
@@ -1294,7 +1506,7 @@ def _start_cluster_shared_container(cluster_id, cluster, remove_stale=False):
         image=image,
         detach=True,
         environment=env,
-        ports={f"{container_port}/tcp": host_port},
+        ports={f"{container_port}/tcp": container_reaper.published_port(host_port)},
         name=container_name,
         labels={
             **container_reaper.own_labels("rds"),
@@ -1338,6 +1550,17 @@ def _start_cluster_shared_container(cluster_id, cluster, remove_stale=False):
         or _rds_cluster_docker_volume_name(cluster_id)
     )
     cluster["_shared_volume_name"] = volume_name
+    # Created with MiniStack's labels so the boot and shutdown sweeps can find it (it outlives the
+    # container); a volume that already exists keeps its data.
+    try:
+        docker_client.volumes.get(volume_name)
+    except Exception:
+        try:
+            docker_client.volumes.create(name=volume_name, labels={
+                **container_reaper.own_labels("rds"), "cluster_id": cluster_id,
+                "account_id": get_account_id(), "region": get_region()})
+        except Exception as e:
+            logger.warning("RDS: could not create volume %s: %s", volume_name, e)
     container_kwargs["volumes"] = {
         volume_name: {"bind": data_path, "mode": "rw"},
     }
@@ -1365,13 +1588,14 @@ def _start_cluster_shared_container(cluster_id, cluster, remove_stale=False):
             container_kwargs["network"]: {"Aliases": network_aliases},
         }
     try:
-        container = _run_rds_container(
-            docker_client, engine, container_kwargs,
-            # The first name becomes the CN, so the global name goes last.
-            tls_names=list(endpoint_aliases)
-            + [container_kwargs.get("name") or ""]
-            + (_global_member_certificate_names(cluster) if aliasable else []),
-        )
+        container, host_port = container_reaper.run_on_free_port(
+            docker_client, lambda kwargs: _run_rds_container(
+                docker_client, engine, kwargs,
+                # The first name becomes the CN, so the global name goes last.
+                tls_names=list(endpoint_aliases)
+                + [kwargs.get("name") or ""]
+                + (_global_member_certificate_names(cluster) if aliasable else []),
+            ), container_kwargs, _next_port)
     except Exception as e:
         cluster["_shared_container_ready"] = False
         logger.warning("RDS: failed to start shared container for cluster %s: %s", cluster_id, e)
@@ -1583,7 +1807,7 @@ def _start_pg_reader_container(db_id, cluster):
         detach=True,
         environment=env,
         command=["sh", "-c", _PG_READER_BOOTSTRAP_SCRIPT],
-        ports={f"{container_port}/tcp": host_port},
+        ports={f"{container_port}/tcp": container_reaper.published_port(host_port)},
         name=_rds_docker_name(db_id),
         network=ms_network,
         labels=container_reaper.own_labels(
@@ -1600,12 +1824,13 @@ def _start_pg_reader_container(db_id, cluster):
             data_path: f"rw,noexec,nosuid,size={RDS_TMPFS_SIZE}",
         }
     try:
-        container = _run_rds_container(
-            docker_client, engine, container_kwargs,
-            tls_names=_cluster_endpoint_aliases(cluster)
-            + [container_kwargs.get("name") or ""]
-            + _global_member_certificate_names(cluster),
-        )
+        container, host_port = container_reaper.run_on_free_port(
+            docker_client, lambda kwargs: _run_rds_container(
+                docker_client, engine, kwargs,
+                tls_names=_cluster_endpoint_aliases(cluster)
+                + [kwargs.get("name") or ""]
+                + _global_member_certificate_names(cluster),
+            ), container_kwargs, _next_port)
     except Exception as e:
         logger.warning(
             "RDS: failed to start reader container for %s: %s", db_id, e,
@@ -2449,7 +2674,7 @@ def _start_rds_container_for_instance(db_id, instance):
     container_kwargs = dict(
         image=image, detach=True,
         environment=env_vars,
-        ports={f"{container_port}/tcp": host_port},
+        ports={f"{container_port}/tcp": container_reaper.published_port(host_port)},
         name=container_name,
         labels={
             **container_reaper.own_labels("rds"),
@@ -2479,15 +2704,21 @@ def _start_rds_container_for_instance(db_id, instance):
         groups[0]["ParameterApplyStatus"] = "in-sync"
 
     try:
-        container = _run_rds_container(
-            docker_client, engine, container_kwargs,
-            tls_names=[(instance.get("Endpoint") or {}).get("Address") or "",
-                       container_kwargs.get("name") or ""],
-        )
+        moved_from = host_port
+        container, host_port = container_reaper.run_on_free_port(
+            docker_client, lambda kwargs: _run_rds_container(
+                docker_client, engine, kwargs,
+                tls_names=[(instance.get("Endpoint") or {}).get("Address") or "",
+                           kwargs.get("name") or ""],
+            ), container_kwargs, _next_port)
     except Exception as e:
         logger.warning("RDS: failed to respawn container for %s: %s", db_id, e)
         instance["DBInstanceStatus"] = "failed"
         return
+    if host_port != moved_from:
+        if endpoint.get("Port") == moved_from:
+            endpoint["Port"] = host_port
+        instance["_HostPort"] = host_port
 
     # Check-and-publish under the lock, so a DeleteDBInstance cannot land in the
     # gap between them and leave this container referenced by nothing. The check
@@ -2529,7 +2760,9 @@ def _start_rds_container_for_instance(db_id, instance):
             pass
     instance["_internal_address"] = internal_host
     instance["_internal_port"] = internal_port
-    if _is_mysql_engine(engine):
+    if _is_postgres_engine(engine):
+        _ensure_pg_iam_auth(container.id, engine, instance.get("DBClusterIdentifier") or db_id)
+    elif _is_mysql_engine(engine):
         _ensure_mysql_compatibility(
             container.id,
             internal_host or "127.0.0.1",
@@ -2991,6 +3224,61 @@ def _iam_broker_host():
             pass
     # Mapped to host-gateway on every MySQL container (_run_rds_container).
     return "host.docker.internal"
+
+
+# rds_iam members authenticate through MiniStack's IAM broker; on AWS "IAM
+# authentication takes precedence over password authentication" for them.
+_PG_IAM_AUTH_SCRIPT = """set -eu
+i=0
+until pg_isready -q -h 127.0.0.1 -p 5432; do
+    i=$((i + 1)); [ "$i" -lt 300 ] || exit 1; sleep 1
+done
+psql -v ON_ERROR_STOP=1 -q --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
+DO $do$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'rds_iam') THEN
+        CREATE ROLE rds_iam;
+    END IF;
+END
+$do$;
+SQL
+{ printf 'host all +rds_iam all ldap ldapserver=%s ldapport=%s ldapprefix="cap=%s,uid=" # ministack-rds-iam\\n' \\
+    "$MINISTACK_IAM_HOST" "$MINISTACK_IAM_PORT" "$MINISTACK_IAM_CAPABILITY"
+  grep -v ' # ministack-rds-iam$' "$PGDATA/pg_hba.conf" || true; } > /tmp/ministack-pg_hba.conf
+cat /tmp/ministack-pg_hba.conf > "$PGDATA/pg_hba.conf"
+rm -f /tmp/ministack-pg_hba.conf
+psql -v ON_ERROR_STOP=1 -q --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \\
+    -c "SELECT pg_reload_conf()" >/dev/null
+"""
+
+
+def _ensure_pg_iam_auth(container_id, engine, resource_id):
+    """Route rds_iam members' logins to the IAM broker (best effort)."""
+    from ministack.core import rds_iam
+
+    docker_client = _get_docker()
+    if not docker_client or not container_id:
+        return False
+    try:
+        container = docker_client.containers.get(container_id)
+        capability = rds_iam.issue_capability(
+            account_id=get_account_id(), region=get_region(),
+            resource_kind="cluster" if engine.startswith("aurora") else "instance",
+            resource_identifier=resource_id,
+        )
+        exit_code, output = container.exec_run(["sh", "-c", _PG_IAM_AUTH_SCRIPT], environment={
+            "MINISTACK_IAM_HOST": _iam_broker_host(),
+            "MINISTACK_IAM_PORT": str(rds_iam.ldap_port()),
+            "MINISTACK_IAM_CAPABILITY": capability,
+        })
+    except Exception as e:
+        logger.warning("RDS: failed to configure IAM authentication for %s: %s", resource_id, e)
+        return False
+    if exit_code != 0:
+        logger.warning("RDS: IAM authentication setup for %s exited %s: %s", resource_id, exit_code,
+                       output.decode(errors="replace") if isinstance(output, bytes) else output)
+        return False
+    return True
 
 
 def _mysql_replication_connection(cluster, *, timeout=None):
@@ -4062,6 +4350,8 @@ def _is_host_port_free(port: int) -> bool:
     `containers.run`, but it closes the common case of stale or
     user-process bindings."""
     import socket
+    if port in _daemon_published_ports():
+        return False
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.bind(("0.0.0.0", port))
@@ -4070,6 +4360,26 @@ def _is_host_port_free(port: int) -> bool:
         return False
     finally:
         s.close()
+
+
+_published_cache = [0.0, frozenset()]
+
+
+def _daemon_published_ports() -> frozenset:
+    """Host ports the Docker daemon publishes for running containers, which a bind
+    probe inside MiniStack's own container cannot see (cached for two seconds)."""
+    if time.time() - _published_cache[0] < 2:
+        return _published_cache[1]
+    ports = frozenset()
+    docker_client = _get_docker()
+    if docker_client is not None:
+        try:
+            ports = frozenset(p["PublicPort"] for c in docker_client.api.containers()
+                              for p in c.get("Ports") or [] if p.get("PublicPort"))
+        except Exception as e:
+            logger.debug("RDS: published ports unavailable: %s", e)
+    _published_cache[0], _published_cache[1] = time.time(), ports
+    return ports
 
 
 # Docker refuses network-scoped aliases outside user-defined networks:
@@ -5016,7 +5326,12 @@ def _unregister_instance_from_clusters(db_id):
     """Remove instance from any cluster member list."""
     for cl in _clusters.values():
         mem = cl.get("DBClusterMembers") or []
-        cl["DBClusterMembers"] = [m for m in mem if m.get("DBInstanceIdentifier") != db_id]
+        kept = [m for m in mem if m.get("DBInstanceIdentifier") != db_id]
+        if len(kept) == len(mem):
+            # Another cluster's status must not change; a member of it may be
+            # mid-reboot, and nothing would restore its status afterward.
+            continue
+        cl["DBClusterMembers"] = kept
         _sync_cluster_endpoints(cl)
         _refresh_cluster_status(cl.get("DBClusterIdentifier"))
 
@@ -5025,17 +5340,138 @@ def _unregister_instance_from_clusters(db_id):
 # DB Instances
 # ---------------------------------------------------------------------------
 
+# CreateDBInstance calls in progress, by account, Region and identifier.
+# Handlers run on worker threads, so the existence check and the insert in
+# _create_db_instance_impl are not atomic. AWS accepts exactly one of several
+# concurrent creates of the same identifier.
+_instance_creates_in_progress = set()
+_instance_creates_guard = threading.Lock()
+
+
 def _create_db_instance(p):
+    db_id = _p(p, "DBInstanceIdentifier")
+    if not db_id:
+        return _create_db_instance_with_cluster_lock(p)
+    key = (get_account_id(), get_region(), db_id)
+    with _instance_creates_guard:
+        if db_id in _instances or key in _instance_creates_in_progress:
+            return _instance_already_exists()
+        _instance_creates_in_progress.add(key)
+    try:
+        return _create_db_instance_with_cluster_lock(p)
+    finally:
+        with _instance_creates_guard:
+            _instance_creates_in_progress.discard(key)
+
+
+def _instance_already_exists():
+    # As captured on AWS: the message does not name the instance.
+    return _error("DBInstanceAlreadyExists", "DB instance already exists", 400)
+
+
+def _create_db_instance_with_cluster_lock(p):
     cluster = None
     cluster_id = _p(p, "DBClusterIdentifier")
     cluster = _resolve_cluster_in_request_region(cluster_id) if cluster_id else None
     if cluster and (switch_error := _begin_mysql_global_instance_mutation(cluster)):
         return switch_error
     try:
-        return _create_db_instance_impl(p)
+        # Handlers run on worker threads; serialise creates per cluster.
+        lock = resource_lock(
+            "rds-cluster-create",
+            f"{get_account_id()}/{get_region()}/{cluster['DBClusterIdentifier']}",
+        ) if cluster else contextlib.nullcontext()
+        with lock:
+            return _create_db_instance_impl(p)
     finally:
         if cluster:
             _end_mysql_global_instance_mutation(cluster)
+
+
+_ORACLE_CDB_CONVERSIONS = {("oracle-ee", "oracle-ee-cdb"), ("oracle-se2", "oracle-se2-cdb")}
+_DB_STORAGE_TYPES = {"standard", "gp2", "gp3", "io1", "io2", "aurora", "aurora-iopt1"}
+_PERFORMANCE_INSIGHTS_RETENTION_PERIODS = (7, *range(31, 31 * 24, 31), 731)
+_POSTGRES_MASTER_USERNAME_MAX = 63
+_MASTER_PASSWORD_MIN = 8
+
+
+def _master_password_error(password):
+    if len(password) < _MASTER_PASSWORD_MIN:
+        return _invalid_parameter_value(
+            "The parameter MasterUserPassword is not a valid password because it is "
+            f"shorter than {_MASTER_PASSWORD_MIN} characters."
+        )
+    return None
+
+
+def _storage_size_error(engine, storage_type, size):
+    return _invalid_parameter_combination(
+        f"Invalid storage size for engine name {_esc(engine)} and storage type "
+        f"{_esc(storage_type)}: {size}"
+    )
+
+
+def _create_db_instance_input_error(p, engine, parent):
+    """The AWS error for an invalid CreateDBInstance field, else None."""
+    storage_type = _p(p, "StorageType")
+    if storage_type and storage_type.lower() not in _DB_STORAGE_TYPES:
+        return _error("StorageTypeNotSupported", f"Invalid storage type: {_esc(storage_type)}", 400)
+
+    for sg_id in _parse_member_list(p, "VpcSecurityGroupIds"):
+        if not _security_group_exists(sg_id):
+            return _invalid_parameter_value(
+                f"Invalid security group , groupId= {_esc(sg_id)}, groupName=."
+            )
+
+    retention = _p(p, "PerformanceInsightsRetentionPeriod")
+    if retention and (
+        not retention.isdigit()
+        or int(retention) not in _PERFORMANCE_INSIGHTS_RETENTION_PERIODS
+    ):
+        valid = ", ".join(str(v) for v in _PERFORMANCE_INSIGHTS_RETENTION_PERIODS)
+        return _invalid_parameter_value(
+            f"Invalid Performance Insights retention period. Valid values are: [{valid}]"
+        )
+
+    # Aurora members take storage and credentials from the DB cluster.
+    if parent or engine.lower().startswith("aurora"):
+        return None
+
+    if (storage_type or "").lower() == "standard":
+        return _invalid_parameter_combination(
+            "RDS can't create the DB instance because magnetic storage is deprecated. "
+            "Set StorageType to gp2, gp3, or io2."
+        )
+    allocated = int(_p(p, "AllocatedStorage") or "20")
+    if (storage_type or "").lower() == "gp3" and allocated < 20:
+        return _storage_size_error(engine, storage_type, allocated)
+    max_allocated = _p(p, "MaxAllocatedStorage")
+    if max_allocated and int(max_allocated) != allocated and int(max_allocated) * 10 < allocated * 11:
+        return _invalid_parameter_combination(
+            "The maximum allocated storage must be increased by at least 10 percent."
+        )
+
+    master_user = _p(p, "MasterUsername")
+    if master_user:
+        if master_user.lower() == "rdsadmin":
+            return _invalid_parameter_value(
+                f"MasterUsername {_esc(master_user)} cannot be used as it is a reserved "
+                "word used by the engine"
+            )
+        if engine.lower() == "postgres" and len(master_user) > _POSTGRES_MASTER_USERNAME_MAX:
+            return _invalid_parameter_value("Invalid master user name")
+
+    password = _p(p, "MasterUserPassword")
+    if password:
+        return _master_password_error(password)
+    return None
+
+
+def _security_group_exists(sg_id):
+    from ministack.services import ec2
+
+    ec2._ensure_defaults_initialized()
+    return sg_id in ec2._security_groups
 
 
 def _create_db_instance_impl(p):
@@ -5043,9 +5479,12 @@ def _create_db_instance_impl(p):
     if not db_id:
         return _error("MissingParameter", "DBInstanceIdentifier is required", 400)
     if db_id in _instances:
-        return _error("DBInstanceAlreadyExists", f"DB instance {db_id} already exists", 400)
+        return _instance_already_exists()
 
-    engine = _p(p, "Engine") or "postgres"
+    engine = _p(p, "Engine")
+    if not engine or (engine.lower() not in _ENGINE_VERSION_CATALOG
+                      and engine.lower() not in UNCATALOGUED_RDS_ENGINES):
+        return _invalid_parameter_value("Invalid DB engine")
     explicit_engine_version = _p(p, "EngineVersion")
     engine_version_error = _unsupported_aurora_engine_version_error(engine, explicit_engine_version)
     if engine_version_error:
@@ -5059,7 +5498,19 @@ def _create_db_instance_impl(p):
 
     # Inherit credentials from cluster when instance is a cluster member.
     cluster_id_param = _p(p, "DBClusterIdentifier")
-    parent = _resolve_cluster_in_request_region(cluster_id_param) if cluster_id_param else None
+    parent = None
+    if cluster_id_param:
+        # AWS joins a cluster only by its plain id. A cluster ARN, even of an
+        # existing cluster, and an id that names no cluster are not found.
+        if not _parse_rds_arn(cluster_id_param):
+            parent = _resolve_cluster_in_request_region(cluster_id_param)
+        if parent is None:
+            return _error(
+                "DBClusterNotFoundFault",
+                "The source cluster could not be found or cannot be accessed: "
+                f"{_esc(cluster_id_param)}",
+                404,
+            )
     if parent:
         if parent.get("_shared_legacy_migration_in_progress"):
             return _error(
@@ -5096,16 +5547,16 @@ def _create_db_instance_impl(p):
         master_user = parent.get("MasterUsername", master_user)
         master_pass = parent.get("_MasterUserPassword", master_pass)
         db_name = parent.get("DatabaseName") or "mydb"
-    elif _parse_rds_arn(cluster_id_param):
-        wrong_region = _invalid_cluster_identifier_error(cluster_id_param)
-        if wrong_region:
-            return wrong_region
-        return _error("DBClusterNotFoundFault", f"DBCluster {cluster_id_param} not found.", 404)
     if not db_name:
         db_name = "mydb"
     allocated_storage = int(_p(p, "AllocatedStorage") or "20")
     storage_type = _p(p, "StorageType") or "gp2"
-    subnet_group_name = _p(p, "DBSubnetGroupName") or "default"
+    subnet_group_name = (_p(p, "DBSubnetGroupName")
+                         or (parent.get("DBSubnetGroup") if parent else None)
+                         or "default")
+    input_error = _create_db_instance_input_error(p, engine, parent)
+    if input_error:
+        return input_error
     explicit_pg = _p(p, "DBParameterGroupName")
     # Validate every request field before shared compute can start or restart.
     # Otherwise an invalid member request can make an empty cluster reachable
@@ -5170,7 +5621,7 @@ def _create_db_instance_impl(p):
         pending_rotation = parent.get("_pending_master_password_rotation")
         if pending_rotation:
             readiness_master_pass = pending_rotation["old_password"]
-        # RDS action dispatch is synchronous and await-free, so this check and
+        # _create_db_instance serialises creates per cluster, so this check and
         # the shared metadata update cannot interleave with another create.
         resume_control_plane_only = (
             not docker_client
@@ -5260,7 +5711,7 @@ def _create_db_instance_impl(p):
                 container_kwargs = dict(
                     image=image, detach=True,
                     environment=env,
-                    ports={f"{container_port}/tcp": host_port},
+                    ports={f"{container_port}/tcp": container_reaper.published_port(host_port)},
                     name=_rds_docker_name(db_id),
                     labels={
                         **container_reaper.own_labels("rds"),
@@ -5288,11 +5739,13 @@ def _create_db_instance_impl(p):
                     _p(p, "BackupRetentionPeriod") or "1", param_group_name,
                 )):
                     container_kwargs["command"] = options
-                container = _run_rds_container(
-                    docker_client, engine, container_kwargs,
-                    tls_names=[endpoint_host or "",
-                               container_kwargs.get("name") or ""],
-                )
+                container, host_port = container_reaper.run_on_free_port(
+                    docker_client, lambda kwargs: _run_rds_container(
+                        docker_client, engine, kwargs,
+                        tls_names=[endpoint_host or "",
+                                   kwargs.get("name") or ""],
+                    ), container_kwargs, _next_port)
+                endpoint_port = host_port
                 docker_container_id = container.id
                 real_container_started = True
                 if ms_network:
@@ -5323,6 +5776,12 @@ def _create_db_instance_impl(p):
 
     vpc_sgs = _parse_member_list(p, "VpcSecurityGroupIds")
     vpc_sg_list = [{"VpcSecurityGroupId": sg, "Status": "active"} for sg in vpc_sgs] if vpc_sgs else []
+    if not vpc_sg_list and parent:
+        vpc_sg_list = [
+            {"VpcSecurityGroupId": sg["VpcSecurityGroupId"], "Status": sg.get("Status", "active")}
+            for sg in parent.get("VpcSecurityGroups") or []
+            if sg.get("VpcSecurityGroupId")
+        ]
 
     subnet_group = _subnet_groups.get(subnet_group_name, {
         "DBSubnetGroupName": subnet_group_name,
@@ -5362,7 +5821,7 @@ def _create_db_instance_impl(p):
         "_HostPort": host_port,
         "AllocatedStorage": allocated_storage,
         "InstanceCreateTime": _format_time(now_ts),
-        "PreferredBackupWindow": "03:00-04:00",
+        "PreferredBackupWindow": _p(p, "PreferredBackupWindow") or "03:00-04:00",
         "BackupRetentionPeriod": int(_p(p, "BackupRetentionPeriod") or "1"),
         "DBSecurityGroups": [],
         "VpcSecurityGroups": vpc_sg_list,
@@ -5384,7 +5843,7 @@ def _create_db_instance_impl(p):
         "LicenseModel": _license_model(engine),
         "Iops": int(_p(p, "Iops") or "0") if _p(p, "Iops") else None,
         "OptionGroupMemberships": [{
-            "OptionGroupName": f"default:{engine}-{engine_version.split('.')[0]}",
+            "OptionGroupName": _p(p, "OptionGroupName") or f"default:{engine}-{engine_version.split('.')[0]}",
             "Status": "in-sync",
         }],
         "CharacterSetName": "",
@@ -5399,7 +5858,7 @@ def _create_db_instance_impl(p):
         "StorageEncrypted": _p(p, "StorageEncrypted") == "true",
         "KmsKeyId": _p(p, "KmsKeyId") or "",
         "DbiResourceId": dbi_resource_id,
-        "CACertificateIdentifier": "rds-ca-rsa2048-g1",
+        "CACertificateIdentifier": _p(p, "CACertificateIdentifier") or "rds-ca-rsa2048-g1",
         "DomainMemberships": [],
         "CopyTagsToSnapshot": _p(p, "CopyTagsToSnapshot") == "true",
         "MonitoringInterval": int(_p(p, "MonitoringInterval") or "0"),
@@ -5414,18 +5873,18 @@ def _create_db_instance_impl(p):
         "PerformanceInsightsRetentionPeriod": int(
             _p(p, "PerformanceInsightsRetentionPeriod") or "7"
         ),
-        "EnabledCloudwatchLogsExports": [],
-        "ProcessorFeatures": [],
+        "EnabledCloudwatchLogsExports": _parse_member_list(p, "EnableCloudwatchLogsExports"),
+        "ProcessorFeatures": _parse_processor_features(p),
         "DeletionProtection": _p(p, "DeletionProtection") == "true",
         "AssociatedRoles": [],
         "TagList": [],
         "CustomerOwnedIpEnabled": False,
         "ActivityStreamStatus": "stopped",
         "BackupTarget": "region",
-        "NetworkType": "IPV4",
-        "StorageThroughput": 0,
+        "NetworkType": _p(p, "NetworkType") or "IPV4",
+        "StorageThroughput": int(_p(p, "StorageThroughput") or "0"),
         "CertificateDetails": {
-            "CAIdentifier": "rds-ca-rsa2048-g1",
+            "CAIdentifier": _p(p, "CACertificateIdentifier") or "rds-ca-rsa2048-g1",
             "ValidTill": "2061-01-01T00:00:00Z",
         },
         "IsStorageConfigUpgradeAvailable": False,
@@ -5439,6 +5898,10 @@ def _create_db_instance_impl(p):
     _set_performance_insights(instance, p)
     if parent and parent.get("_PerformanceInsightsManaged"):
         _inherit_performance_insights(instance, parent)
+    if _p(p, "EngineLifecycleSupport") or engine in ("mysql", "postgres"):
+        instance["EngineLifecycleSupport"] = _p(p, "EngineLifecycleSupport") or "open-source-rds-extended-support"
+    if _p(p, "DedicatedLogVolume"):
+        instance["DedicatedLogVolume"] = _p(p, "DedicatedLogVolume") == "true"
     # Only a request that turns storage autoscaling on sets the threshold.
     if _p(p, "MaxAllocatedStorage"):
         instance["MaxAllocatedStorage"] = int(_p(p, "MaxAllocatedStorage"))
@@ -5540,7 +6003,9 @@ def _create_db_instance_impl(p):
                 ready_host, ready_port, engine, readiness_user,
                 readiness_master_pass, readiness_db_name, _container_alive,
             )
-            if database_ready and _is_mysql_engine(engine):
+            if database_ready and _is_postgres_engine(engine):
+                _ensure_pg_iam_auth(container_id, engine, cluster_id or db_id)
+            elif database_ready and _is_mysql_engine(engine):
                 _ensure_mysql_compatibility(
                     container_id,
                     ready_host,
@@ -5673,7 +6138,8 @@ def _create_db_instance_impl(p):
         _tags[arn] = req_tags
         instance["TagList"] = req_tags
 
-    return _single_instance_response("CreateDBInstanceResponse", "CreateDBInstanceResult", instance)
+    return _single_instance_response("CreateDBInstanceResponse", "CreateDBInstanceResult", instance,
+                                     create_response=True)
 
 
 def _delete_db_instance(p):
@@ -5810,8 +6276,11 @@ def _describe_db_instances(p):
         docdb_members = documentdb.instance_members_xml(filters)
 
     members = "".join(f"<DBInstance>{_instance_xml(i)}</DBInstance>" for i in instances) + docdb_members
+    members, marker_xml, page_error = _records_page(p, members, "DBInstance")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBInstancesResponse",
-        f"<DescribeDBInstancesResult><DBInstances>{members}</DBInstances></DescribeDBInstancesResult>")
+        f"<DescribeDBInstancesResult><DBInstances>{members}</DBInstances>{marker_xml}</DescribeDBInstancesResult>")
 
 
 def _rotate_instance_password(instance, old_pass, new_pass):
@@ -5871,7 +6340,109 @@ def _rotate_instance_password(instance, old_pass, new_pass):
 _IMMEDIATE_INSTANCE_SETTINGS = frozenset({
     "DeletionProtection", "CopyTagsToSnapshot", "PreferredBackupWindow", "PreferredMaintenanceWindow",
     "PubliclyAccessible", "MaxAllocatedStorage", "MonitoringInterval", "MonitoringRoleArn",
+    "AutoMinorVersionUpgrade", "NetworkType", "PromotionTier", "EngineLifecycleSupport",
 })
+
+
+def _parse_processor_features(params, prefix="ProcessorFeatures"):
+    for member in ("ProcessorFeature", "member"):
+        features, i = [], 1
+        while _p(params, f"{prefix}.{member}.{i}.Name"):
+            features.append({"Name": _p(params, f"{prefix}.{member}.{i}.Name"),
+                             "Value": _p(params, f"{prefix}.{member}.{i}.Value")})
+            i += 1
+        if features:
+            return features
+    return []
+
+
+def _apply_logs_export_configuration(resource, params):
+    enable = _parse_member_list(params, "CloudwatchLogsExportConfiguration.EnableLogTypes")
+    disable = set(_parse_member_list(params, "CloudwatchLogsExportConfiguration.DisableLogTypes"))
+    if not enable and not disable:
+        return
+    current = [t for t in resource.get("EnabledCloudwatchLogsExports") or [] if t not in disable]
+    resource["EnabledCloudwatchLogsExports"] = current + [t for t in enable if t not in current and t not in disable]
+
+
+def _subnet_group_record(name):
+    return _subnet_groups.get(name, {
+        "DBSubnetGroupName": name,
+        "DBSubnetGroupDescription": "default",
+        "SubnetGroupStatus": "Complete",
+        "Subnets": [],
+        "VpcId": "vpc-00000000",
+        "DBSubnetGroupArn": f"arn:aws:rds:{get_region()}:{get_account_id()}:subgrp:{name}",
+    })
+
+
+def _apply_instance_request_overrides(instance, p):
+    """Request fields CreateDBInstanceReadReplica and RestoreDBInstanceFromDBSnapshot set on the new instance."""
+    for param, key, kind in (
+        ("DBInstanceClass", "DBInstanceClass", str), ("AvailabilityZone", "AvailabilityZone", str),
+        ("MultiAZ", "MultiAZ", bool), ("StorageType", "StorageType", str), ("Iops", "Iops", int),
+        ("AllocatedStorage", "AllocatedStorage", int), ("StorageThroughput", "StorageThroughput", int),
+        ("PubliclyAccessible", "PubliclyAccessible", bool), ("KmsKeyId", "KmsKeyId", str),
+        ("MonitoringInterval", "MonitoringInterval", int), ("MonitoringRoleArn", "MonitoringRoleArn", str),
+        ("EnableIAMDatabaseAuthentication", "IAMDatabaseAuthenticationEnabled", bool),
+        ("DeletionProtection", "DeletionProtection", bool), ("CopyTagsToSnapshot", "CopyTagsToSnapshot", bool),
+        ("AutoMinorVersionUpgrade", "AutoMinorVersionUpgrade", bool), ("NetworkType", "NetworkType", str),
+        ("DedicatedLogVolume", "DedicatedLogVolume", bool), ("EngineLifecycleSupport", "EngineLifecycleSupport", str),
+        ("LicenseModel", "LicenseModel", str), ("BackupRetentionPeriod", "BackupRetentionPeriod", int),
+        ("PreferredBackupWindow", "PreferredBackupWindow", str),
+    ):
+        val = _p(p, param)
+        if val:
+            instance[key] = val == "true" if kind is bool else kind(val)
+    if _p(p, "Port"):
+        instance["Endpoint"] = {**instance.get("Endpoint", {}), "Port": int(_p(p, "Port"))}
+    if _p(p, "CACertificateIdentifier"):
+        instance["CACertificateIdentifier"] = _p(p, "CACertificateIdentifier")
+        instance["CertificateDetails"] = {**instance.get("CertificateDetails", {"ValidTill": "2061-01-01T00:00:00Z"}),
+                                          "CAIdentifier": _p(p, "CACertificateIdentifier")}
+    if _p(p, "DBSubnetGroupName"):
+        instance["DBSubnetGroup"] = _subnet_group_record(_p(p, "DBSubnetGroupName"))
+    if _p(p, "DBParameterGroupName"):
+        instance["DBParameterGroups"] = [{"DBParameterGroupName": _p(p, "DBParameterGroupName"),
+                                          "ParameterApplyStatus": "in-sync"}]
+    if _p(p, "OptionGroupName"):
+        instance["OptionGroupMemberships"] = [{"OptionGroupName": _p(p, "OptionGroupName"), "Status": "in-sync"}]
+    vpc_sgs = _parse_member_list(p, "VpcSecurityGroupIds")
+    if vpc_sgs:
+        instance["VpcSecurityGroups"] = [{"VpcSecurityGroupId": sg, "Status": "active"} for sg in vpc_sgs]
+    logs = _parse_member_list(p, "EnableCloudwatchLogsExports")
+    if logs:
+        instance["EnabledCloudwatchLogsExports"] = logs
+    features = _parse_processor_features(p)
+    if features:
+        instance["ProcessorFeatures"] = features
+    _set_performance_insights(instance, p)
+
+
+def _rename_db_instance(instance, new_id):
+    old_id = instance["DBInstanceIdentifier"]
+    old_arn = instance["DBInstanceArn"]
+    new_arn = f"{old_arn.rsplit(':', 1)[0]}:{new_id}"
+    del _instances[old_id]
+    instance["DBInstanceIdentifier"] = new_id
+    instance["DBInstanceArn"] = new_arn
+    if instance.get("_docker_container_id"):
+        # Respawn after restart must clear the container still named for the old identifier.
+        instance["_legacy_docker_container_name"] = _rds_docker_name(old_id)
+    _instances[new_id] = instance
+    if old_arn in _tags:
+        _tags[new_arn] = _tags.pop(old_arn)
+    for other in _instances.values():
+        replicas = other.get("ReadReplicaDBInstanceIdentifiers") or []
+        if old_id in replicas:
+            other["ReadReplicaDBInstanceIdentifiers"] = [new_id if r == old_id else r for r in replicas]
+        if other.get("ReadReplicaSourceDBInstanceIdentifier") == old_id:
+            other["ReadReplicaSourceDBInstanceIdentifier"] = new_id
+    cluster_id = instance.get("DBClusterIdentifier")
+    cluster = _resolve_cluster_in_request_region(cluster_id) if cluster_id else None
+    for member in (cluster or {}).get("DBClusterMembers") or []:
+        if member.get("DBInstanceIdentifier") == old_id:
+            member["DBInstanceIdentifier"] = new_id
 
 
 def _modify_db_instance(p):
@@ -5894,6 +6465,31 @@ def _modify_db_instance(p):
             "a member of a DB cluster. Use ModifyDBCluster instead.",
             400,
         )
+    if new_pass:
+        password_error = _master_password_error(new_pass)
+        if password_error:
+            return password_error
+
+    new_engine = _p(p, "Engine")
+    current_engine = instance.get("Engine") or ""
+    if (new_engine and new_engine.lower() != current_engine.lower()
+            and (current_engine.lower(), new_engine.lower()) not in _ORACLE_CDB_CONVERSIONS):
+        return _invalid_parameter_combination(
+            f"Modification of database from engine {_esc(current_engine)} to engine "
+            f"{_esc(new_engine)} is not supported."
+        )
+
+    new_storage = _p(p, "AllocatedStorage")
+    if (
+        new_storage
+        and not current_engine.lower().startswith("aurora")
+        and int(new_storage) < int(instance.get("AllocatedStorage") or 0)
+    ):
+        return _storage_size_error(
+            current_engine,
+            _p(p, "StorageType") or instance.get("StorageType") or "gp2",
+            int(new_storage),
+        )
 
     engine_version = _p(p, "EngineVersion")
     engine_version_error = _unsupported_aurora_engine_version_error(
@@ -5905,6 +6501,15 @@ def _modify_db_instance(p):
         return engine_version_error
 
     apply_immediately = _p(p, "ApplyImmediately") == "true"
+
+    new_id = _p(p, "NewDBInstanceIdentifier").lower()
+    if new_id == instance["DBInstanceIdentifier"]:
+        new_id = ""
+    prior_pending = dict(instance.get("PendingModifiedValues") or {})
+    if apply_immediately and not new_id:
+        new_id = prior_pending.get("DBInstanceIdentifier", "")
+    if new_id and new_id in _instances:
+        return _error("DBInstanceAlreadyExists", f"DBInstance {new_id} already exists.", 400)
 
     field_map = {
         "DBInstanceClass": "DBInstanceClass",
@@ -5925,13 +6530,28 @@ def _modify_db_instance(p):
         "MonitoringInterval": "MonitoringInterval",
         "MonitoringRoleArn": "MonitoringRoleArn",
         "CopyTagsToSnapshot": "CopyTagsToSnapshot",
+        "AutoMinorVersionUpgrade": "AutoMinorVersionUpgrade",
+        "LicenseModel": "LicenseModel",
+        "StorageThroughput": "StorageThroughput",
+        "NetworkType": "NetworkType",
+        "PromotionTier": "PromotionTier",
+        "EngineLifecycleSupport": "EngineLifecycleSupport",
+        "DedicatedLogVolume": "DedicatedLogVolume",
         # Aurora members take it from the DB cluster.
         "EnableIAMDatabaseAuthentication": (
             None if instance.get("DBClusterIdentifier") else "IAMDatabaseAuthenticationEnabled"
         ),
     }
 
-    pending = {}
+    # ApplyImmediately applies "the modifications in this request and any pending modifications".
+    if apply_immediately and prior_pending:
+        prior_pending.pop("DBInstanceIdentifier", None)
+        prior_subnet = prior_pending.pop("DBSubnetGroupName", None)
+        if prior_subnet:
+            instance["DBSubnetGroup"] = _subnet_group_record(prior_subnet)
+        instance.update(prior_pending)
+        prior_pending = {}
+    pending = dict(prior_pending)
     for param_key, instance_key in field_map.items():
         val = _p(p, param_key)
         if not val:
@@ -5939,15 +6559,22 @@ def _modify_db_instance(p):
         if instance_key is None:
             continue
         if param_key in ("AllocatedStorage", "BackupRetentionPeriod",
-                         "MonitoringInterval", "Iops", "MaxAllocatedStorage"):
+                         "MonitoringInterval", "Iops", "MaxAllocatedStorage",
+                         "StorageThroughput", "PromotionTier"):
             val = int(val)
         elif param_key in ("MultiAZ", "PubliclyAccessible", "DeletionProtection",
-                           "CopyTagsToSnapshot", "EnableIAMDatabaseAuthentication"):
+                           "CopyTagsToSnapshot", "EnableIAMDatabaseAuthentication",
+                           "AutoMinorVersionUpgrade", "DedicatedLogVolume"):
             val = val == "true"
 
         # Not PendingModifiedValues members: AWS applies these whatever ApplyImmediately says.
         if apply_immediately or param_key in _IMMEDIATE_INSTANCE_SETTINGS:
             instance[instance_key] = val
+            pending.pop(instance_key, None)
+        elif param_key == "DBInstanceClass" and val == instance.get(instance_key):
+            # As seen on AWS: asking again for the current class withdraws a
+            # deferred class change instead of queuing a no-op.
+            pending.pop(instance_key, None)
         else:
             pending[instance_key] = val
     # A threshold equal to the allocated storage turns storage autoscaling off.
@@ -5971,8 +6598,33 @@ def _modify_db_instance(p):
             {"VpcSecurityGroupId": sg, "Status": "active"} for sg in vpc_sgs
         ]
 
-    if pending:
-        instance["PendingModifiedValues"] = pending
+    if _p(p, "PromotionTier") and instance.get("DBClusterIdentifier"):
+        cluster = _resolve_cluster_in_request_region(instance["DBClusterIdentifier"])
+        for member in (cluster or {}).get("DBClusterMembers") or []:
+            if member.get("DBInstanceIdentifier") == instance["DBInstanceIdentifier"]:
+                member["PromotionTier"] = instance["PromotionTier"]
+    if _p(p, "OptionGroupName"):
+        instance["OptionGroupMemberships"] = [{"OptionGroupName": _p(p, "OptionGroupName"), "Status": "in-sync"}]
+    # AWS restarts the database on a port change whatever ApplyImmediately says. A
+    # container-backed instance keeps listening where it was started, so only stubs move.
+    if _p(p, "DBPortNumber") and not instance.get("_docker_container_id"):
+        instance["Endpoint"] = {**instance.get("Endpoint", {}), "Port": int(_p(p, "DBPortNumber"))}
+    if _p(p, "DBSubnetGroupName"):
+        if apply_immediately:
+            instance["DBSubnetGroup"] = _subnet_group_record(_p(p, "DBSubnetGroupName"))
+        else:
+            pending["DBSubnetGroupName"] = _p(p, "DBSubnetGroupName")
+    _apply_logs_export_configuration(instance, p)
+    if not instance.get("DBClusterIdentifier"):
+        _set_performance_insights(instance, p)
+
+    instance["PendingModifiedValues"] = pending
+    if new_id:
+        if apply_immediately:
+            instance.get("PendingModifiedValues", {}).pop("DBInstanceIdentifier", None)
+            _rename_db_instance(instance, new_id)
+        else:
+            instance.setdefault("PendingModifiedValues", {})["DBInstanceIdentifier"] = new_id
 
     return _single_instance_response("ModifyDBInstanceResponse", "ModifyDBInstanceResult", instance)
 
@@ -6114,6 +6766,60 @@ def _describe_events(p):
     return _xml(200, "DescribeEventsResponse", f"<DescribeEventsResult><Events>{members}</Events>{next_marker}</DescribeEventsResult>")
 
 
+def _reboot_credentials(instance, cluster):
+    """Credentials the restarted database accepts.
+
+    A cluster member copies the master password when it attaches, but
+    ModifyDBCluster updates only the cluster. Reading the member's copy after a
+    rotation never authenticates, so the reboot never completes. A rotation
+    still pending has not reached the database, which keeps the old password.
+    """
+    user = instance.get("MasterUsername", "root")
+    password = instance.get("_MasterUserPassword", "password")
+    if cluster:
+        user = cluster.get("MasterUsername", user)
+        pending = cluster.get("_pending_master_password_rotation")
+        password = pending["old_password"] if pending else cluster.get("_MasterUserPassword", password)
+    return user, password
+
+
+def _refresh_restarted_container_address(client, container, instance, cluster):
+    """Record the address Docker gave a restarted container.
+
+    Docker can assign a new IP on restart, so every record backed by this
+    container (the instance, a shared cluster container and its other members)
+    moves to the new address. Records are matched by container, not by the old
+    IP: containers restarting together can trade addresses.
+    """
+    ms_network = _get_ministack_network(client)
+    if not ms_network:
+        return
+    container.reload()
+    networks = (getattr(container, "attrs", None) or {}).get("NetworkSettings", {}).get("Networks", {})
+    new_ip = networks.get(ms_network, {}).get("IPAddress", "")
+    old_ip = instance.get("_internal_address")
+    if not new_ip or not old_ip or new_ip == old_ip:
+        return
+    container_id = instance.get("_docker_container_id")
+    records = [i for i in _instances.values()
+               if container_id and i.get("_docker_container_id") == container_id and i.get("_internal_address") == old_ip]
+    if instance not in records:
+        records.append(instance)
+    for record in records:
+        record["_internal_address"] = new_ip
+        endpoint = record.get("Endpoint")
+        if isinstance(endpoint, dict) and endpoint.get("Address") == old_ip:
+            endpoint["Address"] = new_ip
+    if cluster and cluster.get("_shared_internal_address") == old_ip:
+        cluster["_shared_internal_address"] = new_ip
+        endpoint = cluster.get("_shared_endpoint")
+        if isinstance(endpoint, dict) and endpoint.get("Address") == old_ip:
+            endpoint["Address"] = new_ip
+        # Outside alias mode the published cluster endpoints are addresses too.
+        _sync_cluster_endpoints(cluster)
+    logger.info("RDS: %s restarted at %s (was %s)", instance.get("DBInstanceIdentifier"), new_ip, old_ip)
+
+
 def _finish_instance_reboot(instance, cluster):
     db_id = instance["DBInstanceIdentifier"]
 
@@ -6125,10 +6831,12 @@ def _finish_instance_reboot(instance, cluster):
         container_id = instance.get("_docker_container_id")
         if client and container_id:
             container = client.containers.get(container_id)
+            user, password = _reboot_credentials(instance, cluster)
             container.stop(timeout=5)
             if not current():
                 return
             container.start()
+            _refresh_restarted_container_address(client, container, instance, cluster)
 
             def alive():
                 if not current():
@@ -6141,8 +6849,7 @@ def _finish_instance_reboot(instance, cluster):
             port = instance.get("_internal_port") or instance.get("_HostPort") or endpoint.get("Port")
             if not _wait_for_database_ready(
                 host, port, instance.get("Engine", "mysql"),
-                instance.get("MasterUsername", "root"),
-                instance.get("_MasterUserPassword", "password"),
+                user, password,
                 instance.get("DBName"), alive,
             ):
                 raise RuntimeError("database stopped before reboot readiness")
@@ -6157,6 +6864,7 @@ def _finish_instance_reboot(instance, cluster):
         if cluster:
             _end_mysql_global_instance_mutation(cluster)
             _apply_deferred_global_writer_alias(cluster)
+            _refresh_cluster_status(cluster.get("DBClusterIdentifier"))
 
 
 # ---------------------------------------------------------------------------
@@ -6198,6 +6906,7 @@ def _create_read_replica(p):
         "TagList": [],
         "_docker_container_id": None,
     })
+    _apply_instance_request_overrides(replica, p)
     _instances[replica_id] = replica
     source.setdefault("ReadReplicaDBInstanceIdentifiers", []).append(replica_id)
 
@@ -6278,6 +6987,7 @@ def _restore_from_snapshot(p):
         "TagList": [],
         "_docker_container_id": None,
     }
+    _apply_instance_request_overrides(instance, p)
     _instances[db_id] = instance
     return _single_instance_response("RestoreDBInstanceFromDBSnapshotResponse",
                                      "RestoreDBInstanceFromDBSnapshotResult", instance)
@@ -6343,6 +7053,25 @@ def _serverlessv2_from_params(p):
     return out or None
 
 
+def _apply_cluster_request_fields(cluster, p):
+    for param, kind in (("Iops", int), ("AutoMinorVersionUpgrade", bool), ("MonitoringInterval", int),
+                        ("MonitoringRoleArn", str), ("BacktrackWindow", int)):
+        if _p(p, param):
+            cluster[param] = _p(p, param) == "true" if kind is bool else kind(_p(p, param))
+    if _p(p, "EnableLocalWriteForwarding"):
+        cluster["LocalWriteForwardingStatus"] = (
+            "enabled" if _p(p, "EnableLocalWriteForwarding") == "true" else "disabled")
+
+
+def _cluster_backup_retention_error(value):
+    if value and not (value.isdigit() and 1 <= int(value) <= 35):
+        return _invalid_parameter_value(
+            f"Invalid backup retention period: {_esc(value)}. "
+            "Retention period must be between 1 and 35."
+        )
+    return None
+
+
 def _create_db_cluster(p):
     with _shared_container_lock:
         return _create_db_cluster_impl(p)
@@ -6381,6 +7110,16 @@ def _create_db_cluster_impl(p):
             and explicit_cpg not in _db_cluster_param_groups):
         return _error("DBClusterParameterGroupNotFound",
                       f"DBClusterParameterGroup {explicit_cpg} not found.", 404)
+
+    explicit_subnet_group = _p(p, "DBSubnetGroupName")
+    if (explicit_subnet_group and explicit_subnet_group != "default"
+            and explicit_subnet_group not in _subnet_groups):
+        return _error("DBSubnetGroupNotFoundFault",
+                      f"DB subnet group '{explicit_subnet_group}' does not exist.", 404)
+
+    retention_error = _cluster_backup_retention_error(_p(p, "BackupRetentionPeriod"))
+    if retention_error:
+        return retention_error
 
     engine = _p(p, "Engine") or "aurora-postgresql"
     if global_cluster:
@@ -6544,7 +7283,10 @@ def _create_db_cluster_impl(p):
                                     or f"default.{_aurora_cluster_family(engine, engine_version) or engine}"),
         "BackupRetentionPeriod": int(_p(p, "BackupRetentionPeriod") or "1"),
         "PreferredBackupWindow": _p(p, "PreferredBackupWindow") or "03:00-04:00",
-        "PreferredMaintenanceWindow": _p(p, "PreferredMaintenanceWindow") or "sun:05:00-sun:06:00",
+        # AWS reads the day names back in lower case.
+        "PreferredMaintenanceWindow": (
+            _p(p, "PreferredMaintenanceWindow") or "sun:05:00-sun:06:00"
+        ).lower(),
         "ClusterCreateTime": _format_time(now_ts),
         "EarliestRestorableTime": _format_time(now_ts),
         "LatestRestorableTime": _format_time(now_ts),
@@ -6552,7 +7294,7 @@ def _create_db_cluster_impl(p):
         "KmsKeyId": _p(p, "KmsKeyId") or "",
         "DeletionProtection": _p(p, "DeletionProtection") == "true",
         "IAMDatabaseAuthenticationEnabled": _p(p, "EnableIAMDatabaseAuthentication") == "true",
-        "EnabledCloudwatchLogsExports": [],
+        "EnabledCloudwatchLogsExports": _parse_member_list(p, "EnableCloudwatchLogsExports"),
         "HttpEndpointEnabled": _p(p, "EnableHttpEndpoint") == "true",
         "CopyTagsToSnapshot": _p(p, "CopyTagsToSnapshot") == "true",
         "CrossAccountClone": False,
@@ -6578,6 +7320,9 @@ def _create_db_cluster_impl(p):
     if _set_performance_insights(cluster, p):
         cluster["_PerformanceInsightsManaged"] = True
         cluster["DatabaseInsightsMode"] = "standard"
+    if _p(p, "StorageType") or engine.startswith("aurora"):
+        cluster["StorageType"] = _p(p, "StorageType") or "aurora"
+    _apply_cluster_request_fields(cluster, p)
     _prepare_mysql_gtid_history(cluster)
     if (RDS_PUBLIC_ENDPOINT and _get_docker()
             and _docker_image_for_engine(engine, engine_version, master_user, master_pass, "mydb")[0]):
@@ -6600,8 +7345,12 @@ def _create_db_cluster_impl(p):
         _tags[arn] = req_tags
         cluster["TagList"] = req_tags
 
+    # AWS answers CreateDBCluster with Status "creating". The stored cluster
+    # stays "available" (its status comes from its members), so only the
+    # create response reports "creating".
+    created = {**cluster, "Status": "creating"}
     return _xml(200, "CreateDBClusterResponse",
-        f"<CreateDBClusterResult><DBCluster>{_cluster_xml(cluster)}</DBCluster></CreateDBClusterResult>")
+        f"<CreateDBClusterResult><DBCluster>{_cluster_xml(created)}</DBCluster></CreateDBClusterResult>")
 
 
 def _delete_db_cluster(p):
@@ -6719,8 +7468,11 @@ def _describe_db_clusters(p):
         docdb_members = documentdb.cluster_members_xml(filters)
 
     members = "".join(f"<DBCluster>{_cluster_xml(_cluster_view(c, True))}</DBCluster>" for c in clusters) + docdb_members
+    members, marker_xml, page_error = _records_page(p, members, "DBCluster")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBClustersResponse",
-        f"<DescribeDBClustersResult><DBClusters>{members}</DBClusters></DescribeDBClustersResult>")
+        f"<DescribeDBClustersResult><DBClusters>{members}</DBClusters>{marker_xml}</DescribeDBClustersResult>")
 
 
 def _generate_master_user_password():
@@ -6918,6 +7670,13 @@ def _modify_db_cluster_impl(p):
         # AWS Aurora user guide, in-place upgrade tutorial.
         return _error("InvalidParameterCombination",
                       "The AllowMajorVersionUpgrade flag must be present when upgrading to a new major version.", 400)
+    requested_scaling = _serverlessv2_from_params(p)
+    if requested_scaling:
+        scaling = {**(cluster.get("ServerlessV2ScalingConfiguration") or {}), **requested_scaling}
+        if scaling.get("MinCapacity", 0) > scaling.get("MaxCapacity", math.inf):
+            return _invalid_parameter_value(
+                "Serverless v2 minimum capacity must be less than or equal to maximum capacity"
+            )
     if _p(p, "MasterUserPassword"):
         if cluster.get("MasterUserSecret"):
             return _error(
@@ -7004,6 +7763,14 @@ def _modify_db_cluster_impl(p):
     if _p(p, "DBClusterParameterGroupName"):
         cluster["DBClusterParameterGroup"] = _p(p, "DBClusterParameterGroupName")
         _cluster_param_group(cluster["DBClusterParameterGroup"])
+    if _p(p, "StorageType"):
+        cluster["StorageType"] = _p(p, "StorageType")
+    if _p(p, "NetworkType"):
+        cluster["NetworkType"] = _p(p, "NetworkType")
+    if _p(p, "EngineLifecycleSupport"):
+        cluster["EngineLifecycleSupport"] = _p(p, "EngineLifecycleSupport")
+    _apply_cluster_request_fields(cluster, p)
+    _apply_logs_export_configuration(cluster, p)
 
     vpc_sgs = _parse_member_list(p, "VpcSecurityGroupIds")
     if vpc_sgs:
@@ -7126,8 +7893,11 @@ def _describe_db_snapshots(p):
             snaps = [s for s in snaps if s["SnapshotType"] == snap_type]
 
     members = "".join(f"<DBSnapshot>{_snapshot_xml(s)}</DBSnapshot>" for s in snaps)
+    members, marker_xml, page_error = _records_page(p, members, "DBSnapshot")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBSnapshotsResponse",
-        f"<DescribeDBSnapshotsResult><DBSnapshots>{members}</DBSnapshots></DescribeDBSnapshotsResult>")
+        f"<DescribeDBSnapshotsResult><DBSnapshots>{members}</DBSnapshots>{marker_xml}</DescribeDBSnapshotsResult>")
 
 
 # ---------------------------------------------------------------------------
@@ -7217,8 +7987,11 @@ def _describe_subnet_groups(p):
     members = "".join(
         f"<DBSubnetGroup>{_subnet_group_xml(g)}</DBSubnetGroup>" for g in groups
     )
+    members, marker_xml, page_error = _records_page(p, members, "DBSubnetGroup")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBSubnetGroupsResponse",
-        f"<DescribeDBSubnetGroupsResult><DBSubnetGroups>{members}</DBSubnetGroups></DescribeDBSubnetGroupsResult>")
+        f"<DescribeDBSubnetGroupsResult><DBSubnetGroups>{members}</DBSubnetGroups>{marker_xml}</DescribeDBSubnetGroupsResult>")
 
 
 # ---------------------------------------------------------------------------
@@ -7281,21 +8054,32 @@ def _describe_param_groups(p):
         <Description>{_esc(g['Description'])}</Description>
         <DBParameterGroupArn>{g.get('DBParameterGroupArn','')}</DBParameterGroupArn>
     </DBParameterGroup>""" for g in groups)
+    members, marker_xml, page_error = _records_page(p, members, "DBParameterGroup")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBParameterGroupsResponse",
-        f"<DescribeDBParameterGroupsResult><DBParameterGroups>{members}</DBParameterGroups></DescribeDBParameterGroupsResult>")
+        f"<DescribeDBParameterGroupsResult><DBParameterGroups>{members}</DBParameterGroups>{marker_xml}</DescribeDBParameterGroupsResult>")
 
 
 def _describe_db_parameters(p):
     name = _p(p, "DBParameterGroupName")
     pg = _param_groups.get(name)
+    if not pg and _is_default_cluster_param_group(name):
+        pg = {
+            "DBParameterGroupName": name,
+            "DBParameterGroupFamily": name[len("default."):],
+            "Parameters": {},
+        }
     if not pg:
         return _error("DBParameterGroupNotFound", f"Parameter group {name} not found.", 404)
 
     source_filter = _p(p, "Source")  # "user", "engine-default", or None (all)
     params_xml = _parameter_group_parameters_xml(pg, source_filter)
-
+    params_xml, marker_xml, page_error = _records_page(p, params_xml, "Parameter")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBParametersResponse",
-        f"<DescribeDBParametersResult><Parameters>{params_xml}</Parameters></DescribeDBParametersResult>")
+        f"<DescribeDBParametersResult><Parameters>{params_xml}</Parameters>{marker_xml}</DescribeDBParametersResult>")
 
 
 # ---------------------------------------------------------------------------
@@ -7507,8 +8291,11 @@ def _describe_db_cluster_param_groups(p):
         <Description>{_esc(g['Description'])}</Description>
         <DBClusterParameterGroupArn>{g.get('DBClusterParameterGroupArn','')}</DBClusterParameterGroupArn>
     </DBClusterParameterGroup>""" for g in groups)
+    members, marker_xml, page_error = _records_page(p, members, "DBClusterParameterGroup")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBClusterParameterGroupsResponse",
-        f"<DescribeDBClusterParameterGroupsResult><DBClusterParameterGroups>{members}</DBClusterParameterGroups></DescribeDBClusterParameterGroupsResult>")
+        f"<DescribeDBClusterParameterGroupsResult><DBClusterParameterGroups>{members}</DBClusterParameterGroups>{marker_xml}</DescribeDBClusterParameterGroupsResult>")
 
 
 def _delete_db_cluster_param_group(p):
@@ -7530,8 +8317,11 @@ def _describe_db_cluster_parameters(p):
         return _error("DBParameterGroupNotFound",
             f"DB cluster parameter group {name} not found.", 404)
     members = _parameter_group_parameters_xml(pg, source_filter)
+    members, marker_xml, page_error = _records_page(p, members, "Parameter")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBClusterParametersResponse",
-        f"<DescribeDBClusterParametersResult><Parameters>{members}</Parameters></DescribeDBClusterParametersResult>")
+        f"<DescribeDBClusterParametersResult><Parameters>{members}</Parameters>{marker_xml}</DescribeDBClusterParametersResult>")
 
 
 def _modify_db_cluster_param_group(p):
@@ -7682,8 +8472,11 @@ def _describe_db_cluster_snapshots(p):
 
     members = "".join(
         f"<DBClusterSnapshot>{_cluster_snapshot_xml(s)}</DBClusterSnapshot>" for s in snaps)
+    members, marker_xml, page_error = _records_page(p, members, "DBClusterSnapshot")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBClusterSnapshotsResponse",
-        f"<DescribeDBClusterSnapshotsResult><DBClusterSnapshots>{members}</DBClusterSnapshots></DescribeDBClusterSnapshotsResult>")
+        f"<DescribeDBClusterSnapshotsResult><DBClusterSnapshots>{members}</DBClusterSnapshots>{marker_xml}</DescribeDBClusterSnapshotsResult>")
 
 
 def _describe_db_cluster_snapshot_attributes(p):
@@ -7970,7 +8763,9 @@ def _start_db_cluster(p):
             ready_host, ready_port, engine, readiness_user,
             readiness_pass, readiness_db, _container_alive,
         )
-        if database_ready and _is_mysql_engine(engine):
+        if database_ready and _is_postgres_engine(engine):
+            _ensure_pg_iam_auth(container_id, engine, cluster_id)
+        elif database_ready and _is_mysql_engine(engine):
             _ensure_mysql_compatibility(
                 container_id,
                 ready_host,
@@ -8492,8 +9287,11 @@ def _describe_option_groups(p):
 
     members = "".join(
         f"<OptionGroup>{_option_group_xml(g)}</OptionGroup>" for g in groups)
+    members, marker_xml, page_error = _records_page(p, members, "OptionGroup")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeOptionGroupsResponse",
-        f"<DescribeOptionGroupsResult><OptionGroupsList>{members}</OptionGroupsList></DescribeOptionGroupsResult>")
+        f"<DescribeOptionGroupsResult><OptionGroupsList>{members}</OptionGroupsList>{marker_xml}</DescribeOptionGroupsResult>")
 
 
 def _describe_option_group_options(p):
@@ -8534,7 +9332,12 @@ def _tag_resource_scope_error(arn):
     return None
 
 
-def _add_tags(p):
+def _add_tags_to_resource(p):
+    return _add_tags(p, allow_reserved=False)
+
+
+def _add_tags(p, allow_reserved=True):
+    """AddTagsToResource. Only an AWS service, such as CloudFormation, can set aws: keys."""
     arn = _p(p, "ResourceName")
     new_tags = _parse_tags(p)
     if not arn:
@@ -8542,6 +9345,8 @@ def _add_tags(p):
     scope_error = _tag_resource_scope_error(arn)
     if scope_error:
         return scope_error
+    if not allow_reserved and any(t["Key"].lower().startswith("aws:") for t in new_tags):
+        return _invalid_parameter_value('Tag keys cannot start with the reserved prefix "aws:".')
 
     existing = _tags.get(arn, [])
     existing_keys = {t["Key"]: i for i, t in enumerate(existing)}
@@ -8737,11 +9542,14 @@ def _describe_global_clusters(p):
             snapshots.append(snapshot)
         gcs = snapshots
 
+    gcs, marker_xml, page_error = _offset_page(p, gcs)
+    if page_error:
+        return page_error
     members_xml = "".join(
         f"<GlobalClusterMember>{_global_cluster_xml(gc)}</GlobalClusterMember>" for gc in gcs
     )
     return _xml(200, "DescribeGlobalClustersResponse",
-        f"<DescribeGlobalClustersResult><GlobalClusters>{members_xml}</GlobalClusters></DescribeGlobalClustersResult>")
+        f"<DescribeGlobalClustersResult><GlobalClusters>{members_xml}</GlobalClusters>{marker_xml}</DescribeGlobalClustersResult>")
 
 
 def _delete_global_cluster(p):
@@ -8775,6 +9583,14 @@ def _remove_from_global_cluster(p):
     invalid_id = _invalid_global_cluster_identifier_error(gc_id)
     if invalid_id:
         return invalid_id
+    parsed_member = _parse_rds_arn(db_cluster_id or "")
+    if parsed_member and parsed_member[1] == "cluster" and len(parsed_member[2]) > 63:
+        return _error("InvalidParameterValue",
+            f"Invalid database cluster identifier:  {db_cluster_id}", 400)
+    # As captured on AWS: a member that is not an ARN is refused before the
+    # global cluster lookup.
+    if db_cluster_id and not parsed_member:
+        return _error("InvalidParameterValue", f"Malformed db cluster arn {db_cluster_id}", 400)
     gc = _resolve_global_cluster(gc_id)
     if not gc:
         return _error("GlobalClusterNotFoundFault",
@@ -8791,6 +9607,11 @@ def _remove_from_global_cluster(p):
             None,
         )
         if not member:
+            if (not cluster and parsed_member and parsed_member[1] == "cluster"
+                    and parsed_member[0].account_id == get_account_id()):
+                return _error("InvalidParameterValue",
+                    f"Cluster {db_cluster_arn} is not found in global cluster "
+                    f"{gc['GlobalClusterIdentifier']}", 400)
             return _error("DBClusterNotFoundFault",
                 f"DBCluster {db_cluster_id} is not a member of global cluster {gc_id}.", 404)
         if member.get("IsWriter") and len(members) > 1:
@@ -9882,12 +10703,13 @@ def _failover_global_cluster(p):
         return _error("GlobalClusterNotFoundFault",
             f"Global cluster {gc_id} not found.", 404)
 
-    both_failover_modes_specified = "AllowDataLoss" in p and "Switchover" in p
     allow_data_loss = str(_p(p, "AllowDataLoss")).lower() == "true"
-    if both_failover_modes_specified:
+    switchover = str(_p(p, "Switchover")).lower() == "true"
+    if allow_data_loss and switchover:
         return _error(
-            "InvalidParameterCombination",
-            "AllowDataLoss and Switchover cannot both be specified.",
+            "InvalidParameterValue",
+            "Parameter combination isn't valid. For a global switchover, specify "
+            "Switchover. For a global failover, specify AllowDataLoss.",
             400,
         )
     if allow_data_loss:
@@ -9914,7 +10736,8 @@ def _enable_http_endpoint(p):
                 f"<ResourceArn>{arn}</ResourceArn>"
                 f"<HttpEndpointEnabled>true</HttpEndpointEnabled>"
                 f"</EnableHttpEndpointResult>")
-    return _error("DBClusterNotFoundFault", f"Cluster with ARN {arn} not found.", 404)
+    # As captured on AWS (2026-05-26).
+    return _error("ResourceNotFoundFault", f"The DB cluster {arn} wasn't found.", 404)
 
 
 def _disable_http_endpoint(p):
@@ -9990,8 +10813,70 @@ def _global_cluster_xml(gc):
 # Engine Versions & Orderable Options
 # ---------------------------------------------------------------------------
 
+_ENGINE_VERSION_CATALOG = {
+    "postgres": POSTGRES_ENGINE_VERSIONS,
+    "mysql": MYSQL_ENGINE_VERSIONS,
+    "mariadb": MARIADB_ENGINE_VERSIONS,
+    "aurora-postgresql": AURORA_POSTGRESQL_ENGINE_VERSIONS,
+    "aurora-mysql": AURORA_MYSQL_ENGINE_VERSIONS,
+}
+
+
+def _engine_version_xml(engine, ver, family):
+    """One DBEngineVersion member, with the attributes AWS reports per engine."""
+    catalogued = engine in _ENGINE_VERSION_CATALOG
+    aurora = engine in ("aurora-mysql", "aurora-postgresql")
+    major_xml = ""
+    log_types = ()
+    ca_identifiers = ()
+    if catalogued:
+        major_xml = f"<MajorEngineVersion>{family[len(engine):]}</MajorEngineVersion>"
+        log_types = (_AURORA_MYSQL_57_LOG_TYPES if family == "aurora-mysql5.7"
+                     else _ENGINE_VERSION_LOG_TYPES[engine])
+        ca_identifiers = (_MYSQL_57_CA_IDENTIFIERS if family == "mysql5.7"
+                          else _ENGINE_VERSION_CA_IDENTIFIERS)
+    aurora_xml = ""
+    if aurora:
+        aurora_xml = _string_list_xml("SupportedEngineModes", ("provisioned",))
+        if family not in _SERVERLESS_V2_UNSUPPORTED_FAMILIES:
+            if ver in _SERVERLESS_V2_MIN_HALF_MAX_128_VERSIONS:
+                min_capacity, max_capacity = 0.5, 128.0
+            elif ver in _SERVERLESS_V2_MAX_384_VERSIONS:
+                min_capacity, max_capacity = 0.0, 384.0
+            else:
+                min_capacity, max_capacity = 0.0, 256.0
+            aurora_xml += (
+                "<ServerlessV2FeaturesSupport>"
+                f"<MinCapacity>{min_capacity}</MinCapacity>"
+                f"<MaxCapacity>{max_capacity}</MaxCapacity>"
+                "</ServerlessV2FeaturesSupport>"
+            )
+    return f"""<DBEngineVersion>
+            <Engine>{engine}</Engine>
+            <EngineVersion>{ver}</EngineVersion>
+            {major_xml}
+            <DBParameterGroupFamily>{family}</DBParameterGroupFamily>
+            <DBEngineDescription>{engine.replace('-', ' ').title()}</DBEngineDescription>
+            <DBEngineVersionDescription>{engine} {ver}</DBEngineVersionDescription>
+            <ValidUpgradeTarget/>
+            {_string_list_xml("ExportableLogTypes", log_types)}
+            {_string_list_xml("SupportedCACertificateIdentifiers", ca_identifiers)}
+            {aurora_xml}
+            <SupportsLogExportsToCloudwatchLogs>{str(catalogued).lower()}</SupportsLogExportsToCloudwatchLogs>
+            <SupportsReadReplica>{str(not aurora).lower()}</SupportsReadReplica>
+            <SupportedFeatureNames/>
+            <Status>available</Status>
+            <SupportsParallelQuery>false</SupportsParallelQuery>
+            <SupportsGlobalDatabases>{str(aurora).lower()}</SupportsGlobalDatabases>
+            <SupportsBabelfish>false</SupportsBabelfish>
+            <SupportsCertificateRotationWithoutRestart>true</SupportsCertificateRotationWithoutRestart>
+        </DBEngineVersion>"""
+
+
 def _describe_engine_versions(p):
     engine = _p(p, "Engine") or "postgres"
+    if engine not in _ENGINE_VERSION_CATALOG and engine not in UNCATALOGUED_RDS_ENGINES:
+        return _invalid_parameter_value(f"Unrecognized engine name: {engine}")
     version_filter = _p(p, "EngineVersion")
     default_only = _p(p, "DefaultOnly") == "true"
     major_version_filter = (
@@ -10002,25 +10887,10 @@ def _describe_engine_versions(p):
     default_version = (
         AURORA_POSTGRESQL_DEFAULT_ENGINE_VERSIONS.get(major_version_filter)
         if major_version_filter
-        else _default_engine_version(engine)
+        else CATALOG_DEFAULT_ENGINE_VERSIONS.get(engine) or _default_engine_version(engine)
     )
-    versions_map = {
-        "postgres": [
-            ("18.3", "18"), ("17.5", "17"), ("16.4", "16"),
-            ("15.3", "15"), ("14.8", "14"), ("13.11", "13"), ("12.15", "12"),
-        ],
-        "mysql": [
-            ("8.0.33", "8.0"), ("8.0.28", "8.0"), ("5.7.43", "5.7"),
-        ],
-        "mariadb": [
-            ("10.6.14", "10.6"), ("10.5.21", "10.5"),
-        ],
-        "aurora-postgresql": AURORA_POSTGRESQL_ENGINE_VERSIONS,
-        "aurora-mysql": AURORA_MYSQL_ENGINE_VERSIONS,
-    }
-    versions = versions_map.get(engine, [("15.3", "15")])
+    versions = _ENGINE_VERSION_CATALOG.get(engine, [("15.3", "15")])
     members = ""
-    supports_global = engine in ("aurora-mysql", "aurora-postgresql")
     for ver, family in versions:
         if major_version_filter:
             if not ver.startswith(major_version_filter + "."):
@@ -10029,25 +10899,12 @@ def _describe_engine_versions(p):
             continue
         if default_only and ver != default_version:
             continue
-        members += f"""<DBEngineVersion>
-            <Engine>{engine}</Engine>
-            <EngineVersion>{ver}</EngineVersion>
-            <DBParameterGroupFamily>{family}</DBParameterGroupFamily>
-            <DBEngineDescription>{engine.replace('-', ' ').title()}</DBEngineDescription>
-            <DBEngineVersionDescription>{engine} {ver}</DBEngineVersionDescription>
-            <ValidUpgradeTarget/>
-            <ExportableLogTypes/>
-            <SupportsLogExportsToCloudwatchLogs>false</SupportsLogExportsToCloudwatchLogs>
-            <SupportsReadReplica>true</SupportsReadReplica>
-            <SupportedFeatureNames/>
-            <Status>available</Status>
-            <SupportsParallelQuery>false</SupportsParallelQuery>
-            <SupportsGlobalDatabases>{str(supports_global).lower()}</SupportsGlobalDatabases>
-            <SupportsBabelfish>false</SupportsBabelfish>
-            <SupportsCertificateRotationWithoutRestart>true</SupportsCertificateRotationWithoutRestart>
-        </DBEngineVersion>"""
+        members += _engine_version_xml(engine, ver, family)
+    members, marker_xml, page_error = _records_page(p, members, "DBEngineVersion")
+    if page_error:
+        return page_error
     return _xml(200, "DescribeDBEngineVersionsResponse",
-        f"<DescribeDBEngineVersionsResult><DBEngineVersions>{members}</DBEngineVersions></DescribeDBEngineVersionsResult>")
+        f"<DescribeDBEngineVersionsResult><DBEngineVersions>{members}</DBEngineVersions>{marker_xml}</DescribeDBEngineVersionsResult>")
 
 
 def _describe_orderable_options(p):
@@ -10097,15 +10954,18 @@ def _describe_orderable_options(p):
             <SupportsClusters>false</SupportsClusters>
             <SupportedActivityStreamModes/>
         </OrderableDBInstanceOption>"""
+    members, marker_xml, page_error = _records_page(p, members, "OrderableDBInstanceOption", 1000)
+    if page_error:
+        return page_error
     return _xml(200, "DescribeOrderableDBInstanceOptionsResponse",
-        f"<DescribeOrderableDBInstanceOptionsResult><OrderableDBInstanceOptions>{members}</OrderableDBInstanceOptions></DescribeOrderableDBInstanceOptionsResult>")
+        f"<DescribeOrderableDBInstanceOptionsResult><OrderableDBInstanceOptions>{members}</OrderableDBInstanceOptions>{marker_xml}</DescribeOrderableDBInstanceOptionsResult>")
 
 
 # ---------------------------------------------------------------------------
 # XML helpers
 # ---------------------------------------------------------------------------
 
-def _instance_xml(i):
+def _instance_xml(i, create_response=False):
     """Render an instance dict to XML fields — no wrapping element."""
     ep = i.get("Endpoint", {})
     subnet = i.get("DBSubnetGroup", {})
@@ -10165,9 +11025,27 @@ def _instance_xml(i):
     if i.get("Iops") is not None:
         iops_xml = f"<Iops>{i['Iops']}</Iops>"
 
+    aurora_member = bool(i.get("DBClusterIdentifier")) and i.get("Engine") == "aurora-mysql"
+    status = i.get("DBInstanceStatus")
+
+    def _member_list_xml(xml, values):
+        return "" if aurora_member and not values else xml
+
+    features = "".join(
+        f"<ProcessorFeature><Name>{_esc(f['Name'])}</Name><Value>{_esc(f['Value'])}</Value></ProcessorFeature>"
+        for f in i.get("ProcessorFeatures") or []
+    )
+    processor_xml = _member_list_xml(f"<ProcessorFeatures>{features}</ProcessorFeatures>", features)
+
+    endpoint_xml = "" if aurora_member and create_response else f"""<Endpoint>
+            <Address>{ep.get('Address','localhost')}</Address>
+            <Port>{ep.get('Port',5432)}</Port>
+            <HostedZoneId>{ep.get('HostedZoneId','Z2R2ITUGPM61AM')}</HostedZoneId>
+        </Endpoint>"""
+
     cert_xml = ""
     cert = i.get("CertificateDetails")
-    if cert:
+    if cert and not (aurora_member and status == "deleting"):
         cert_xml = f"""<CertificateDetails>
             <CAIdentifier>{cert.get('CAIdentifier','')}</CAIdentifier>
             <ValidTill>{cert.get('ValidTill','')}</ValidTill>
@@ -10180,11 +11058,7 @@ def _instance_xml(i):
         <DBInstanceStatus>{i['DBInstanceStatus']}</DBInstanceStatus>
         <MasterUsername>{i['MasterUsername']}</MasterUsername>
         <DBName>{i.get('DBName','')}</DBName>
-        <Endpoint>
-            <Address>{ep.get('Address','localhost')}</Address>
-            <Port>{ep.get('Port',5432)}</Port>
-            <HostedZoneId>{ep.get('HostedZoneId','Z2R2ITUGPM61AM')}</HostedZoneId>
-        </Endpoint>
+        {endpoint_xml}
         <AllocatedStorage>{i['AllocatedStorage']}</AllocatedStorage>
         <InstanceCreateTime>{i.get('InstanceCreateTime','')}</InstanceCreateTime>
         <PreferredBackupWindow>{i.get('PreferredBackupWindow','03:00-04:00')}</PreferredBackupWindow>
@@ -10208,13 +11082,13 @@ def _instance_xml(i):
         <AutoMinorVersionUpgrade>{str(i.get('AutoMinorVersionUpgrade',True)).lower()}</AutoMinorVersionUpgrade>
         <ReadReplicaDBInstanceIdentifiers>{read_replica_xml}</ReadReplicaDBInstanceIdentifiers>
         <ReadReplicaSourceDBInstanceIdentifier>{i.get('ReadReplicaSourceDBInstanceIdentifier','')}</ReadReplicaSourceDBInstanceIdentifier>
-        <ReadReplicaDBClusterIdentifiers/>
+        {_member_list_xml("<ReadReplicaDBClusterIdentifiers/>", i.get("ReadReplicaDBClusterIdentifiers"))}
         <ReplicaMode>{i.get('ReplicaMode','')}</ReplicaMode>
         <LicenseModel>{i.get('LicenseModel','general-public-license')}</LicenseModel>
         {iops_xml}
         <OptionGroupMemberships>{option_xml}</OptionGroupMemberships>
         <PubliclyAccessible>{str(i.get('PubliclyAccessible',False)).lower()}</PubliclyAccessible>
-        <StatusInfos/>
+        {_member_list_xml("<StatusInfos/>", i.get("StatusInfos"))}
         <StorageType>{i.get('StorageType','gp2')}</StorageType>
         <DbInstancePort>{i.get('DbInstancePort',0)}</DbInstancePort>
         <DBClusterIdentifier>{i.get('DBClusterIdentifier','')}</DBClusterIdentifier>
@@ -10233,8 +11107,8 @@ def _instance_xml(i):
         <PerformanceInsightsEnabled>{str(i.get('PerformanceInsightsEnabled',False)).lower()}</PerformanceInsightsEnabled>
         {_performance_insights_details_xml(i)}
         {_database_insights_mode_xml(i)}
-        <EnabledCloudwatchLogsExports/>
-        <ProcessorFeatures/>
+        {_logs_exports_xml(i, always=not aurora_member)}
+        {processor_xml}
         <DeletionProtection>{str(i.get('DeletionProtection',False)).lower()}</DeletionProtection>
         <AssociatedRoles/>
         {f"<MaxAllocatedStorage>{i['MaxAllocatedStorage']}</MaxAllocatedStorage>" if i.get('MaxAllocatedStorage') else ""}
@@ -10244,7 +11118,16 @@ def _instance_xml(i):
         <BackupTarget>{i.get('BackupTarget','region')}</BackupTarget>
         <NetworkType>{i.get('NetworkType','IPV4')}</NetworkType>
         <StorageThroughput>{i.get('StorageThroughput',0)}</StorageThroughput>
+        {f"<DedicatedLogVolume>{str(i['DedicatedLogVolume']).lower()}</DedicatedLogVolume>" if 'DedicatedLogVolume' in i else ""}
+        {f"<EngineLifecycleSupport>{i['EngineLifecycleSupport']}</EngineLifecycleSupport>" if i.get('EngineLifecycleSupport') else ""}
         <IsStorageConfigUpgradeAvailable>{str(i.get('IsStorageConfigUpgradeAvailable',False)).lower()}</IsStorageConfigUpgradeAvailable>"""
+
+
+def _logs_exports_xml(resource, always=False):
+    logs = resource.get("EnabledCloudwatchLogsExports") or []
+    if not logs and not always:
+        return ""
+    return f"<EnabledCloudwatchLogsExports>{''.join(f'<member>{_esc(t)}</member>' for t in logs)}</EnabledCloudwatchLogsExports>"
 
 
 def _serverlessv2_xml(c):
@@ -10273,6 +11156,16 @@ def _performance_insights_details_xml(resource):
         f"<PerformanceInsightsRetentionPeriod>{resource.get('PerformanceInsightsRetentionPeriod', 7)}</PerformanceInsightsRetentionPeriod>"
         f"<PerformanceInsightsKMSKeyId>{_esc(resource.get('PerformanceInsightsKMSKeyId', ''))}</PerformanceInsightsKMSKeyId>"
     )
+
+
+def _aurora_cluster_empty_lists_xml(c):
+    if c.get("Engine") != "aurora-mysql":
+        return ""
+    replicas = "".join(
+        f"<ReadReplicaIdentifier>{_esc(r)}</ReadReplicaIdentifier>"
+        for r in c.get("ReadReplicaIdentifiers") or []
+    )
+    return f"<ReadReplicaIdentifiers>{replicas}</ReadReplicaIdentifiers><DomainMemberships/>"
 
 
 def _cluster_xml(c):
@@ -10376,10 +11269,19 @@ def _cluster_xml(c):
         <DbClusterResourceId>{c.get('DbClusterResourceId','')}</DbClusterResourceId>
         <HostedZoneId>{c.get('HostedZoneId','Z2R2ITUGPM61AM')}</HostedZoneId>
         <AssociatedRoles/>
+        {_aurora_cluster_empty_lists_xml(c)}
         <TagList>{tag_xml}</TagList>
         <AllocatedStorage>{c.get('AllocatedStorage',1)}</AllocatedStorage>
         <ActivityStreamStatus>{c.get('ActivityStreamStatus','stopped')}</ActivityStreamStatus>
         <NetworkType>{c.get('NetworkType','IPV4')}</NetworkType>
+        {f"<StorageType>{c['StorageType']}</StorageType>" if c.get('StorageType') else ""}
+        {f"<Iops>{c['Iops']}</Iops>" if c.get('Iops') is not None else ""}
+        {f"<AutoMinorVersionUpgrade>{str(c['AutoMinorVersionUpgrade']).lower()}</AutoMinorVersionUpgrade>" if 'AutoMinorVersionUpgrade' in c else ""}
+        {f"<MonitoringInterval>{c['MonitoringInterval']}</MonitoringInterval>" if 'MonitoringInterval' in c else ""}
+        {f"<MonitoringRoleArn>{c['MonitoringRoleArn']}</MonitoringRoleArn>" if c.get('MonitoringRoleArn') else ""}
+        {f"<BacktrackWindow>{c['BacktrackWindow']}</BacktrackWindow>" if 'BacktrackWindow' in c else ""}
+        {f"<LocalWriteForwardingStatus>{c['LocalWriteForwardingStatus']}</LocalWriteForwardingStatus>" if c.get('LocalWriteForwardingStatus') else ""}
+        {_logs_exports_xml(c)}
         {global_cluster_xml}
         {global_write_forwarding_xml}
         {master_user_secret_xml}
@@ -10403,12 +11305,9 @@ def _snapshot_xml(s):
         <VpcId>{s.get('VpcId','vpc-00000000')}</VpcId>
         <Port>{s.get('Port',5432)}</Port>
         <MasterUsername>{s.get('MasterUsername','admin')}</MasterUsername>
-        <DBName>{s.get('DBName','')}</DBName>
         <SnapshotType>{s.get('SnapshotType','manual')}</SnapshotType>
         <LicenseModel>{s.get('LicenseModel','general-public-license')}</LicenseModel>
         <StorageType>{s.get('StorageType','gp2')}</StorageType>
-        <DBInstanceClass>{s.get('DBInstanceClass','db.t3.micro')}</DBInstanceClass>
-        <StorageEncrypted>{str(s.get('StorageEncrypted',False)).lower()}</StorageEncrypted>
         <KmsKeyId>{s.get('KmsKeyId','')}</KmsKeyId>
         <Encrypted>{str(s.get('Encrypted',False)).lower()}</Encrypted>
         <IAMDatabaseAuthenticationEnabled>{str(s.get('IAMDatabaseAuthenticationEnabled',False)).lower()}</IAMDatabaseAuthenticationEnabled>
@@ -10483,9 +11382,9 @@ def _option_group_xml(og):
         <OptionGroupArn>{og.get('OptionGroupArn','')}</OptionGroupArn>"""
 
 
-def _single_instance_response(root_tag, result_tag, instance):
+def _single_instance_response(root_tag, result_tag, instance, create_response=False):
     return _xml(200, root_tag,
-        f"<{result_tag}><DBInstance>{_instance_xml(instance)}</DBInstance></{result_tag}>")
+        f"<{result_tag}><DBInstance>{_instance_xml(instance, create_response)}</DBInstance></{result_tag}>")
 
 
 # ---------------------------------------------------------------------------
@@ -10972,7 +11871,7 @@ def _db_proxy_enum_error(params, label, allowed):
     return None
 
 
-def _db_proxy_int_error(params, label, minimum, maximum):
+def _db_proxy_int_error(params, label, minimum, maximum, range_end="."):
     """Return (value, error). value is None when the parameter is absent."""
     raw = _p(params, label)
     if not raw:
@@ -10986,7 +11885,7 @@ def _db_proxy_int_error(params, label, minimum, maximum):
     if value < minimum or value > maximum:
         return None, _invalid_parameter_value(
             f"Invalid value {value} for {label}. "
-            f"Must be between {minimum} and {maximum}."
+            f"Must be between {minimum} and {maximum}{range_end}"
         )
     return value, None
 
@@ -11055,6 +11954,32 @@ def _db_proxy_page(params, records, key_fn, label):
 
 def _marker_xml(next_marker):
     return f"<Marker>{_esc(next_marker)}</Marker>" if next_marker else ""
+
+
+def _offset_page(params, items, maximum=100):
+    """Apply MaxRecords / Marker to a list. Returns ``(page, marker_xml, error)``."""
+    # As captured on AWS (DescribeDBEngineVersions): this message has no final period.
+    max_records, error = _db_proxy_int_error(
+        params, "MaxRecords", _DB_PROXY_MIN_MAX_RECORDS, maximum, range_end="",
+    )
+    if error:
+        return None, None, error
+    limit = max_records or _DB_PROXY_DEFAULT_MAX_RECORDS
+    try:
+        start = max(int(base64.urlsafe_b64decode(_p(params, "Marker").encode()).decode()), 0)
+    except (ValueError, UnicodeDecodeError):
+        start = 0
+    end = start + limit
+    marker = base64.urlsafe_b64encode(str(end).encode()).decode() if end < len(items) else None
+    return items[start:end], _marker_xml(marker), None
+
+
+def _records_page(params, members_xml, tag, maximum=100):
+    """`_offset_page` over rendered, non-nested ``<tag>`` members."""
+    close = f"</{tag}>"
+    members = [m + close for m in members_xml.split(close)[:-1]]
+    page, marker_xml, error = _offset_page(params, members, maximum)
+    return ("".join(page) if page is not None else None), marker_xml, error
 
 
 def _parse_user_auth_configs(params, prefix="Auth"):
@@ -12114,7 +13039,7 @@ _ACTION_MAP = {
     "DescribeOptionGroups": _describe_option_groups,
     "DescribeOptionGroupOptions": _describe_option_group_options,
     "ListTagsForResource": _list_tags,
-    "AddTagsToResource": _add_tags,
+    "AddTagsToResource": _add_tags_to_resource,
     "RemoveTagsFromResource": _remove_tags,
     "DescribeDBEngineVersions": _describe_engine_versions,
     "DescribeOrderableDBInstanceOptions": _describe_orderable_options,

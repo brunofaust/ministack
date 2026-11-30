@@ -32,6 +32,9 @@ logger = logging.getLogger("lambda_runtime")
 # by its x-amz-request-route header instead. A function's own value wins.
 HOST_PREFIX_ENV = "AWS_DISABLE_HOST_PREFIX_INJECTION"
 
+# Env var with the descriptor for the bootstrap's replies, so stdout and stderr stay the log.
+RESPONSE_FD_ENV = "_MINISTACK_RESPONSE_FD"
+
 _RESERVED_RUNTIME_ENV_VARS = {
     "AWS_REGION",
     "AWS_DEFAULT_REGION",
@@ -46,6 +49,7 @@ _RESERVED_RUNTIME_ENV_VARS = {
     "_LAMBDA_TIMEOUT",
     "LAMBDA_TASK_ROOT",
     "AWS_EXECUTION_ENV",
+    RESPONSE_FD_ENV,
 }
 
 
@@ -82,6 +86,20 @@ def _account_region_from_function_config(config: dict) -> tuple[str, str]:
     if not arn:
         raise ArnParseError("arn: missing lambda function arn")
     return _lambda_function_account_region_from_arn(arn)
+
+
+# Host variables a process needs to start and find temp space; nothing else of the host's environment
+# reaches a function, which on AWS sees only the runtime's own variables.
+_HOST_PROCESS_ENV = ("PATH", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT")
+
+
+def host_process_env() -> dict[str, str]:
+    """The base environment of a local function process: LANG and TZ as on AWS (capture), plus _HOST_PROCESS_ENV."""
+    env = {k: os.environ[k] for k in _HOST_PROCESS_ENV if k in os.environ}
+    env["LANG"] = "en_US.UTF-8"
+    if os.name != "nt":
+        env["TZ"] = ":UTC"
+    return env
 
 
 def execution_credentials(config: dict) -> dict[str, str]:
@@ -170,6 +188,7 @@ def _sub_runtime_tokens(script: str) -> str:
     """Substitute the per-invocation carrier names into a bootstrap script."""
     return (
         script.replace("__DEPTH_ENV__", INVOKE_DEPTH_ENV)
+        .replace("__RESPONSE_FD_ENV__", RESPONSE_FD_ENV)
         .replace("__DEPTH_HEADER__", INVOKE_DEPTH_HEADER)
         .replace("__DURABLE_ENV_VARS__", json.dumps(list(DURABLE_ENV_VARS)))
     )
@@ -214,8 +233,9 @@ _PYTHON_WORKER_SCRIPT = INVOKE_DEPTH_BOOTSTRAP + _sub_runtime_tokens('''
 import sys, json, importlib, traceback, os, time
 
 def run():
-    # Redirect print() to stderr so stdout stays clean for JSON-line protocol
-    _real_stdout = sys.stdout
+    _resp_fd = int(os.environ.pop("__RESPONSE_FD_ENV__"))
+    os.set_inheritable(_resp_fd, False)
+    _real_stdout = os.fdopen(_resp_fd, "w", encoding="utf-8")
     sys.stdout = sys.stderr
 
     init = json.loads(sys.stdin.readline())
@@ -243,9 +263,26 @@ def run():
     # After sys.path is complete (so a function that bundles its own botocore
     # gets that one) and before the handler module builds any client.
     _ms_install_invoke_depth()
+    # The handler's module as the function names it, for the messages awslambdaric words with it.
+    _ms_modname = init.get("handler_module") or module_name
+
+    class _MsFault(Exception):
+        def __init__(self, etype, msg, trace=None):
+            super().__init__(msg)
+            self.etype, self.msg, self.trace = etype, msg, trace or []
+
     try:
-        mod = importlib.import_module(module_name)
-        handler_fn = getattr(mod, handler_name)
+        try:
+            mod = importlib.import_module(module_name)
+        except ImportError as e:
+            raise _MsFault("Runtime.ImportModuleError", "Unable to import module '%s': %s" % (_ms_modname, e))
+        except SyntaxError as e:
+            raise _MsFault("Runtime.UserCodeSyntaxError", "Syntax error in module '%s': %s" % (_ms_modname, e),
+                           ['  File "%s" Line %s\\n    %s' % (e.filename, e.lineno, e.text)])
+        try:
+            handler_fn = getattr(mod, handler_name)
+        except AttributeError:
+            raise _MsFault("Runtime.HandlerNotFound", "Handler '%s' missing on module '%s'" % (handler_name, _ms_modname))
         if init.get("snapstart"):
             # SnapStart runtime hooks (snapshot-restore-py, bundled in AWS's
             # python3.12+ runtimes). Each environment of a published SnapStart
@@ -268,7 +305,13 @@ def run():
         _real_stdout.write(json.dumps({"status": "ready", "cold": True}) + "\\n")
         _real_stdout.flush()
     except Exception as e:
-        _real_stdout.write(json.dumps({"status": "error", "error": str(e)}) + "\\n")
+        if isinstance(e, _MsFault):
+            _ms_payload = {"errorMessage": e.msg, "errorType": e.etype, "requestId": "", "stackTrace": e.trace}
+        else:
+            _ms_payload = {"errorMessage": str(e), "errorType": type(e).__name__, "requestId": "",
+                           "stackTrace": traceback.format_list(traceback.extract_tb(e.__traceback__)[1:])}
+        _real_stdout.write(json.dumps({"status": "error", "error": _ms_payload["errorMessage"],
+                                       "errorType": _ms_payload["errorType"], "payload": _ms_payload}) + "\\n")
         _real_stdout.flush()
         return
 
@@ -322,21 +365,58 @@ def run():
             "client_context": None,
             "get_remaining_time_in_millis": lambda self: max(0, int((_deadline - time.time()) * 1000)),
         })()
+        _ms_rid = _ms_ctx.get("request_id", "")
         try:
             result = handler_fn(event, context)
-            _real_stdout.write(json.dumps({"status": "ok", "result": result}) + "\\n")
         except Exception as e:
-            _real_stdout.write(json.dumps({"status": "error", "error": str(e), "trace": traceback.format_exc()}) + "\\n")
+            # As awslambdaric reports it: the exception's own type, and the frames below the runtime's.
+            _ms_payload = {"errorMessage": str(e), "errorType": type(e).__name__, "requestId": _ms_rid,
+                           "stackTrace": traceback.format_list(traceback.extract_tb(e.__traceback__)[1:])}
+            _real_stdout.write(json.dumps({"status": "error", "error": str(e), "trace": traceback.format_exc(),
+                                           "payload": _ms_payload}) + "\\n")
+        else:
+            try:
+                _real_stdout.write(json.dumps({"status": "ok", "result": result}) + "\\n")
+            except Exception as e:
+                _ms_payload = {"errorMessage": "Unable to marshal response: %s" % e, "errorType": "Runtime.MarshalError",
+                               "requestId": _ms_rid, "stackTrace": []}
+                _real_stdout.write(json.dumps({"status": "error", "error": _ms_payload["errorMessage"],
+                                               "payload": _ms_payload}) + "\\n")
         _real_stdout.flush()
 
 run()
 ''')
 
+# MiniStack's own endpoint for Node workers is http(s)://localhost:<port>, so
+# the host an SDK v3 operation builds with a prefix (ServiceDiscovery "data-",
+# Step Functions "sync-", the KeyValueStore "<account>.") is a valid URL. The
+# hook sends localhost, any name under localhost and <label>-localhost to 127.0.0.1
+# (the gateway may listen on IPv4 only) and checks the gateway certificate
+# against localhost. It runs only when MiniStack set AWS_ENDPOINT_URL.
+GATEWAY_LOOPBACK_ENV = "_MINISTACK_GATEWAY_LOOPBACK"
+NODE_GATEWAY_LOOPBACK_BOOTSTRAP = r"""
+(function _msGatewayLoopback() {
+  if (process.env.%s !== "1") return;
+  const dns = require("dns");
+  const tls = require("tls");
+  const gateway = /^(?:[a-z0-9-]+\.)*(?:[a-z0-9-]+-)?localhost$/i;
+  const lookup = dns.lookup;
+  dns.lookup = function (hostname, options, callback) {
+    if (typeof hostname === "string" && gateway.test(hostname)) hostname = "127.0.0.1";
+    return lookup.call(this, hostname, options, callback);
+  };
+  const checkServerIdentity = tls.checkServerIdentity;
+  tls.checkServerIdentity = function (hostname, cert) {
+    return checkServerIdentity.call(this, gateway.test(hostname) ? "localhost" : hostname, cert);
+  };
+}());
+""" % GATEWAY_LOOPBACK_ENV
+
 # ---------------------------------------------------------------------------
 # Node.js worker script (runs inside a persistent subprocess)
 # ---------------------------------------------------------------------------
 
-_NODEJS_WORKER_SCRIPT = _sub_runtime_tokens(r'''
+_NODEJS_WORKER_SCRIPT = NODE_GATEWAY_LOOPBACK_BOOTSTRAP + _sub_runtime_tokens(r'''
 const readline = require("readline");
 const path = require("path");
 const http = require("http");
@@ -344,9 +424,12 @@ const https = require("https");
 const url = require("url");
 const Module = require("module");
 
-// Redirect stdout to stderr so stdout stays clean for JSON-line protocol
 const fs = require("fs");
-const _realStdoutWrite = process.stdout.write.bind(process.stdout);
+// Reopened, because Node opens with close-on-exec: a child process must not hold the reply pipe open.
+const _responseFd = fs.openSync(`/dev/fd/${process.env.__RESPONSE_FD_ENV__}`, "w");
+fs.closeSync(Number(process.env.__RESPONSE_FD_ENV__));
+delete process.env.__RESPONSE_FD_ENV__;
+const _realStdoutWrite = (text) => fs.writeFileSync(_responseFd, text);
 const _stderrWrite = process.stderr.write.bind(process.stderr);
 process.stdout.write = function(chunk, encoding, callback) {
   return _stderrWrite(chunk, encoding, callback);
@@ -448,21 +531,68 @@ fs.write = function(fd, ...args) {
     });
   }
 
+  // GET /2017-03-31/tags/{Resource}
+  function _lambdaListTags(params) {
+    const ep = new URL(process.env.AWS_ENDPOINT_URL || "http://127.0.0.1:4566");
+    const resourceArn = params.Resource || "";
+    const requestPath = "/2017-03-31/tags/" + encodeURIComponent(resourceArn);
+    return new Promise((resolve, reject) => {
+      const req = (ep.protocol === "https:" ? https : http).request(
+        {
+          hostname: ep.hostname,
+          port: parseInt(ep.port || "4566", 10),
+          method: "GET",
+          path: requestPath,
+          headers: _signedHeaders("lambda", "GET", ep, requestPath, "", {}),
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString();
+            let parsed;
+            try { parsed = text ? JSON.parse(text) : {}; } catch (_) { parsed = {}; }
+            if (res.statusCode >= 400) {
+              const type = parsed.__type || parsed.Code || "ResourceNotFoundException";
+              const code = String(type).split("#").pop();
+              const err = new Error(parsed.Message || parsed.message || text || "Lambda ListTags error");
+              err.statusCode = res.statusCode;
+              err.code = code;
+              err.name = code;
+              reject(err);
+            } else {
+              resolve({ Tags: parsed.Tags || {} });
+            }
+          });
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
   function _makeLambdaClientModule() {
     class Lambda {
       constructor(_cfg) {}
       invoke(params) { return _lambdaInvoke(params); }
+      listTags(params) { return _lambdaListTags(params); }
+      // Lambda is LambdaClient plus the generated convenience methods, so it also has .send().
+      send(cmd) { return cmd._run(); }
     }
     class LambdaClient {
       constructor(_cfg) {}
       send(cmd) { return cmd._run(); }
+    }
+    class ListTagsCommand {
+      constructor(params) { this._p = params; }
+      _run() { return _lambdaListTags(this._p); }
     }
     class InvokeCommand {
       constructor(params) { this._p = params; }
       _run() { return _lambdaInvoke(this._p); }
     }
     async function waitUntilFunctionActiveV2() { return { state: "SUCCESS" }; }
-    return { Lambda, LambdaClient, InvokeCommand, waitUntilFunctionActiveV2 };
+    return { Lambda, LambdaClient, InvokeCommand, ListTagsCommand, waitUntilFunctionActiveV2 };
   }
 
   // ── OpenSearch stub (REST-JSON, not JSON-RPC) ─────────────────────────
@@ -942,6 +1072,39 @@ function patchAwsSdk() {
 
 let handlerFn = null;
 
+// The error document AWS's Node.js runtime client posts (formatError in src/utils/error.ts).
+function _msFormatError(error) {
+  try {
+    if (error instanceof Error) {
+      return {
+        errorType: error.name?.replaceAll("\x7F", "%7F"),
+        errorMessage: error.message?.replaceAll("\x7F", "%7F"),
+        trace: error.stack?.replaceAll("\x7F", "%7F").split("\n") || [],
+      };
+    }
+    return { errorType: typeof error, errorMessage: String(error), trace: [] };
+  } catch {
+    return {
+      errorType: "handled",
+      errorMessage: "callback called with Error argument, but there was a problem while retrieving one or more of its message, name, and stack",
+      trace: [],
+    };
+  }
+}
+
+function _msRuntimeError(name, message, stack) {
+  const e = new Error(message);
+  e.name = name;
+  e.stack = stack || String(e.stack).replace(/^Error/, name);
+  return e;
+}
+
+function _msFail(error, extra) {
+  const payload = _msFormatError(error);
+  _realStdoutWrite(JSON.stringify(Object.assign(
+    { status: "error", error: payload.errorMessage, payload }, extra || {})) + "\n");
+}
+
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
 let lineNum = 0;
 
@@ -990,29 +1153,35 @@ rl.on("line", async (line) => {
         }
         handlerFn = mod[handlerName] || (mod.default && mod.default[handlerName]) || mod.default;
         if (typeof handlerFn !== "function") {
-          _realStdoutWrite(JSON.stringify({
-            status: "error",
-            error: `Handler ${handlerName} is not a function in ${modPath}`
-          }) + "\n");
+          const full = modPath + "." + handlerName;
+          const err = _msRuntimeError("Runtime.HandlerNotFound", handlerFn === undefined
+            ? `${full} is undefined or not exported` : `${full} is not a function`);
+          _msFail(err, { errorType: err.name });
           return;
         }
         // AWS's Node.js 24+ runtime refuses a callback-based handler at init.
         const major = /^AWS_Lambda_nodejs(\d+)/.exec(process.env.AWS_EXECUTION_ENV || "");
         if (major && Number(major[1]) >= 24 && handlerFn.length >= 3
             && !handlerFn[Symbol.for("aws.lambda.runtime.handler.streaming")]) {
-          _realStdoutWrite(JSON.stringify({
-            status: "error", errorType: "Runtime.CallbackHandlerDeprecated",
-            error: "ERROR: AWS Lambda has removed support for callback-based function handlers starting with "
+          const err = _msRuntimeError("Runtime.CallbackHandlerDeprecated",
+            "ERROR: AWS Lambda has removed support for callback-based function handlers starting with "
               + "Node.js 24. You need to modify this function to use a supported handler signature to use Node.js 24 or "
-              + "later. For more information see https://docs.aws.amazon.com/lambda/latest/dg/nodejs-handler.html."
-          }) + "\n");
+              + "later. For more information see https://docs.aws.amazon.com/lambda/latest/dg/nodejs-handler.html.");
+          _msFail(err, { errorType: err.name });
           return;
         }
         _realStdoutWrite(JSON.stringify({ status: "ready", cold: true }) + "\n");
       } catch (e) {
-        _realStdoutWrite(JSON.stringify({
-          status: "error", error: e.message
-        }) + "\n");
+        // As the runtime client loads the module: a syntax error or a missing CommonJS module is
+        // reported under its Runtime.* name with String(err) as the message; anything else as itself.
+        let err = e;
+        if (e instanceof SyntaxError) {
+          err = _msRuntimeError("Runtime.UserCodeSyntaxError", String(e), e.stack);
+        } else if (e instanceof Error && e.code === "MODULE_NOT_FOUND") {
+          err = _msRuntimeError("Runtime.ImportModuleError", String(e));
+        }
+        const payload = _msFormatError(err);
+        _msFail(err, { errorType: payload.errorType });
       }
       return;
     }
@@ -1074,12 +1243,17 @@ rl.on("line", async (line) => {
         if (settled) return;
         settled = true;
         if (err) {
-          _realStdoutWrite(JSON.stringify({
-            status: "error", error: String(err.message || err), trace: err.stack || ""
-          }) + "\n");
-        } else {
-          _realStdoutWrite(JSON.stringify({ status: "ok", result: res }) + "\n");
+          _msFail(err, { trace: (err && err.stack) || "" });
+          return;
         }
+        let out;
+        try {
+          out = JSON.stringify({ status: "ok", result: res === undefined ? null : res });
+        } catch (_e) {
+          _msFail(_msRuntimeError("Runtime.JSONStringifyError", "Unable to stringify response body"));
+          return;
+        }
+        _realStdoutWrite(out + "\n");
       };
       const callback = (err, res) => settle(err, res);
       context.done = (err, res) => settle(err, res);
@@ -1097,9 +1271,7 @@ rl.on("line", async (line) => {
       // If handler accepts callback (arity >= 3) or returned undefined,
       // we wait for callback/context.done/context.succeed/context.fail
     } catch (e) {
-      _realStdoutWrite(JSON.stringify({
-        status: "error", error: e.message, trace: e.stack
-      }) + "\n");
+      _msFail(e, { trace: (e && e.stack) || "" });
     }
   } catch (e) {
     _realStdoutWrite(JSON.stringify({
@@ -1150,11 +1322,12 @@ class Worker:
         self._start_time = None
         self._stderr_queue: queue.Queue = queue.Queue()
         self._stderr_thread: threading.Thread | None = None
+        self._responses = None
 
     def _read_stderr(self):
-        """Background daemon thread: continuously drain stderr into queue."""
+        """Background daemon thread: continuously drain the log into queue."""
         try:
-            for line in self._proc.stderr:
+            for line in self._proc.stdout:
                 self._stderr_queue.put(line.rstrip("\n"))
         except Exception:
             pass
@@ -1168,7 +1341,7 @@ class Worker:
         runtime = self.config.get("Runtime", "python3.12")
         binary, worker_script = _detect_runtime_binary(runtime)
         if not binary:
-            raise RuntimeError(f"Unsupported runtime: {runtime}")
+            raise LambdaServiceError(f"no local runtime binary for {runtime}")
 
         ext = _worker_script_extension(runtime)
         worker_path = os.path.join(self._tmpdir, f"_worker{ext}")
@@ -1235,6 +1408,16 @@ class Worker:
                             os.symlink(src, dst)
 
         handler = self.config.get("Handler", "index.handler")
+        if "." not in handler:
+            # The runtime client refuses it at init: awslambdaric words the unpack error, the Node.js client says "Bad handler".
+            if runtime.startswith("python"):
+                message = f"Bad handler '{handler}': not enough values to unpack (expected 2, got 1)"
+                payload = {"errorMessage": message, "errorType": "Runtime.MalformedHandlerName",
+                           "requestId": "", "stackTrace": []}
+            else:
+                message = "Bad handler"
+                payload = {"errorType": "Runtime.MalformedHandlerName", "errorMessage": message, "trace": []}
+            raise ProvidedRuntimeError(message, "Runtime.MalformedHandlerName", payload)
         module_name, handler_name = handler.rsplit(".", 1)
         # AWS Python Lambda accepts both dot (``pkg.mod.fn``) and slash
         # (``pkg/mod.fn``) in nested handler paths; ``__import__`` only
@@ -1247,7 +1430,7 @@ class Worker:
             for key, value in self.config.get("Environment", {}).get("Variables", {}).items()
             if key not in _RESERVED_RUNTIME_ENV_VARS
         }
-        spawn_env = {**os.environ, **env_vars}
+        spawn_env = {**host_process_env(), **env_vars}
         # Inject standard Lambda runtime env vars to match the Docker and
         # provided-runtime execution paths in lambda_svc.py.  Real AWS
         # Lambda always injects these; the warm-worker path was missing them.
@@ -1268,12 +1451,17 @@ class Worker:
         # the function nor the host set one.
         port = os.environ.get("GATEWAY_PORT", os.environ.get("EDGE_PORT", "4566"))
         from ministack.core import tls as _tls
+        spawn_env.pop(GATEWAY_LOOPBACK_ENV, None)
         if "AWS_ENDPOINT_URL" not in spawn_env:
+            host = "127.0.0.1"
+            if runtime.startswith("nodejs"):
+                host = "localhost"
+                spawn_env[GATEWAY_LOOPBACK_ENV] = "1"
             if _tls.use_ssl_enabled():
-                spawn_env["AWS_ENDPOINT_URL"] = f"https://127.0.0.1:{port}"
+                spawn_env["AWS_ENDPOINT_URL"] = f"https://{host}:{port}"
                 _tls.trust_gateway_cert(spawn_env)
             else:
-                spawn_env["AWS_ENDPOINT_URL"] = f"http://127.0.0.1:{port}"
+                spawn_env["AWS_ENDPOINT_URL"] = f"http://{host}:{port}"
         if "LOCALSTACK_HOSTNAME" in os.environ:
             spawn_env["LOCALSTACK_HOSTNAME"] = os.environ["LOCALSTACK_HOSTNAME"]
         spawn_env.setdefault(HOST_PREFIX_ENV, "true")
@@ -1309,16 +1497,23 @@ class Worker:
                 else:
                     spawn_env["NODE_PATH"] = os.pathsep.join(node_paths)
 
-        self._proc = subprocess.Popen(
-            [binary, worker_path],
-            cwd=code_dir,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=spawn_env,
-        )
+        resp_r, resp_w = os.pipe()
+        self._responses = open(resp_r, encoding="utf-8")
+        spawn_env[RESPONSE_FD_ENV] = str(resp_w)
+        try:
+            self._proc = subprocess.Popen(
+                [binary, worker_path],
+                cwd=code_dir,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                pass_fds=(resp_w,),
+                text=True,
+                bufsize=1,
+                env=spawn_env,
+            )
+        finally:
+            os.close(resp_w)
 
         self._stderr_queue = queue.Queue()
         self._stderr_thread = threading.Thread(
@@ -1329,6 +1524,7 @@ class Worker:
         init = {
             "code_dir": code_dir,
             "module": module_name,
+            "handler_module": handler.rsplit(".", 1)[0],
             "handler": handler_name,
             "env": env_vars,
             "function_name": self.config.get("FunctionName", ""),
@@ -1343,31 +1539,22 @@ class Worker:
         self._proc.stdin.write(json.dumps(init) + "\n")
         self._proc.stdin.flush()
 
-        # Read init response, skipping non-JSON lines (stray console output from modules)
-        response = None
-        for _ in range(200):
-            response_line = self._proc.stdout.readline()
-            if not response_line:
-                stderr_out = ""
-                try:
-                    stderr_out = self._proc.stderr.read(4096)
-                except Exception:
-                    pass
-                raise RuntimeError(f"Worker process exited immediately. stderr: {stderr_out}")
-            response_line = response_line.strip()
-            if not response_line or not response_line.startswith("{"):
-                continue
+        response_line = self._responses.readline()
+        if not response_line:
             try:
-                response = json.loads(response_line)
-                break
-            except json.JSONDecodeError:
-                continue
-        if response is None:
-            raise RuntimeError("No JSON init response from worker")
+                returncode = self._proc.wait(timeout=5)
+            except Exception:
+                returncode = 1
+            self._stderr_thread.join(timeout=1)
+            raise RuntimeExitError(returncode, self._drain_stderr())
+        try:
+            response = json.loads(response_line)
+        except json.JSONDecodeError as exc:
+            raise LambdaServiceError(f"Unreadable init reply from worker: {response_line[:200]!r}") from exc
         if response.get("status") != "ready":
             if response.get("errorType"):
-                raise ProvidedRuntimeError(response.get("error", ""), response["errorType"])
-            raise RuntimeError(f"Worker init failed: {response.get('error')}")
+                raise ProvidedRuntimeError(response.get("error", ""), response["errorType"], response.get("payload"))
+            raise LambdaServiceError(f"Worker init failed: {response.get('error')}")
 
         self._start_time = time.time()
         logger.info("Lambda worker spawned for %s (%s, cold start)", self.func_name, runtime)
@@ -1463,25 +1650,18 @@ class Worker:
                 try:
                     self._proc.stdin.write(json.dumps(envelope) + "\n")
                     self._proc.stdin.flush()
-                    for _ in range(200):
-                        response_line = self._proc.stdout.readline()
-                        if not response_line:
-                            result_box.append({"status": "error", "error": "Worker process died"})
-                            return
-                        response_line = response_line.strip()
-                        if not response_line:
-                            continue
-                        if response_line.startswith("{"):
-                            try:
-                                response = json.loads(response_line)
-                                if response.get("status") in ("ok", "error"):
-                                    result_box.append(response)
-                                    return
-                            except json.JSONDecodeError:
-                                continue
-                    result_box.append({"status": "error", "error": "No JSON response from worker after 200 lines"})
+                    response_line = self._responses.readline()
+                    if not response_line:
+                        try:
+                            returncode = self._proc.wait(timeout=5)
+                        except Exception:
+                            returncode = 1
+                        result_box.append({"status": "error", "error_type": RuntimeExitError.error_type,
+                                           "error": runtime_exit_message(request_id, runtime_exit_reason(returncode))})
+                        return
+                    result_box.append(json.loads(response_line))
                 except Exception as e:
-                    result_box.append({"status": "error", "error": str(e)})
+                    result_box.append({"status": "error", "service_error": True, "error": str(e)})
 
             reader = threading.Thread(target=_read_response, daemon=True)
             reader.start()
@@ -1502,7 +1682,8 @@ class Worker:
 
             if not result_box:
                 self._proc = None
-                return {"status": "error", "error": "Worker returned no response", "cold_start": cold}
+                return {"status": "error", "service_error": True, "error": "Worker returned no response",
+                        "cold_start": cold}
 
             response = result_box[0]
             if response.get("status") == "error":
@@ -1804,16 +1985,62 @@ _PROVIDED_LOG_MAX_LINES = 10000
 _INVOCATION_RESULT_RE = re.compile(r"/runtime/invocation/([^/]+)/(response|error)/?$")
 
 
+# What Go's syscall.Signal.String() names each Linux signal; the RIE reports a
+# runtime killed by a signal as "signal: <name>" (supervisor/model/model.go).
+_GO_SIGNAL_NAMES = {
+    1: "hangup", 2: "interrupt", 3: "quit", 4: "illegal instruction", 5: "trace/breakpoint trap",
+    6: "aborted", 7: "bus error", 8: "floating point exception", 9: "killed", 10: "user defined signal 1",
+    11: "segmentation fault", 12: "user defined signal 2", 13: "broken pipe", 14: "alarm clock",
+    15: "terminated",
+}
+
+
+def runtime_exit_reason(returncode: int) -> str:
+    """The error the Lambda runtime reports when the runtime process exits, as the RIE words it."""
+    if returncode == 0:
+        return "Runtime exited without providing a reason"
+    if returncode < 0:
+        return f"Runtime exited with error: signal: {_GO_SIGNAL_NAMES.get(-returncode, f'signal {-returncode}')}"
+    return f"Runtime exited with error: exit status {returncode}"
+
+
+# AWS's errorMessage for a provided.* function with no bootstrap (Runtime.InvalidEntrypoint).
+MISSING_BOOTSTRAP_MESSAGE = "Couldn't find valid bootstrap(s): [/var/task/bootstrap /opt/bootstrap]"
+
+
+def runtime_exit_message(request_id: str, reason: str) -> str:
+    return f"RequestId: {request_id} Error: {reason}" if request_id else f"Error: {reason}"
+
+
+class RuntimeExitError(RuntimeError):
+    """The runtime process exited: AWS's Runtime.ExitError, with the process's output as its log."""
+
+    error_type = "Runtime.ExitError"
+
+    def __init__(self, returncode: int, log: str = ""):
+        self.reason = runtime_exit_reason(returncode)
+        self.log = log
+        super().__init__(self.reason)
+
+
+class LambdaServiceError(RuntimeError):
+    """MiniStack's own execution machinery failed, not the function: Invoke answers ServiceException."""
+
+
 class ProvidedInitTimeout(RuntimeError):
     """The bootstrap started but did not reach the Runtime API in time."""
+
+    error_type = "Runtime.Unknown"
 
 
 class ProvidedRuntimeError(RuntimeError):
     """A runtime failure that carries the error type AWS reports."""
 
-    def __init__(self, message: str, error_type: str):
+    def __init__(self, message: str, error_type: str, payload: dict | None = None):
         super().__init__(message)
         self.error_type = error_type
+        # The runtime's own error document, when it reported one, returned to Invoke as is.
+        self.payload = payload
 
 
 class ProvidedWorker(Worker):
@@ -2073,7 +2300,8 @@ class ProvidedWorker(Worker):
             # function returns a Runtime.InvalidEntrypoint error upon
             # invocation" (runtimes-custom.html).
             raise ProvidedRuntimeError(
-                "No bootstrap binary found in the deployment package.",
+                MISSING_BOOTSTRAP_MESSAGE if not os.path.exists(bootstrap_path)
+                else "Couldn't execute the bootstrap binary: permission denied",
                 "Runtime.InvalidEntrypoint",
             )
 
@@ -2166,15 +2394,13 @@ class ProvidedWorker(Worker):
         while not self._init_settled.wait(_PROVIDED_POLL):
             exit_code = self._proc.poll() if self._proc is not None else -1
             if exit_code is not None:
-                raise RuntimeError(
-                    f"bootstrap exited during init with code {exit_code}"
-                    f"{self._init_log_suffix()}")
+                raise RuntimeExitError(exit_code, self._drain_stderr_bounded(first_line_wait=0.1))
             if time.monotonic() >= deadline:
                 raise ProvidedInitTimeout(
                     f"bootstrap did not reach the Runtime API within "
                     f"{budget:g}s{self._init_log_suffix()}")
         if self._init_error is not None:
-            raise RuntimeError(f"init error: {self._init_error}")
+            raise ProvidedRuntimeError(f"init error: {self._init_error}", "Runtime.Unknown")
 
     def _init_log_suffix(self) -> str:
         log = self._drain_stderr_bounded(first_line_wait=0.1)
@@ -2229,7 +2455,8 @@ class ProvidedWorker(Worker):
                     # before the HTTP handler thread records it.
                     if self._response_ready.wait(_PROVIDED_POLL):
                         break
-                    failure = "Runtime exited before returning a response"
+                    failure = runtime_exit_message(
+                        request_id, runtime_exit_reason(proc.poll() if proc is not None else 1))
                     break
                 if time.monotonic() >= deadline:
                     failure = f"Task timed out after {timeout}.00 seconds"

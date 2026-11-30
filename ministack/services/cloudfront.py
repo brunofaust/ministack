@@ -56,7 +56,8 @@ Supports:
   Web ACL: AssociateDistributionWebACL, DisassociateDistributionWebACL
 
 Data plane (handle_viewer_request): serves viewer requests to <label>.cloudfront.net /
-<label>.cloudfront.<MINISTACK_HOST>. Not modelled: caching, WAF, logging, geo restrictions,
+<label>.cloudfront.<MINISTACK_HOST>. The WAFv2 web ACL in WebACLId inspects each request after the
+method check (waf.evaluate_web_acl). Not modelled: caching, logging, geo restrictions,
 signed URLs and cookies, Lambda@Edge, CORS preflight, synthetic CloudFront-Viewer-* headers,
 origins at AWS hostnames (502) other than a load balancer or Function URL in this MiniStack, which is
 served in-process.
@@ -66,6 +67,7 @@ import asyncio
 import base64
 import copy
 import fnmatch
+import gzip
 import http.client
 import logging
 import os
@@ -84,10 +86,23 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 from defusedxml.ElementTree import fromstring
 
+try:
+    import brotli
+except ImportError:  # optional: without it, Brotli-only viewers get the uncompressed object
+    brotli = None
+
 from ministack.core import cloudfront_js
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import run_offloop, run_reentrant
-from ministack.core.responses import AccountScopedDict, StreamingResponse, get_account_id, new_uuid
+from ministack.core.responses import (
+    AccountScopedDict,
+    StreamingResponse,
+    get_account_id,
+    get_region,
+    new_uuid,
+    request_scope,
+)
+from ministack.core.router import service_for_host
 
 logger = logging.getLogger("cloudfront")
 
@@ -717,8 +732,14 @@ def _func_arn(name: str) -> str:
     return f"arn:aws:cloudfront::{get_account_id()}:function/{name}"
 
 
-def _kvs_arn(name: str) -> str:
-    return f"arn:aws:cloudfront::{get_account_id()}:key-value-store/{name}"
+def _kvs_arn(kvs_id: str) -> str:
+    """A key value store's ARN ends in its Id, not its Name."""
+    return f"arn:aws:cloudfront::{get_account_id()}:key-value-store/{kvs_id}"
+
+
+def _kvs_by_arn(arn: str):
+    """The key value store record whose ARN is ``arn``, or None."""
+    return next((v for v in _kvstores.values() if v.get("ARN") == arn), None)
 
 
 def _resolve_taggable_cloudfront_arn(arn: str):
@@ -753,7 +774,7 @@ def _resolve_taggable_cloudfront_arn(arn: str):
         return None, _error("InvalidArgument", f"Invalid resource ARN: {arn}", 400)
 
     store, code, message, arn_key = entry
-    record = store.get(name)
+    record = _kvs_by_arn(arn) if resource_type == "key-value-store" else store.get(name)
     if not record or record.get(arn_key) != arn:
         return None, _error(code, message, 404)
     return arn, None
@@ -4062,7 +4083,7 @@ def _create_kvs(headers, body):
     kvs_id = new_uuid()
     etag = new_uuid()
     now = _now_iso()
-    arn = _kvs_arn(name)
+    arn = _kvs_arn(kvs_id)
 
     # Optional ImportSource (create-only) — AWS spec: structure with required
     # SourceType + SourceARN. We accept and round-trip the values; data import
@@ -4647,6 +4668,22 @@ def _delete_connection_group(identifier, headers):
     return 204, {}, b""
 
 
+def _body_page(el, items):
+    """MaxItems / Marker from a POST list body. Returns ``(page, next_marker)``."""
+    max_raw = _opt_text(el, "MaxItems") if el is not None else None
+    marker = _opt_text(el, "Marker") if el is not None else None
+    try:
+        start = max(int(base64.urlsafe_b64decode((marker or "").encode()).decode()), 0)
+    except (ValueError, UnicodeDecodeError):
+        start = 0
+    try:
+        end = start + max(int(max_raw), 1)
+    except (TypeError, ValueError):
+        end = len(items)
+    next_marker = base64.urlsafe_b64encode(str(end).encode()).decode() if end < len(items) else None
+    return items[start:end], next_marker
+
+
 def _list_connection_groups(body):
     el = _parse_body(body)
     anycast_filter = None
@@ -4658,8 +4695,11 @@ def _list_connection_groups(body):
         cg for cg in _connection_groups.values()
         if not anycast_filter or cg.get("AnycastIpListId") == anycast_filter
     ]
+    groups, next_marker = _body_page(el, groups)
 
     def build(root):
+        if next_marker:
+            SubElement(root, "NextMarker").text = next_marker
         items_el = SubElement(root, "ConnectionGroups")
         for cg in groups:
             summary = SubElement(items_el, "ConnectionGroupSummary")
@@ -4868,7 +4908,7 @@ def _list_distribution_tenants(body):
         if (not dist_filter or t["DistributionId"] == dist_filter)
         and (not cg_filter or t["ConnectionGroupId"] == cg_filter)
     ]
-    return _tenant_list_response(tenants, "ListDistributionTenantsResult")
+    return _tenant_list_response(*_body_page(el, tenants), "ListDistributionTenantsResult")
 
 
 def _list_distribution_tenants_by_customization(body):
@@ -4887,13 +4927,15 @@ def _list_distribution_tenants_by_customization(body):
         return True
 
     return _tenant_list_response(
-        [t for t in _distribution_tenants.values() if matches(t)],
+        *_body_page(el, [t for t in _distribution_tenants.values() if matches(t)]),
         "ListDistributionTenantsByCustomizationResult",
     )
 
 
-def _tenant_list_response(tenants, root_tag):
+def _tenant_list_response(tenants, next_marker, root_tag):
     def build(root):
+        if next_marker:
+            SubElement(root, "NextMarker").text = next_marker
         items_el = SubElement(root, "DistributionTenantList")
         for tenant in tenants:
             summary = SubElement(items_el, "DistributionTenantSummary")
@@ -5198,6 +5240,7 @@ def _list_domain_conflicts(body):
         for rtype, rid in _domain_owners(domain, wildcard_overlap=True)
         if rid not in exclude_ids
     ]
+    conflicts, next_marker = _body_page(el, conflicts)
 
     def build(root):
         list_el = SubElement(root, "DomainConflicts")
@@ -5208,6 +5251,8 @@ def _list_domain_conflicts(body):
             SubElement(item, "ResourceType").text = rtype
             SubElement(item, "ResourceId").text = rid
             SubElement(item, "AccountId").text = get_account_id()
+        if next_marker:
+            SubElement(root, "NextMarker").text = next_marker
 
     return _xml_response("ListDomainConflictsResult", build)
 
@@ -5297,10 +5342,11 @@ def _list_distributions_by_connection_mode(mode):
 # ---------------------------------------------------------------------------
 
 
+# Viewer requests are unsigned, so the lookups search every account.
 def find_distribution_for_label(label: str):
     """The distribution whose DomainName is ``<label>.cloudfront.net``."""
     domain = f"{label}.cloudfront.net"
-    for dist in _distributions.values():
+    for _, dist in _distributions.to_dict().items():
         if dist.get("DomainName", "").lower() == domain:
             return dist
     return None
@@ -5310,7 +5356,7 @@ def find_distribution_for_alias(hostname: str):
     """The distribution claiming ``hostname``: an exact alias, else the longest ``*.`` suffix the host ends with."""
     hostname = hostname.lower()
     best, best_len = None, -1
-    for dist in _distributions.values():
+    for _, dist in _distributions.to_dict().items():
         for alias in map(str.lower, _get_distribution_aliases(dist)):
             if alias == hostname:
                 return dist
@@ -5417,6 +5463,7 @@ def _dataplane_behavior(behavior_el, path_pattern=None):
         "cache_policy_id": _opt_text(behavior_el, "CachePolicyId"),
         "origin_request_policy_id": _opt_text(behavior_el, "OriginRequestPolicyId"),
         "response_headers_policy_id": _opt_text(behavior_el, "ResponseHeadersPolicyId"),
+        "compress": (_opt_text(behavior_el, "Compress") or "").lower() == "true",
         "forwarded_values": _dataplane_forwarded_values(behavior_el),
         "functions": _dataplane_function_associations(behavior_el),
     }
@@ -5660,15 +5707,68 @@ def _body_from_response_event(response: dict, fallback: bytes) -> bytes:
     return fallback
 
 
-async def _run_function(function_arn: str, event: dict) -> dict:
+async def _run_function(function_arn: str, event: dict) -> tuple:
     code = live_function_code(function_arn)
     if code is None:
         raise CloudFrontFunctionError(f"{function_arn} has no published (LIVE) code")
+    from ministack.services import cloudfront_keyvaluestore
+
+    fn = _functions[function_arn.rsplit("/", 1)[-1]]
+    view = _function_view(fn, "LIVE")
+    kvs_arns = view.get("kvs_arns") or []
+    kvs = cloudfront_keyvaluestore.function_snapshot(kvs_arns[0]) if kvs_arns else None
     try:
-        # A function cannot call back into MiniStack, so this is run_offloop work.
-        return await run_offloop(cloudfront_js.evaluate, code, event)
+        # A function cannot call back into MiniStack, so the key value store goes in with the event.
+        return await run_offloop(cloudfront_js.evaluate, code, event, view.get("runtime", fn["runtime"]), kvs)
     except cloudfront_js.CloudFrontFunctionError as exc:
         raise CloudFrontFunctionError(str(exc)) from exc
+
+
+def _updated_origin(base: dict, params: dict) -> dict:
+    """The origin cf.updateRequestOrigin() sets; a setting it leaves out keeps the base origin's."""
+    origin = dict(base)
+    oac = params.get("originAccessControlConfig")
+    if oac is not None:
+        signs = oac.get("enabled") and oac.get("signingBehavior") != "never"
+        origin["oac_id"] = (base["oac_id"] or "updateRequestOrigin") if signs else ""
+    if "domainName" in params:
+        origin["domain_name"] = params["domainName"]
+        if base["s3_bucket"] is not None or (oac or {}).get("originType") == "s3":
+            origin["s3_bucket"] = _s3_origin_bucket(params["domainName"])
+    if host := params.get("hostHeader") or params.get("domainName"):
+        origin["host_header"] = host
+    if "originPath" in params:
+        origin["origin_path"] = params["originPath"]
+    if "customHeaders" in params:
+        origin["custom_headers"] = list(params["customHeaders"].items())
+    if "readTimeout" in params.get("timeouts", {}):
+        origin["read_timeout"] = int(params["timeouts"]["readTimeout"])
+    custom = params.get("customOriginConfig")
+    if custom:
+        origin["protocol_policy"] = f"{custom['protocol']}-only"
+        origin[f"{custom['protocol']}_port"] = int(custom["port"])
+    return origin
+
+
+def _requested_origins(parsed: dict, origin: dict, picked) -> tuple:
+    """(origins, failover status codes) for one request: the behavior's origin, or those that the
+    viewer-request function's origin helper picked, primary first. The origins are None when an
+    origin ID is not in the distribution."""
+    if not picked:
+        return [origin], set()
+    if "update" in picked:
+        return [_updated_origin(origin, picked["update"] or {})], set()
+    group = picked["group"] or {}
+    origins = []
+    for ref in group.get("originIds") or []:
+        ref = ref if isinstance(ref, dict) else {"originId": ref}
+        chosen = parsed["origins"].get(ref.get("originId"))
+        if chosen is None:
+            return None, set()
+        host = ref.get("originOverrides", {}).get("hostHeader")
+        origins.append(dict(chosen, host_header=host) if host else chosen)
+    criteria = group.get("failoverCriteria") or {}
+    return origins or None, set(criteria.get("statusCodes", []) if isinstance(criteria, dict) else criteria)
 
 
 # ---------------------------------------------------------------------------
@@ -5918,7 +6018,8 @@ def _render_headers(headers: dict, title_case: bool) -> dict:
     return {_title_case_header_name(name): value for name, value in headers.items()}
 
 
-# The fixed body of CloudFront's own error pages ("The request could not be satisfied").
+# The fixed body of CloudFront's own error pages ("The request could not be satisfied"), byte for byte as a
+# real distribution sends it for a blocked request (919 bytes), a bad request (915) and a refused method (1053).
 _CF_ERROR_TEMPLATE = """<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
 <HTML><HEAD><META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=iso-8859-1">
 <TITLE>ERROR: The request could not be satisfied</TITLE>
@@ -5927,12 +6028,17 @@ _CF_ERROR_TEMPLATE = """<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitiona
 <H2>The request could not be satisfied.</H2>
 <HR noshade size="1px">
 {explanation}
+We can't connect to the server for this app or website at this time. There might be too much traffic or a configuration error. Try again later, or contact the app or website owner.
+<BR clear="all">
+If you provide content to customers through CloudFront, you can find steps to troubleshoot and help prevent this error by reviewing the CloudFront documentation.
 <BR clear="all">
 <HR noshade size="1px">
 <PRE>
 Generated by cloudfront (CloudFront)
 Request ID: {request_id}
 </PRE>
+<ADDRESS>
+</ADDRESS>
 </BODY></HTML>"""
 
 
@@ -6015,8 +6121,8 @@ def _origin_request_headers(origin: dict, headers: dict, client_ip: str, viewer_
     fwd_headers = {k: v for k, v in headers.items() if k not in _CONNECTION_MANAGEMENT_HEADERS}
     for name, value in origin.get("custom_headers") or []:
         _set_header_ci(fwd_headers, name, value)
-    # Host is the origin's DomainName unless the policies forward the viewer's Host.
-    _set_header_ci(fwd_headers, "Host", headers.get("host", origin["domain_name"]))
+    # Host is the origin's DomainName unless an origin helper or the policies set it.
+    _set_header_ci(fwd_headers, "Host", origin.get("host_header") or headers.get("host", origin["domain_name"]))
     _set_header_ci(fwd_headers, "Via", f"1.1 {_cf_via_hash()}.cloudfront.net (CloudFront)")
     _set_header_ci(fwd_headers, "X-Amz-Cf-Id", _cf_request_id())
     # Always appended (Developer Guide, "Client IP addresses").
@@ -6035,8 +6141,14 @@ def _forward_to_origin(origin: dict, method: str, uri: str, query_string: str,
     """Blocking: run under core.concurrency.run_reentrant (the origin may be
     MiniStack itself). Returns (status, reason, headers, body)."""
     conn_host, conn_port, use_https = _origin_connect_target(origin, viewer_is_https)
-    if _is_aws_owned_host(_normalize_origin_host(conn_host)):
-        raise OriginUnreachable(f"refusing to dial AWS-owned origin host {conn_host!r}")
+    if _is_aws_owned_host(host := _normalize_origin_host(conn_host)):
+        if service_for_host(host) is None:
+            raise OriginUnreachable(f"refusing to dial AWS-owned origin host {conn_host!r}")
+        # A host this MiniStack serves goes to its own gateway, which routes it by the Host header.
+        from ministack import app
+        from ministack.core import tls
+
+        conn_host, conn_port, use_https = "localhost", int(app._resolve_port()), tls.use_ssl_enabled()
     target_path = uri + (f"?{query_string}" if query_string else "")
     send_headers = _origin_request_headers(origin, headers, client_ip, viewer_x_forwarded_for)
 
@@ -6047,7 +6159,14 @@ def _forward_to_origin(origin: dict, method: str, uri: str, query_string: str,
         if use_https else conn_cls(conn_host, conn_port, timeout=timeout)
     )
     try:
-        conn.request(method, target_path, body=body if body else None, headers=send_headers)
+        # conn.request() would add "Accept-Encoding: identity" to a request the viewer sent without one.
+        names = {k.lower() for k in send_headers}
+        conn.putrequest(method, target_path, skip_host="host" in names, skip_accept_encoding=True)
+        for name, value in send_headers.items():
+            conn.putheader(name, value)
+        if "content-length" not in names and (body or method in ("POST", "PUT", "PATCH")):
+            conn.putheader("Content-Length", str(len(body or b"")))
+        conn.endheaders(body if body else None)
         resp = conn.getresponse()
         data = resp.read()
         return resp.status, resp.reason, resp.getheaders(), data
@@ -6215,27 +6334,50 @@ async def _fetch_from_origin(origin: dict, method: str, uri: str, query_string: 
     if origin.get("s3_bucket"):
         status, header_pairs, data = await run_offloop(_serve_s3_origin, origin, method, uri, headers, dist_arn)
         pairs = header_pairs.items() if isinstance(header_pairs, dict) else header_pairs
-        return status, http.client.responses.get(status, ""), _multidict_from_pairs(pairs), data
+        return status, http.client.responses.get(status, ""), _with_content_length(_multidict_from_pairs(pairs), data), data
     lb = _registered_alb(origin)
     if lb is not None:
         status, reason, header_pairs, data = await _fetch_from_alb_origin(
             lb, origin, method, (origin.get("origin_path") or "") + uri, query_string, headers, body,
             viewer_is_https, client_ip, viewer_xff,
         )
-        return status, reason, _multidict_from_pairs(header_pairs), data
+        return status, reason, _with_content_length(_multidict_from_pairs(header_pairs), data), data
     url_host = _registered_function_url(origin)
     if url_host is not None:
         status, reason, header_pairs, data = await _fetch_from_function_url_origin(
             url_host, origin, method, (origin.get("origin_path") or "") + uri, query_string, headers, body,
             viewer_is_https, client_ip, viewer_xff,
         )
-        return status, reason, _multidict_from_pairs(header_pairs), data
+        return status, reason, _with_content_length(_multidict_from_pairs(header_pairs), data), data
     # The origin may be MiniStack's own gateway, so the call must be reentrant.
     status, reason, header_pairs, data = await run_reentrant(
         _forward_to_origin, origin, method, (origin.get("origin_path") or "") + uri, query_string, headers, body,
         viewer_is_https, client_ip, viewer_xff,
     )
     return status, reason, _multidict_from_pairs(header_pairs), data
+
+
+async def _fetch_with_failover(origins: list, failover_codes: set, method: str, *args) -> tuple:
+    """The first origin's response, or the next one's when it fails over (Developer Guide, "Optimize high
+    availability with CloudFront origin failover": GET, HEAD and OPTIONS only)."""
+    if method not in ("GET", "HEAD", "OPTIONS"):
+        origins = origins[:1]
+    *primaries, last = origins
+    for origin in primaries:
+        try:
+            response = await _fetch_from_origin(origin, method, *args)
+        except (OriginTimeout, OriginUnreachable):
+            continue
+        if response[0] not in failover_codes:
+            return response
+    return await _fetch_from_origin(last, method, *args)
+
+
+def _with_content_length(headers: dict, data: bytes) -> dict:
+    """An in-process origin's buffered body, framed with the Content-Length its wire response carries."""
+    if "content-length" not in headers and "transfer-encoding" not in headers:
+        headers["content-length"] = str(len(data or b""))
+    return headers
 
 
 def _multidict_from_pairs(pairs) -> dict:
@@ -6251,6 +6393,81 @@ def _multidict_from_pairs(pairs) -> dict:
         else:
             out[key] = value
     return out
+
+
+# Content-Type values CloudFront compresses (Developer Guide, "File types that CloudFront compresses").
+_COMPRESSIBLE_CONTENT_TYPES = frozenset((
+    "application/dash+xml", "application/eot", "application/font", "application/font-sfnt",
+    "application/javascript", "application/json", "application/opentype", "application/otf", "application/pdf",
+    "application/pkcs7-mime", "application/protobuf", "application/rss+xml", "application/truetype",
+    "application/ttf", "application/vnd.apple.mpegurl", "application/vnd.mapbox-vector-tile",
+    "application/vnd.ms-fontobject", "application/wasm", "application/xhtml+xml", "application/xml",
+    "application/x-font-opentype", "application/x-font-truetype", "application/x-font-ttf",
+    "application/x-httpd-cgi", "application/x-javascript", "application/x-mpegurl", "application/x-opentype",
+    "application/x-otf", "application/x-perl", "application/x-ttf", "font/eot", "font/opentype", "font/otf",
+    "font/ttf", "image/svg+xml", "text/css", "text/csv", "text/html", "text/javascript", "text/js", "text/plain",
+    "text/richtext", "text/tab-separated-values", "text/xml", "text/x-component", "text/x-java-source",
+    "text/x-script", "vnd.apple.mpegurl",
+))
+
+
+def _accept_encoding_formats(behavior: dict) -> tuple:
+    """The encodings whose Accept-Encoding CloudFront normalizes: the cache policy's, or Gzip for legacy compression."""
+    if behavior.get("cache_policy_id"):
+        params = cache_policy_params(behavior["cache_policy_id"]) or {}
+        return tuple(name for name, key in (("br", "EnableAcceptEncodingBrotli"), ("gzip", "EnableAcceptEncodingGzip"))
+                     if params.get(key))
+    return ("gzip",) if behavior.get("compress") else ()
+
+
+def _accepted_encodings(accept_encoding: str, formats: tuple) -> list:
+    """The viewer's encodings among ``formats``, as CloudFront normalizes them: br before gzip."""
+    tokens = set()
+    for part in (accept_encoding or "").split(","):
+        name, _, params = part.partition(";")
+        q = next((p.split("=", 1)[1].strip() for p in params.split(";") if p.strip().lower().startswith("q=")), "1")
+        try:
+            accepted = float(q) > 0
+        except ValueError:
+            accepted = True
+        if accepted:
+            tokens.add(name.strip().lower())
+    return [name for name in ("br", "gzip") if name in formats and name in tokens]
+
+
+def _viewer_compression(formats: tuple, accepted: list):
+    """Brotli when the viewer takes both (Developer Guide, "How CloudFront compression works")."""
+    if "br" in formats and "br" in accepted and brotli is not None:
+        return "br"
+    if "gzip" in formats and "gzip" in accepted:
+        return "gzip"
+    return None
+
+
+def _compress_response(status: int, headers: dict, body: bytes, encoding: str) -> tuple:
+    """Compress an origin response when CloudFront's conditions for compression hold."""
+    if status not in (200, 403, 404) or not body or "content-encoding" in headers:
+        return headers, body
+    try:
+        length = int(str(headers.get("content-length", "")).strip())
+    except ValueError:
+        return headers, body
+    if not 1000 <= length <= 10_000_000:
+        return headers, body
+    if str(headers.get("content-type", "")).split(";", 1)[0].strip().lower() not in _COMPRESSIBLE_CONTENT_TYPES:
+        return headers, body
+    compressed = brotli.compress(body) if encoding == "br" else gzip.compress(body)
+    headers = dict(headers)
+    headers["content-encoding"] = encoding
+    # Observed on AWS: a compressed response carries no Content-Length.
+    headers.pop("content-length", None)
+    etag = headers.get("etag")
+    if isinstance(etag, str):
+        if etag.startswith('"') and etag.endswith('"') and len(etag) > 1:
+            headers["etag"] = "W/" + etag
+        elif not etag.startswith("W/"):
+            headers.pop("etag")
+    return headers, compressed
 
 
 def _strip_hop_by_hop_response_headers(headers: dict) -> dict:
@@ -6304,6 +6521,30 @@ def _apply_default_root_object(default_root_object: str, request_uri: str) -> st
     return request_uri
 
 
+def _check_web_acl(dist: dict, method: str, raw_uri: str, raw_query_string: str, headers: dict, body: bytes,
+                   client_ip: str):
+    """``(response, headers)``: the viewer response when the web ACL does not allow the request, else None
+    and the headers with the ones the web ACL inserts. A default block is CloudFront's 403 error page."""
+    from ministack.services import waf
+
+    acl_arn = _text(_dist_config_el(dist), "WebACLId")
+    if not acl_arn:
+        return None, headers
+    acl = waf.resource_by_arn(acl_arn, "webacl")
+    if acl is None:
+        logger.warning("Distribution %s: WebACLId %s names no WAFv2 web ACL, so requests are not inspected",
+                       dist["Id"], acl_arn)
+        return None, headers
+    action, result = waf.evaluate_web_acl(acl, method, raw_uri, raw_query_string, headers, body, client_ip)
+    if action == "Allow":
+        return None, {**headers, **result}
+    if result is None:
+        return _cf_error_response(403, "Request blocked.", _ERROR_X_CACHE), headers
+    status, response_headers, response_body = result
+    return (status, _render_headers(_add_cloudfront_headers(response_headers, _ERROR_X_CACHE), title_case=True),
+            response_body), headers
+
+
 def _check_stacked_distribution(headers: dict):
     """403 for a request that already passed through this hop (Developer Guide, stacked distributions)."""
     if "(cloudfront)" in headers.get("via", "").lower():
@@ -6320,8 +6561,25 @@ def _check_stacked_distribution(headers: dict):
 
 
 async def handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str, raw_query_string: str,
-                          headers: dict, body: bytes, query_params: dict, client_ip: str = "127.0.0.1") -> tuple:
-    """Serve one viewer request against ``dist`` (a cloudfront.py distribution record)."""
+                          headers: dict, body: bytes, query_params: dict, client_ip: str = "127.0.0.1",
+                          http_version: str = "1.1") -> tuple:
+    """Serve one viewer request against ``dist`` (a cloudfront.py distribution record) in its owner's account."""
+    owner = next((account for (account, _), d in _distributions.to_dict().items() if d is dist), get_account_id())
+    with request_scope(owner, get_region()):
+        return await _handle_viewer_request(dist, method, path, raw_uri, raw_query_string, headers, body,
+                                            query_params, client_ip, http_version)
+
+
+# A "%" in the request path that two hex digits do not follow.
+_BARE_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+async def _handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str, raw_query_string: str,
+                                 headers: dict, body: bytes, query_params: dict, client_ip: str,
+                                 http_version: str = "1.1") -> tuple:
+    if _BARE_PERCENT_RE.search(raw_uri):
+        # A real distribution answers GET /% or /api/% itself, before any function.
+        return _cf_error_response(400, "Bad request.", _ERROR_X_CACHE)
     stacked_response = _check_stacked_distribution(headers)
     if stacked_response is not None:
         return stacked_response
@@ -6344,21 +6602,28 @@ async def handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str
     methods_response = _check_allowed_methods(behavior, method)
     if methods_response is not None:
         return methods_response
+    waf_response, headers = _check_web_acl(dist, method, raw_uri, raw_query_string, headers, body, client_ip)
+    if waf_response is not None:
+        return waf_response
 
     request_headers = dict(headers)
+    if http_version == "1.0":
+        # Developer Guide, "Serve compressed files": an HTTP 1.0 request loses its Accept-Encoding.
+        request_headers.pop("accept-encoding", None)
     request_uri = _apply_default_root_object(parsed.get("default_root_object", ""), raw_uri)
     request_query = dict(query_params or {})
     literal_query_string = None  # set when a function rearranges querystring into a literal string
     function_touched_querystring = False  # set when a function returns a changed querystring object
 
     request_function_arn = behavior["functions"].get("viewer-request")
+    picked_origin = None
     if request_function_arn:
         event = _build_function_event(
             "viewer-request", dist_id, dist_domain, request_id,
             method, request_uri, request_query, request_headers, client_ip,
         )
         try:
-            result = await _run_function(request_function_arn, event)
+            result, picked_origin = await _run_function(request_function_arn, event)
         except CloudFrontFunctionError:
             logger.exception("viewer-request function error (distribution=%s)", dist_id)
             return _cf_error_response(503, "The Lambda function failed to execute.", _ERROR_X_CACHE)
@@ -6400,7 +6665,8 @@ async def handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str
                 request_query[name] = values
 
     origin = parsed["origins"].get(behavior["target_origin_id"])
-    if origin is None:
+    origins, failover_codes = _requested_origins(parsed, origin, picked_origin) if origin else (None, set())
+    if origins is None:
         return _cf_error_response(502, "The request could not be satisfied.", _ERROR_X_CACHE)
 
     header_allowed, cookie_allowed, qs_allowed = _forwarding_predicates(behavior)
@@ -6419,6 +6685,14 @@ async def handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str
         fwd_headers["user-agent"] = "Amazon CloudFront"
     if forward_host:
         fwd_headers["host"] = request_headers.get("host", "")
+    encoding_formats = _accept_encoding_formats(behavior)
+    compression_formats = encoding_formats if behavior.get("compress") else ()
+    accepted_encodings = _accepted_encodings(request_headers.get("accept-encoding", ""), encoding_formats)
+    if encoding_formats:
+        # Developer Guide, "Compression support": a normalized Accept-Encoding, identity when nothing matches.
+        fwd_headers.pop("accept-encoding", None)
+        if "accept-encoding" in request_headers:
+            fwd_headers["accept-encoding"] = ",".join(accepted_encodings) or "identity"
     cookie_pairs = [f"{name}={field['value']}" for name, field in request_cookies.items() if cookie_allowed(name)]
     if cookie_pairs:
         fwd_headers["cookie"] = "; ".join(cookie_pairs)
@@ -6434,8 +6708,8 @@ async def handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str
         )
 
     try:
-        status, reason, origin_headers, origin_body = await _fetch_from_origin(
-            origin, method, request_uri, forward_qs, fwd_headers, body, viewer_is_https,
+        status, reason, origin_headers, origin_body = await _fetch_with_failover(
+            origins, failover_codes, method, request_uri, forward_qs, fwd_headers, body, viewer_is_https,
             client_ip, request_headers.get("x-forwarded-for", ""), dist.get("ARN", ""),
         )
         origin_status = status
@@ -6462,6 +6736,9 @@ async def handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str
         return _cf_error_response(502, "The request could not be satisfied.", _ERROR_X_CACHE)
 
     origin_headers = _strip_hop_by_hop_response_headers(origin_headers)
+    encoding = _viewer_compression(compression_formats, accepted_encodings)
+    if encoding:
+        origin_headers, origin_body = _compress_response(status, origin_headers, origin_body, encoding)
     policy_cfg = response_headers_policy_config(behavior.get("response_headers_policy_id"))
     response_headers = _apply_response_headers_policy(
         origin_headers, policy_cfg, request_headers.get("origin", ""), method,
@@ -6477,7 +6754,7 @@ async def handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str
         )
         event["response"] = _response_event_fields(status, reason, response_headers)
         try:
-            result = await _run_function(response_function_arn, event)
+            result, _ = await _run_function(response_function_arn, event)
         except CloudFrontFunctionError:
             logger.exception("viewer-response function error (distribution=%s)", dist_id)
             return _cf_error_response(503, "The Lambda function failed to execute.", _ERROR_X_CACHE)

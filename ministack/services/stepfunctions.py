@@ -47,6 +47,11 @@ try:
 except ImportError:  # the wheel is optional at runtime: JSONata states refuse
     jsonata = None   # cleanly instead of the whole service failing to load
 
+try:
+    import brotli
+except ImportError:  # optional: without it, a br response fails with States.Http.InvalidCompressionType
+    brotli = None
+
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
@@ -56,12 +61,28 @@ from ministack.core.responses import (
     error_response_json,
     get_account_id,
     get_region,
-    json_response,
     new_uuid,
     now_iso,
 )
+from ministack.core.responses import (
+    json_response as _core_json_response,
+)
 
 logger = logging.getLogger("states")
+
+
+def _drop_none(value):
+    """AWS omits unset members; it never sends null."""
+    if isinstance(value, dict):
+        return {k: _drop_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_drop_none(v) for v in value]
+    return value
+
+
+def json_response(data, status=200, **kwargs):
+    return _core_json_response(_drop_none(data), status, **kwargs)
+
 
 # Scale factor for Wait state durations and retry intervals.
 # 0 = skip all waits, 0.01 = 1% of normal, 1 = normal (default).
@@ -307,6 +328,8 @@ async def handle_request(method, path, headers, body, query_params):
     handler = handlers.get(action)
     if not handler:
         return error_response_json("InvalidAction", f"Unknown action: {action}", 400)
+    if action in ("StartExecution", "StartSyncExecution") and headers.get("x-amzn-trace-id"):
+        data["traceHeader"] = headers["x-amzn-trace-id"]
     if action == "GetActivityTask":
         return _finalize_response(await _get_activity_task(data))
     if action in _OFF_LOOP_ACTIONS:
@@ -324,6 +347,83 @@ async def handle_request(method, path, headers, body, query_params):
 # ---------------------------------------------------------------------------
 # State machine CRUD
 # ---------------------------------------------------------------------------
+
+_NEXT_OR_END_TYPES = ("Pass", "Task", "Wait", "Parallel", "Map")
+
+
+def _pointer(name):
+    return name.replace("~", "~0").replace("/", "~1")
+
+
+def _structure_diagnostics(definition_str) -> list:
+    """The top-level structure errors AWS reports (AWS capture, 2026-11-18): a state with both or neither of
+    Next and End, a StartAt or Next naming no state, a state StartAt never reaches, and no terminal state.
+    A definition that is not an object with a States map of objects is left to the other checks."""
+    if not isinstance(definition_str, str):
+        return []
+    try:
+        definition = json.loads(definition_str)
+    except (TypeError, ValueError):
+        return []
+    states = definition.get("States") if isinstance(definition, dict) else None
+    if not isinstance(states, dict) or not all(isinstance(s, dict) for s in states.values()):
+        return []
+
+    def diag(code, message, location=None):
+        d = {"severity": "ERROR", "code": code, "message": message}
+        if location is not None:
+            d["location"] = location
+        return d
+
+    out = [] if states else [diag("SCHEMA_VALIDATION_FAILED", "Value cannot be empty", "/States")]
+    for name, state in states.items():
+        if state.get("Type") in _NEXT_OR_END_TYPES:
+            has_next, has_end = "Next" in state, "End" in state
+            if has_next and has_end:
+                out.append(diag("SCHEMA_VALIDATION_FAILED",
+                                "There should only be one of the following fields: [Next, End]",
+                                f"/States/{_pointer(name)}"))
+            elif not has_next and not has_end:
+                out.append(diag("SCHEMA_VALIDATION_FAILED",
+                                "This object should have only one of the following fields: [Next, End]",
+                                f"/States/{_pointer(name)}"))
+    start = definition.get("StartAt")
+    if isinstance(start, str) and start not in states:
+        out.append(diag("MISSING_TRANSITION_TARGET", f"Missing 'Next' target: {start}", "/StartAt"))
+    for name, state in states.items():
+        target = state.get("Next")
+        if isinstance(target, str) and target not in states:
+            out.append(diag("MISSING_TRANSITION_TARGET", f"Missing 'Next' target: {target}",
+                            f"/States/{_pointer(name)}/Next"))
+    reached, todo = set(), [start] if start in states else []
+    while todo:
+        name = todo.pop()
+        if name in reached or name not in states:
+            continue
+        reached.add(name)
+        state = states[name]
+        targets = [state.get("Next"), state.get("Default")]
+        targets += [c.get("Next") for c in state.get("Choices") or [] if isinstance(c, dict)]
+        targets += [c.get("Next") for c in state.get("Catch") or [] if isinstance(c, dict)]
+        todo += [t for t in targets if isinstance(t, str)]
+    for name in states:
+        if name not in reached:
+            out.append(diag("MISSING_TRANSITION_TARGET", f'State "{name}" is not reachable.',
+                            f"/States/{_pointer(name)}"))
+    if not any(s.get("Type") in ("Succeed", "Fail") or s.get("End") is True for s in states.values()):
+        out.append(diag("MISSING_END_STATE", "Workflow has no terminal state"))
+    out.extend(_http_task_tree_diagnostics(states, "/States", definition.get("QueryLanguage", "JSONPath")))
+    return out
+
+
+def _structure_refusal(definition_str) -> str | None:
+    """CreateStateMachine / UpdateStateMachine's InvalidDefinition message for those errors, or None."""
+    found = _structure_diagnostics(definition_str)
+    if not found:
+        return None
+    return "Invalid State Machine Definition: '" + ", ".join(
+        f"{d['code']}: {d['message']} at {d.get('location', 'null')}" for d in found) + "'"
+
 
 def _validate_definition_jsonata(definition_str) -> str | None:
     """The first malformed ``{% ... %}`` expression's refusal, or None.
@@ -523,7 +623,7 @@ def _create_state_machine(data):
         invalid = _encryption_validation_error(encryption)
     if invalid:
         return invalid
-    invalid = _validate_definition_jsonata(data.get("definition"))
+    invalid = _validate_definition_jsonata(data.get("definition")) or _structure_refusal(data.get("definition"))
     if invalid:
         return error_response_json("InvalidDefinition", invalid, 400)
     if encryption is not None:
@@ -582,6 +682,8 @@ def _create_state_machine(data):
             {"level": "OFF", "includeExecutionData": False}),
         # Machines without a customer managed key report AWS_OWNED_KEY.
         "encryptionConfiguration": encryption,
+        **({"tracingConfiguration": data["tracingConfiguration"]}
+           if data.get("tracingConfiguration") else {}),
         # AWS rotates revisionId on every Create/Update. Callers use it
         # as an optimistic-concurrency precondition when publishing a
         # version (see _publish_state_machine_version).
@@ -619,6 +721,8 @@ def _create_state_machine(data):
                 _state_machines[arn]["loggingConfiguration"]),
             "encryptionConfiguration": copy.deepcopy(
                 _state_machines[arn]["encryptionConfiguration"]),
+            **({"tracingConfiguration": copy.deepcopy(_state_machines[arn]["tracingConfiguration"])}
+               if _state_machines[arn].get("tracingConfiguration") else {}),
         }
         response["stateMachineVersionArn"] = version_arn
     return json_response(response)
@@ -672,6 +776,8 @@ def _describe_state_machine(data):
                 or base_sm.get("loggingConfiguration", {"level": "OFF"}),
             "encryptionConfiguration": version.get("encryptionConfiguration")
                 or _default_encryption(),
+            **({"tracingConfiguration": version["tracingConfiguration"]}
+               if version.get("tracingConfiguration") else {}),
             "revisionId": version.get("stateMachineRevisionId", ""),
         })
     # DescribeStateMachine on an alias ARN: AWS accepts it and returns
@@ -726,7 +832,7 @@ def _update_state_machine(data):
                 "MissingRequiredParameter",
                 "The definition must be specified when updating the EncryptionConfiguration", 400)
     if "definition" in data:
-        invalid = _validate_definition_jsonata(data["definition"])
+        invalid = _validate_definition_jsonata(data["definition"]) or _structure_refusal(data["definition"])
         if invalid:
             return error_response_json("InvalidDefinition", invalid, 400)
         sm["definition"] = data["definition"]
@@ -734,6 +840,8 @@ def _update_state_machine(data):
         sm["roleArn"] = data["roleArn"]
     if "loggingConfiguration" in data:
         sm["loggingConfiguration"] = data["loggingConfiguration"]
+    if data.get("tracingConfiguration"):
+        sm["tracingConfiguration"] = data["tracingConfiguration"]
     if encryption is not None:
         sm["encryptionConfiguration"] = _stored_encryption(encryption)
     # Rotate revisionId so subsequent PublishStateMachineVersion calls
@@ -741,7 +849,7 @@ def _update_state_machine(data):
     # (matches AWS optimistic-concurrency semantics).
     sm["revisionId"] = new_uuid()
     ts = now_iso()
-    response = {"updateDate": ts}
+    response = {"updateDate": ts, "revisionId": sm["revisionId"]}
     # UpdateStateMachine also supports publish=True, which atomically
     # publishes a new version with the post-update state; response
     # carries the new stateMachineVersionArn. Mirrors AWS.
@@ -761,9 +869,10 @@ def _update_state_machine(data):
             "loggingConfiguration": copy.deepcopy(sm["loggingConfiguration"]),
             "encryptionConfiguration": copy.deepcopy(
                 sm.get("encryptionConfiguration") or _default_encryption()),
+            **({"tracingConfiguration": copy.deepcopy(sm["tracingConfiguration"])}
+               if sm.get("tracingConfiguration") else {}),
         }
         response["stateMachineVersionArn"] = version_arn
-        response["revisionId"] = sm["revisionId"]
     return json_response(response)
 
 
@@ -773,18 +882,22 @@ def _list_state_machines(data):
          "type": sm["type"], "creationDate": sm["creationDate"]}
         for sm in _state_machines.values()
     ]
-    max_results = int(data.get("maxResults", 1000))
-    next_token = data.get("nextToken")
+    return _offset_page(data, "stateMachines", all_machines)
+
+
+def _offset_page(data, key, items):
     start = 0
-    if next_token:
+    if data.get("nextToken"):
         try:
-            start = int(next_token)
-        except ValueError:
-            start = 0
-    page = all_machines[start:start + max_results]
-    resp = {"stateMachines": page}
-    if start + max_results < len(all_machines):
-        resp["nextToken"] = str(start + max_results)
+            start = int(data["nextToken"])
+        except (TypeError, ValueError):
+            start = -1
+        if start < 0:
+            return error_response_json("InvalidToken", "Invalid Token: 'Invalid token'", 400)
+    end = start + (data.get("maxResults") or 100)
+    resp = {key: items[start:end]}
+    if end < len(items):
+        resp["nextToken"] = str(end)
     return json_response(resp)
 
 
@@ -857,6 +970,13 @@ def _start_execution(data):
     sm_arn = base_arn
 
     sm = _state_machines[sm_arn]
+    # An execution started on a version or an alias runs that version (StartExecution) and reports its ARN, and the
+    # alias ARN when started on an alias.
+    version_arn = _execution_version_arn(requested_arn)
+    started_on = {
+        **({"stateMachineVersionArn": version_arn} if version_arn else {}),
+        **({"stateMachineAliasArn": requested_arn} if requested_arn in _state_machine_aliases else {}),
+    }
     name = data.get("name") or new_uuid()
     exec_arn = (f"arn:aws:states:{get_region()}:{get_account_id()}"
                 f":execution:{sm['name']}:{name}")
@@ -883,16 +1003,18 @@ def _start_execution(data):
         "outputDetails": {"included": True},
         "testCase": test_case,
         "mockAttempts": {},
+        **({"traceHeader": data["traceHeader"]} if data.get("traceHeader") else {}),
         # DescribeStateMachineForExecution reports the encryption configuration
         # the execution started with: the version's when a version or an alias
         # was named.
         "encryptionConfiguration": copy.deepcopy(
-            (_state_machine_versions.get(_execution_version_arn(requested_arn)) or sm)
+            (_state_machine_versions.get(version_arn) or sm)
             .get("encryptionConfiguration") or _default_encryption()),
+        **started_on,
         "events": [
             {"id": 1, "type": "ExecutionStarted", "timestamp": start_date,
              "executionStartedEventDetails": {
-                 "input": input_str, "roleArn": sm["roleArn"]}},
+                 "input": input_str, "roleArn": sm["roleArn"], **started_on}},
         ],
     }
 
@@ -971,6 +1093,11 @@ def _describe_execution(data):
         result["cause"] = execution["cause"]
     if execution.get("mapRunArn"):
         result["mapRunArn"] = execution["mapRunArn"]
+    if execution.get("traceHeader"):
+        result["traceHeader"] = execution["traceHeader"]
+    for key in ("stateMachineVersionArn", "stateMachineAliasArn"):
+        if execution.get(key):
+            result[key] = execution[key]
     return json_response(result)
 
 
@@ -985,7 +1112,7 @@ def _list_map_runs(data):
     runs = [{"executionArn": r["executionArn"], "mapRunArn": r["mapRunArn"], "stateMachineArn": r["_stateMachineArn"],
              "startDate": r["startDate"], **({"stopDate": r["stopDate"]} if r.get("stopDate") else {})}
             for r in _map_runs.values() if r["executionArn"] == exec_arn]
-    return json_response({"mapRuns": runs})
+    return _offset_page(data, "mapRuns", runs)
 
 
 def _describe_map_run(data):
@@ -1172,6 +1299,7 @@ def _start_sync_execution(data):
         "outputDetails": {"included": True},
         "testCase": test_case,
         "mockAttempts": {},
+        **({"traceHeader": data["traceHeader"]} if data.get("traceHeader") else {}),
         "events": [
             {"id": 1, "type": "ExecutionStarted", "timestamp": start_date,
              "executionStartedEventDetails": {
@@ -1197,6 +1325,8 @@ def _start_sync_execution(data):
         "output": execution.get("output") or "{}",
         "outputDetails": {"included": True},
     }
+    if execution.get("traceHeader"):
+        resp["traceHeader"] = execution["traceHeader"]
     # Include error/cause for failed executions (matches AWS SFN behaviour)
     if execution["status"] == "FAILED":
         failed_events = [
@@ -1225,10 +1355,11 @@ def _describe_state_machine_for_execution(data):
             "StateMachineDoesNotExist",
             f"State machine {sm_arn} not found", 400)
 
+    ran = _state_machine_versions.get(execution.get("stateMachineVersionArn")) or sm
     return json_response({
         "stateMachineArn": sm["stateMachineArn"],
         "name": sm["name"],
-        "definition": sm["definition"],
+        "definition": ran["definition"],
         "roleArn": sm["roleArn"],
         "updateDate": sm.get("creationDate", now_iso()),
         "encryptionConfiguration": copy.deepcopy(
@@ -1286,6 +1417,14 @@ def _create_activity(data):
     if not name:
         return error_response_json("ValidationException", "name is required", 400)
 
+    encryption = data.get("encryptionConfiguration")
+    invalid = _encryption_serialization_error(encryption)
+    if invalid is None and encryption is not None:
+        encryption = _with_integer_period(encryption)
+        invalid = _encryption_validation_error(encryption) or _encryption_configuration_error(encryption)
+    if invalid:
+        return invalid
+
     arn = f"arn:aws:states:{get_region()}:{get_account_id()}:activity:{name}"
     if arn in _activities:
         return error_response_json(
@@ -1293,6 +1432,8 @@ def _create_activity(data):
 
     ts = now_iso()
     _activities[arn] = {"activityArn": arn, "name": name, "creationDate": ts}
+    if encryption is not None:
+        _activities[arn]["encryptionConfiguration"] = _stored_encryption(encryption)
     _activity_tasks[arn] = []
 
     tags = data.get("tags", [])
@@ -1327,7 +1468,7 @@ def _list_activities(data):
         {"activityArn": a["activityArn"], "name": a["name"], "creationDate": a["creationDate"]}
         for a in _activities.values()
     ]
-    return json_response({"activities": acts})
+    return _offset_page(data, "activities", acts)
 
 
 async def _get_activity_task(data):
@@ -1496,6 +1637,16 @@ def _test_state(data):
     state_type = state_def.get("Type")
     if not state_type:
         return error_response_json("InvalidDefinition", "State must have a Type", 400)
+    state_loc = f"/States/{_pointer(state_name)}" if "States" in definition else "/States/StateName"
+    http_diags = _http_task_state_diagnostics(
+        state_def, state_loc, definition.get("QueryLanguage", "JSONPath"))
+    if http_diags:
+        return error_response_json(
+            "InvalidDefinition",
+            "Invalid State Machine Definition: '" + ", ".join(
+                f"{d['code']}: {d['message']} at {d.get('location', 'null')}" for d in http_diags) + "'",
+            400,
+        )
 
     # Build context
     user_ctx = data.get("context")
@@ -1549,12 +1700,18 @@ def _test_state(data):
             result = {"status": "FAILED", "error": error, "cause": cause}
 
         elif state_type == "Task":
-            effective = _apply_input_path(state_def, input_data, ctx)
-            effective = _apply_parameters(state_def, effective, ctx)
-
-            if inspection_level in ("DEBUG", "TRACE"):
-                inspection_data["afterInputPath"] = json.dumps(_apply_input_path(state_def, input_data, ctx))
-                inspection_data["afterParameters"] = json.dumps(effective)
+            state_ql = state_def.get("QueryLanguage") or definition.get("QueryLanguage", "JSONPath")
+            is_jsonata_task = state_ql == "JSONata"
+            if is_jsonata_task:
+                effective = _apply_jsonata_arguments(state_def, input_data, ctx)
+                if inspection_level in ("DEBUG", "TRACE"):
+                    inspection_data["afterArguments"] = json.dumps(effective)
+            else:
+                after_input = _apply_input_path(state_def, input_data, ctx)
+                effective = _apply_parameters(state_def, after_input, ctx)
+                if inspection_level in ("DEBUG", "TRACE"):
+                    inspection_data["afterInputPath"] = json.dumps(after_input)
+                    inspection_data["afterParameters"] = json.dumps(effective)
 
             # Mock support
             if mock:
@@ -1616,20 +1773,33 @@ def _test_state(data):
             else:
                 # Real execution
                 resource = state_def.get("Resource", "")
+                http_trace = {} if (inspection_level == "TRACE" and resource == "arn:aws:states:::http:invoke") else None
                 try:
-                    task_result = _invoke_resource(resource, effective)
-                    task_result = _apply_result_selector(state_def, task_result)
+                    if http_trace is not None:
+                        task_result = _invoke_http_endpoint(
+                            resource, effective, trace=http_trace,
+                            reveal_secrets=bool(data.get("revealSecrets")),
+                        )
+                    else:
+                        task_result = _invoke_resource(resource, effective)
+                    if is_jsonata_task:
+                        if inspection_level in ("DEBUG", "TRACE"):
+                            inspection_data["result"] = json.dumps(task_result)
+                        output = _apply_jsonata_output(
+                            state_def, input_data, ctx, result=task_result, default=task_result)
+                    else:
+                        task_result = _apply_result_selector(state_def, task_result)
 
-                    if inspection_level in ("DEBUG", "TRACE"):
-                        inspection_data["result"] = json.dumps(task_result)
-                        inspection_data["afterResultSelector"] = json.dumps(task_result)
+                        if inspection_level in ("DEBUG", "TRACE"):
+                            inspection_data["result"] = json.dumps(task_result)
+                            inspection_data["afterResultSelector"] = json.dumps(task_result)
 
-                    output = _apply_result_path(state_def, input_data, task_result)
+                        output = _apply_result_path(state_def, input_data, task_result)
 
-                    if inspection_level in ("DEBUG", "TRACE"):
-                        inspection_data["afterResultPath"] = json.dumps(output)
+                        if inspection_level in ("DEBUG", "TRACE"):
+                            inspection_data["afterResultPath"] = json.dumps(output)
 
-                    output = _apply_output_path(state_def, output, ctx)
+                        output = _apply_output_path(state_def, output, ctx)
                     result = {"status": "SUCCEEDED", "output": json.dumps(output)}
                     next_state = _next_or_end(state_def)
                     if next_state:
@@ -1645,11 +1815,36 @@ def _test_state(data):
                             "status": "CAUGHT_ERROR",
                             "output": json.dumps(output),
                             "error": err.error,
-                            "cause": err.cause,
                             "nextState": catcher["Next"],
                         }
+                        if err.cause is not None:
+                            result["cause"] = err.cause
                     else:
-                        result = {"status": "FAILED", "error": err.error, "cause": err.cause}
+                        retriers = state_def.get("Retry", [])
+                        retrier, retrier_idx = _find_matching_retrier(retriers, err.error, {})
+                        retry_config = data.get("stateConfiguration", {})
+                        retry_count = retry_config.get("retrierRetryCount", 0)
+                        if retrier is not None and retry_count < retrier.get("MaxAttempts", 3):
+                            interval = retrier.get("IntervalSeconds", 1)
+                            backoff = retrier.get("BackoffRate", 2.0)
+                            result = {"status": "RETRIABLE", "error": err.error}
+                            if err.cause is not None:
+                                result["cause"] = err.cause
+                            if inspection_level in ("DEBUG", "TRACE"):
+                                inspection_data["errorDetails"] = {
+                                    "retryBackoffIntervalSeconds": int(interval * (backoff ** retry_count)),
+                                    "retryIndex": retrier_idx,
+                                }
+                        else:
+                            result = {"status": "FAILED", "error": err.error}
+                            if err.cause is not None:
+                                result["cause"] = err.cause
+                finally:
+                    if http_trace:
+                        if "request" in http_trace:
+                            inspection_data["request"] = http_trace["request"]
+                        if "response" in http_trace:
+                            inspection_data["response"] = http_trace["response"]
         else:
             return error_response_json("InvalidDefinition", f"Unsupported state type: {state_type}", 400)
 
@@ -1667,7 +1862,8 @@ def _test_state(data):
 # ---------------------------------------------------------------------------
 
 def _validate_state_machine_definition(data):
-    return json_response({"result": "OK", "diagnostics": []})
+    found = _structure_diagnostics(data.get("definition"))
+    return json_response({"result": "FAIL" if found else "OK", "diagnostics": found, "truncated": False})
 
 
 # ===================================================================
@@ -1774,7 +1970,8 @@ def _run_execution(exec_arn):
         return
 
     try:
-        definition = json.loads(sm["definition"])
+        definition = json.loads(
+            (_state_machine_versions.get(execution.get("stateMachineVersionArn")) or sm)["definition"])
     except json.JSONDecodeError:
         _fail_execution(execution, "InvalidDefinition",
                         "Could not parse state machine definition")
@@ -1996,12 +2193,26 @@ def _execute_task(state_def, raw_input, execution, ctx):
             if query_language == "JSONata":
                 effective = _apply_jsonata_arguments(state_def, raw_input, ctx)
 
-            _add_event(execution, "TaskScheduled", {
-                "taskScheduledEventDetails": {
-                    "resourceType": "lambda" if "lambda" in resource else "states",
-                    "resource": resource,
-                },
-            })
+            if resource == "arn:aws:states:::http:invoke":
+                sched_details = {
+                    "resourceType": "http",
+                    "resource": "invoke",
+                    "region": get_region(),
+                    "parameters": json.dumps(effective, separators=(",", ":")),
+                }
+                if "TimeoutSeconds" in state_def:
+                    sched_details["timeoutInSeconds"] = state_def["TimeoutSeconds"]
+                _add_event(execution, "TaskScheduled", {"taskScheduledEventDetails": sched_details})
+                _add_event(execution, "TaskStarted", {
+                    "taskStartedEventDetails": {"resourceType": "http", "resource": "invoke"},
+                })
+            else:
+                _add_event(execution, "TaskScheduled", {
+                    "taskScheduledEventDetails": {
+                        "resourceType": "lambda" if "lambda" in resource else "states",
+                        "resource": resource,
+                    },
+                })
 
             if _mock_throw is not None:
                 raise _mock_throw
@@ -2016,12 +2227,21 @@ def _execute_task(state_def, raw_input, execution, ctx):
             else:
                 task_result = _invoke_resource(resource, effective)
 
-            _add_event(execution, "TaskSucceeded", {
-                "taskSucceededEventDetails": {
-                    "output": json.dumps(task_result),
-                    "resource": resource,
-                },
-            })
+            if resource == "arn:aws:states:::http:invoke":
+                _add_event(execution, "TaskSucceeded", {
+                    "taskSucceededEventDetails": {
+                        "resourceType": "http",
+                        "resource": "invoke",
+                        "output": json.dumps(task_result),
+                    },
+                })
+            else:
+                _add_event(execution, "TaskSucceeded", {
+                    "taskSucceededEventDetails": {
+                        "output": json.dumps(task_result),
+                        "resource": resource,
+                    },
+                })
 
             if query_language == "JSONata":
                 output = _apply_jsonata_output(
@@ -2043,12 +2263,22 @@ def _execute_task(state_def, raw_input, execution, ctx):
 
         except _ExecutionError as err:
             last_error = err
-            _add_event(execution, "TaskFailed", {
-                "taskFailedEventDetails": {
-                    "error": err.error, "cause": err.cause,
-                    "resource": resource,
-                },
-            })
+            if resource == "arn:aws:states:::http:invoke":
+                _add_event(execution, "TaskFailed", {
+                    "taskFailedEventDetails": {
+                        "resourceType": "http",
+                        "resource": "invoke",
+                        "error": err.error,
+                        "cause": err.cause,
+                    },
+                })
+            else:
+                _add_event(execution, "TaskFailed", {
+                    "taskFailedEventDetails": {
+                        "error": err.error, "cause": err.cause,
+                        "resource": resource,
+                    },
+                })
 
             retrier, retrier_idx = _find_matching_retrier(
                 retriers, err.error, retry_counts)
@@ -2265,6 +2495,10 @@ def _call_lambda(func_ref, event):
     exec_record = lambda_svc._execution_record_for_config(func, config)
     result = lambda_svc._execute_function_with_config_scope(exec_record, event)
 
+    if result.get("service_error"):
+        # Lambda itself failed (Invoke answered 500 ServiceException); Step Functions names it Lambda.<ErrorName>.
+        body = result.get("body") or {}
+        raise _ExecutionError("Lambda.ServiceException", body.get("message", "") if isinstance(body, dict) else str(body))
     if result.get("error"):
         body = result.get("body", {})
         if isinstance(body, dict):
@@ -4083,6 +4317,11 @@ def _invoke_sqs_send_message(resource, input_data):
             payload["MessageBody"] = json.dumps(body)
         result = sqs._act_send_message(payload, url)
         return result
+    except sqs._KmsErr as e:
+        raise _ExecutionError(
+            f"SQS.{e.code}Exception",
+            f"{e.message} (Service: AmazonSQS; Status Code: 400; Error Code: "
+            f"{sqs._QUERY_COMPAT_CODES.get(e.code, e.code)}; Request ID: {new_uuid()}; Proxy: null)")
     except sqs._Err as e:
         raise _ExecutionError(f"SQS.{e.code}", e.message)
 
@@ -4542,6 +4781,12 @@ _EC2_QUERY_LIST_NAMES = {
     "OwnerIds": "Owner",
     "Resources": "ResourceId",
     "RestorableByUserIds": "RestorableBy",
+    "AddTransitGatewayCidrBlocks": "AddTransitGatewayCidrBlocks",
+    "RemoveTransitGatewayCidrBlocks": "RemoveTransitGatewayCidrBlocks",
+    "TransitGatewayAttachmentIds": "TransitGatewayAttachmentIds",
+    "TransitGatewayCidrBlocks": "TransitGatewayCidrBlocks",
+    "TransitGatewayIds": "TransitGatewayIds",
+    "TransitGatewayRouteTableIds": "TransitGatewayRouteTableIds",
     "TunnelOptions": "TunnelOptions",
     "UserIdGroupPairs": "Groups",
     "Versions": "LaunchTemplateVersion",
@@ -4560,6 +4805,11 @@ _EC2_QUERY_LIST_NAMES_BY_PARENT = {
 _EC2_QUERY_LIST_NAMES_BY_ACTION = {
     ("CreateNetworkInterface", "Ipv6Addresses"): "Ipv6Addresses",
     ("CreateNetworkInterface", "PrivateIpAddresses"): "PrivateIpAddresses",
+    ("CreateTransitGatewayRouteTable", "TagSpecifications"): "TagSpecifications",
+    ("CreateTransitGatewayVpcAttachment", "SubnetIds"): "SubnetIds",
+    ("CreateTransitGatewayVpcAttachment", "TagSpecifications"): "TagSpecifications",
+    ("ModifyTransitGatewayVpcAttachment", "AddSubnetIds"): "AddSubnetIds",
+    ("ModifyTransitGatewayVpcAttachment", "RemoveSubnetIds"): "RemoveSubnetIds",
     ("DescribeVpcClassicLinkDnsSupport", "VpcIds"): "VpcIds",
     ("ModifySnapshotAttribute", "GroupNames"): "UserGroup",
 }
@@ -5293,7 +5543,7 @@ def _dispatch_aws_sdk_lambda_rest(service_info, service_name, action, input_data
     if status >= 400:
         try:
             err_data = json.loads(decoded)
-            code = err_data.get("__type") or err_data.get("code") or "ServiceException"
+            code = (err_data.get("__type") or err_data.get("code") or "ServiceException").rsplit("#", 1)[-1]
             msg = err_data.get("message") or err_data.get("Message") or decoded
             raise _ExecutionError(_prefix_sdk_error(service_name, code), msg)
         except _ExecutionError:
@@ -5906,7 +6156,777 @@ def _invoke_events_put_events(resource, input_data):
     return result
 
 
+_HTTP_TASK_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
+_HTTP_TASK_TIMEOUT_SECONDS = 60
+_HTTP_TASK_MAX_RESPONSE_BYTES = 262144
+_HTTP_TASK_ALLOWED_FIELDS = frozenset({
+    "ApiEndpoint", "Method", "Authentication", "InvocationConfig",
+    "Headers", "QueryParameters", "RequestBody", "Transform",
+})
+_HTTP_TASK_ARRAY_FORMATS = ("INDICES", "BRACKETS", "REPEAT", "COMMAS")
+# Exhaustive printable-ASCII sweep on real AWS (2026-11-24, us-west-2): only '%' and ':' are rejected in header names.
+_HTTP_TASK_ILLEGAL_HEADER_CHARS = ("%", ":")
+# Real AWS ConnectionArns carry a trailing /<uuid>; MiniStack's eventbridge.create_connection omits it, so accept both.
+_HTTP_TASK_CONN_ARN_RE = re.compile(
+    r"^arn:aws[a-z-]*:events:([a-z0-9-]+):(\d{12}):connection/[^/\s]+(?:/[^/\s]+)?$"
+)
+# Headers Step Functions rejects during schema validation: ValidateStateMachineDefinition,
+# CreateStateMachine, UpdateStateMachine, TestState (for static Parameters), and at runtime
+# inside the wrapped "The Parameters '...' could not be used to start the Task: [...]" error.
+_HTTP_TASK_SCHEMA_DENIED_HEADERS = frozenset({
+    "authorization", "connection", "content-md5", "expect", "host", "max-forwards", "proxy-authenticate", "server",
+    "te", "trailer", "transfer-encoding", "upgrade", "via", "www-authenticate",
+})
+_HTTP_TASK_DENIED_HEADER_PREFIXES = ("x-amz-", "x-amzn-", "x-forwarded-")
+# Headers Step Functions accepts in a state machine definition but rejects at runtime with a
+# bare States.Runtime cause "The 'Headers' field contains unsupported values: [...]"
+# (AWS capture 2026-11-22, us-west-2).
+_HTTP_TASK_RUNTIME_DENIED_HEADERS = frozenset({
+    "a-im", "accept-charset", "accept-datetime", "accept-encoding", "cache-control", "content-encoding", "date",
+    "forwarded", "from", "http2-settings", "origin", "pragma", "proxy-authorization", "referer", "warning",
+})
+
+
+def _is_jsonata_expr(value):
+    return isinstance(value, str) and value.startswith("{%") and value.endswith("%}")
+
+
+def _http_task_headers_error(headers, *, static=False, jsonata=False) -> str | None:
+    """First schema error for an HTTP Task's Headers field, or None (AWS capture 2026-11-22, us-west-2)."""
+    if headers is None:
+        return None
+    if static and jsonata and _is_jsonata_expr(headers):
+        return None
+    if not isinstance(headers, dict):
+        return "The value of the field 'Headers' has an invalid format"
+    denied = []
+    for key, val in headers.items():
+        if static and not jsonata and isinstance(key, str) and key.endswith(".$"):
+            continue
+        if static and jsonata and _is_jsonata_expr(val):
+            continue
+        if not isinstance(key, str) or not key.strip():
+            return "The 'Headers' field cannot contain empty keys."
+        if val is None:
+            return "The 'Headers' field cannot contain null values."
+        if isinstance(val, dict):
+            return "The 'Headers' field cannot contain nested values."
+        if isinstance(val, list):
+            if any(isinstance(item, (dict, list)) for item in val):
+                return "The 'Headers' field cannot contain nested values."
+            if any(not isinstance(item, str) for item in val):
+                return "'Header' values must be strings or arrays of strings."
+            texts = [key, *val]
+        elif not isinstance(val, str):
+            return "'Header' values must be strings or arrays of strings."
+        else:
+            texts = [key, val]
+        # AWS schema-validates Headers as printable US-ASCII and RFC 7230 token names (captures 2026-11-24).
+        if any(ord(ch) > 127 for text in texts for ch in text):
+            return "The 'Headers' field must only contain US-ASCII characters"
+        if any(ord(ch) < 32 or ord(ch) == 127 for text in texts for ch in text):
+            return "The 'Headers' field must not contain control characters"
+        trimmed = key.strip()
+        bad_chars = [ch for ch in _HTTP_TASK_ILLEGAL_HEADER_CHARS if ch in trimmed]
+        if bad_chars:
+            return f"The 'Headers' field name must not contain illegal characters [{', '.join(bad_chars)}]"
+        if " " in trimmed:
+            return "The 'Headers' field name must not contain illegal whitespace"
+        lower = trimmed.lower()
+        if lower in _HTTP_TASK_SCHEMA_DENIED_HEADERS or lower.startswith(_HTTP_TASK_DENIED_HEADER_PREFIXES):
+            if lower not in denied:
+                denied.append(lower)
+    if denied:
+        return f"The 'Headers' field contains unsupported values: [{', '.join(denied)}]"
+    return None
+
+
+def _http_task_transform_error(transform, *, static=False, jsonata=False) -> str | None:
+    """Schema error for an HTTP Task's Transform field, or None (AWS capture 2026-11-24, us-west-2)."""
+    if transform is None:
+        return None
+    if static and jsonata and _is_jsonata_expr(transform):
+        return None
+    if not isinstance(transform, dict):
+        return "The value of the field 'Transform' has an invalid format"
+
+    def base_key(k):
+        return k[:-2] if (static and not jsonata and isinstance(k, str) and k.endswith(".$")) else k
+
+    def skipped(obj, name):
+        if not static:
+            return False
+        if not jsonata and f"{name}.$" in obj and name not in obj:
+            return True
+        if jsonata and name in obj and _is_jsonata_expr(obj[name]):
+            return True
+        return False
+
+    for k in transform:
+        if base_key(k) not in ("RequestBodyEncoding", "RequestEncodingOptions"):
+            return "The value of the field 'Transform' has an invalid format"
+    if "RequestBodyEncoding" in transform and not skipped(transform, "RequestBodyEncoding"):
+        if transform["RequestBodyEncoding"] not in (None, "NONE", "URL_ENCODED"):
+            return "The value of the field 'Transform' has an invalid format"
+    if "RequestEncodingOptions" in transform and not skipped(transform, "RequestEncodingOptions"):
+        opts = transform["RequestEncodingOptions"]
+        if opts is not None:
+            if not isinstance(opts, dict):
+                return "The value of the field 'Transform' has an invalid format"
+            for k in opts:
+                if base_key(k) != "ArrayFormat":
+                    return "The value of the field 'Transform' has an invalid format"
+            if "ArrayFormat" in opts and not skipped(opts, "ArrayFormat"):
+                if opts["ArrayFormat"] not in (None, *_HTTP_TASK_ARRAY_FORMATS):
+                    return "The value of the field 'Transform' has an invalid format"
+    return None
+
+
+def _http_task_schema_errors(params, *, static=False, jsonata=False) -> list[str]:
+    """Schema-level errors for an HTTP Task's Parameters or Arguments (AWS captures 2026-11-22 & 2026-11-24)."""
+    import urllib.parse
+
+    if not isinstance(params, dict):
+        if static:
+            return []
+        return [
+            "The field 'ApiEndpoint' is required but was missing",
+            "The field 'Method' is required but was missing",
+        ]
+
+    def has_field(obj, name):
+        return name in obj or (static and not jsonata and f"{name}.$" in obj)
+
+    def static_skip(obj, name):
+        if not static:
+            return False
+        if not jsonata and f"{name}.$" in obj and name not in obj:
+            return True
+        if jsonata and name in obj and _is_jsonata_expr(obj[name]):
+            return True
+        return False
+
+    missing = []
+    if not has_field(params, "ApiEndpoint"):
+        missing.append("The field 'ApiEndpoint' is required but was missing")
+    if not has_field(params, "Method"):
+        missing.append("The field 'Method' is required but was missing")
+    if missing:
+        return missing
+
+    if not static_skip(params, "Method"):
+        method_val = params.get("Method")
+        if not (static and method_val is None) and method_val not in _HTTP_TASK_METHODS:
+            return ["The value of the field 'Method' must be one of [GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS]"]
+
+    errors = []
+    for k in params:
+        if static and not jsonata and isinstance(k, str) and k.endswith(".$"):
+            continue
+        if static and jsonata and _is_jsonata_expr(params[k]):
+            continue
+        if k not in _HTTP_TASK_ALLOWED_FIELDS:
+            errors.append(f'The field "{k}" is not supported by Step Functions')
+
+    if "Headers" in params and not static_skip(params, "Headers"):
+        hdr_err = _http_task_headers_error(params["Headers"], static=static, jsonata=jsonata)
+        if hdr_err:
+            errors.append(hdr_err)
+
+    if "Transform" in params and not static_skip(params, "Transform"):
+        tr_err = _http_task_transform_error(params["Transform"], static=static, jsonata=jsonata)
+        if tr_err:
+            errors.append(tr_err)
+
+    if not static_skip(params, "ApiEndpoint"):
+        endpoint = params.get("ApiEndpoint")
+        if static and endpoint is None:
+            pass
+        elif not isinstance(endpoint, str):
+            errors.append("The value for the field 'ApiEndpoint' must be a STRING")
+        elif not endpoint:
+            errors.append("The value for the 'ApiEndpoint' field cannot be empty")
+        else:
+            url = urllib.parse.urlsplit(endpoint)
+            if not url.scheme or not url.netloc:
+                errors.append("The value for the 'ApiEndpoint' field is not valid")
+            elif url.scheme not in ("http", "https"):
+                errors.append("The value for the 'ApiEndpoint' field must have the scheme 'https'")
+            elif url.query:
+                errors.append("The value for the 'ApiEndpoint' field must not contain query parameters")
+
+    has_inv = (params.get("InvocationConfig") is not None) or (
+        static and not jsonata and "InvocationConfig.$" in params
+    )
+    has_auth = (params.get("Authentication") is not None) or (
+        static and not jsonata and "Authentication.$" in params
+    )
+    if has_inv and has_auth:
+        errors.append("The field 'InvocationConfig' cannot be used with 'Authentication'")
+    elif not has_inv and not has_auth:
+        errors.append("The field must contain exactly one of 'InvocationConfig' or 'Authentication'")
+        errors.append("The field 'InvocationConfig.ConnectionArn' is required but was missing")
+    else:
+        auth_key = "InvocationConfig" if has_inv else "Authentication"
+        if not static_skip(params, auth_key):
+            auth_obj = params.get(auth_key)
+            if not isinstance(auth_obj, dict):
+                errors.append("The field 'InvocationConfig.ConnectionArn' is required but was missing")
+            else:
+                extra_auth = [
+                    k for k in auth_obj
+                    if (k[:-2] if (static and not jsonata and isinstance(k, str) and k.endswith(".$")) else k)
+                    != "ConnectionArn"
+                ]
+                if extra_auth:
+                    errors.append(f"The value of the field '{auth_key}' has an invalid format")
+                elif not static_skip(auth_obj, "ConnectionArn"):
+                    if not has_field(auth_obj, "ConnectionArn") or auth_obj.get("ConnectionArn") is None:
+                        errors.append(f"The field '{auth_key}.ConnectionArn' is required but was missing")
+                    elif not isinstance(auth_obj.get("ConnectionArn"), str):
+                        errors.append(f"The value of the field '{auth_key}' has an invalid format")
+                    elif not auth_obj["ConnectionArn"]:
+                        errors.append("The value for the 'ConnectionArn' field must have a minimum length of 1")
+                    else:
+                        m = _HTTP_TASK_CONN_ARN_RE.match(auth_obj["ConnectionArn"])
+                        if not m:
+                            errors.append("The value for the 'ConnectionArn' field is not valid")
+                        elif m.group(1) != get_region():
+                            errors.append(
+                                f"The value for the 'ConnectionArn' field has region {m.group(1)} "
+                                f"but must be the same region as the state machine ({get_region()})"
+                            )
+
+    return errors
+
+
+def _http_task_state_diagnostics(state, state_path, query_language) -> list:
+    if state.get("Type") != "Task" or state.get("Resource") != "arn:aws:states:::http:invoke":
+        return []
+    ql = state.get("QueryLanguage") or query_language
+    is_jsonata = ql == "JSONata"
+    field = "Arguments" if is_jsonata else "Parameters"
+    if field not in state:
+        if is_jsonata:
+            return []
+        return [{"severity": "ERROR", "code": "SCHEMA_VALIDATION_FAILED",
+                 "message": "Parameters field is required for resource ARN: arn:aws:states:::http:invoke",
+                 "location": f"{state_path}/Resource"}]
+    params = state.get(field)
+    if is_jsonata and _is_jsonata_expr(params):
+        return []
+    return [
+        {"severity": "ERROR", "code": "SCHEMA_VALIDATION_FAILED",
+         "message": message, "location": f"{state_path}/{field}"}
+        for message in _http_task_schema_errors(params, static=True, jsonata=is_jsonata)
+    ]
+
+
+def _http_task_tree_diagnostics(states, states_path, query_language) -> list:
+    out = []
+    for name, state in states.items():
+        if not isinstance(state, dict):
+            continue
+        state_path = f"{states_path}/{_pointer(name)}"
+        out.extend(_http_task_state_diagnostics(state, state_path, query_language))
+        state_ql = state.get("QueryLanguage") or query_language
+        if state.get("Type") == "Parallel" and isinstance(state.get("Branches"), list):
+            for idx, branch in enumerate(state["Branches"]):
+                if isinstance(branch, dict) and isinstance(branch.get("States"), dict):
+                    out.extend(_http_task_tree_diagnostics(
+                        branch["States"], f"{state_path}/Branches[{idx}]/States",
+                        branch.get("QueryLanguage") or state_ql))
+        elif state.get("Type") == "Map":
+            for sub_key in ("ItemProcessor", "Iterator"):
+                sub = state.get(sub_key)
+                if isinstance(sub, dict) and isinstance(sub.get("States"), dict):
+                    out.extend(_http_task_tree_diagnostics(
+                        sub["States"], f"{state_path}/{sub_key}/States",
+                        sub.get("QueryLanguage") or state_ql))
+    return out
+# Step Functions' own phrase for a status code: the StatusText of a result and the Cause of a failed call. It is not
+# the phrase the server sent, and a code that is not here (418, 599) has none.
+_HTTP_TASK_STATUS_TEXT = {
+    200: "OK", 201: "Created", 202: "Accepted", 203: "Non Authoritative Information", 204: "No Content",
+    205: "Reset Content", 206: "Partial Content", 207: "Multi-Status", 208: "Already Reported", 226: "IM Used",
+    300: "Multiple Choices", 301: "Moved Permanently", 302: "Moved Temporarily", 303: "See Other",
+    304: "Not Modified", 305: "Use Proxy", 307: "Temporary Redirect", 308: "Permanent Redirect",
+    400: "Bad Request", 401: "Unauthorized", 402: "Payment Required", 403: "Forbidden", 404: "Not Found",
+    405: "Method Not Allowed", 406: "Not Acceptable", 407: "Proxy Authentication Required", 408: "Request Timeout",
+    409: "Conflict", 410: "Gone", 411: "Length Required", 412: "Precondition Failed", 413: "Request Too Long",
+    414: "Request-URI Too Long", 415: "Unsupported Media Type", 416: "Requested Range Not Satisfiable",
+    417: "Expectation Failed", 420: "Method Failure", 421: "Misdirected Request", 422: "Unprocessable Content", 423: "Locked",
+    424: "Failed Dependency", 425: "Too Early", 426: "Upgrade Required", 428: "Precondition Required",
+    429: "Too Many Requests", 431: "Request Header Fields Too Large", 451: "Unavailable For Legal Reasons",
+    500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable",
+    504: "Gateway Timeout", 505: "Http Version Not Supported", 506: "Variant Also Negotiates",
+    507: "Insufficient Storage", 508: "Loop Detected", 510: "Not Extended", 511: "Network Authentication Required",
+}
+
+
+def _http_task_query_pairs(key, value, array_format="INDICES"):
+    """One QueryParameters / URL_ENCODED entry as (name, text) pairs."""
+    if isinstance(value, dict):
+        for name, item in value.items():
+            yield from _http_task_query_pairs(f"{key}[{name}]", item, array_format)
+    elif isinstance(value, list):
+        if array_format == "COMMAS":
+            yield key, ",".join(
+                item if isinstance(item, str) else json.dumps(item, separators=(",", ":")) for item in value
+            )
+        elif array_format == "BRACKETS":
+            for item in value:
+                yield from _http_task_query_pairs(f"{key}[]", item, array_format)
+        elif array_format == "REPEAT":
+            for item in value:
+                yield from _http_task_query_pairs(key, item, array_format)
+        else:
+            for index, item in enumerate(value):
+                yield from _http_task_query_pairs(f"{key}[{index}]", item, array_format)
+    else:
+        yield key, value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+
+
+def _http_task_form_encode(value, array_format="INDICES") -> str:
+    import urllib.parse
+
+    if isinstance(value, dict):
+        items = value.items()
+    elif isinstance(value, list):
+        items = ((str(i), item) for i, item in enumerate(value))
+    else:
+        return ""
+    pairs = [pair for name, item in items for pair in _http_task_query_pairs(name, item, array_format)]
+    return "&".join(
+        f"{urllib.parse.quote(name, safe='')}={urllib.parse.quote(text, safe='')}" for name, text in pairs
+    )
+
+
+def _invoke_http_endpoint(resource, input_data, *, trace=None, reveal_secrets=False):
+    """arn:aws:states:::http:invoke — call an HTTP API through an EventBridge connection.
+
+    Where MiniStack differs from AWS on purpose: AWS takes only an https ApiEndpoint on a public domain name with no
+    port, and refuses http, an IP address, localhost and a port. A local API is none of those, so they are accepted
+    here, as API destinations accept them. ConnectionArn also accepts MiniStack's name-only format alongside AWS's
+    /<uuid> format.
+    """
+    import codecs
+    import socket
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    from ministack.services import eventbridge
+
+    def parameter_error(message):
+        parameters = json.dumps(input_data, separators=(",", ":"))
+        return _ExecutionError(
+            "States.Runtime", f"The Parameters '{parameters}' could not be used to start the Task: [{message}]")
+
+    if isinstance(input_data, dict):
+        null_required = [f for f in ("ApiEndpoint", "Method") if f in input_data and input_data[f] is None]
+        if null_required:
+            raise _ExecutionError("States.Runtime", f"Required fields [{', '.join(null_required)}] are missing.")
+
+    schema_errors = _http_task_schema_errors(input_data)
+    if schema_errors:
+        raise parameter_error(", ".join(schema_errors))
+    task_headers = input_data.get("Headers") or {}
+    runtime_denied = list(dict.fromkeys(
+        name.lower() for name in task_headers if name.lower() in _HTTP_TASK_RUNTIME_DENIED_HEADERS
+    ))
+    if runtime_denied:
+        raise _ExecutionError(
+            "States.Runtime",
+            f"The 'Headers' field contains unsupported values: [{', '.join(runtime_denied)}]",
+        )
+
+    url = urllib.parse.urlsplit(input_data["ApiEndpoint"])
+    raw_path = url.path or "/"
+    encoded_path = urllib.parse.quote(raw_path, safe="/:@!$&'()*+,-._~")
+    base_endpoint = urllib.parse.urlunsplit((url.scheme, url.netloc, encoded_path, "", ""))
+    auth_cfg = input_data.get("InvocationConfig") or input_data.get("Authentication")
+    conn_arn = auth_cfg["ConnectionArn"]
+    # QueryParameters accepts an object or array (0=v0&1=v1); other shapes are ignored (AWS capture 2026-11-24).
+    raw_qp = input_data.get("QueryParameters")
+    if isinstance(raw_qp, dict):
+        task_query = raw_qp
+    elif isinstance(raw_qp, list):
+        task_query = {str(i): v for i, v in enumerate(raw_qp)}
+    else:
+        task_query = {}
+
+    # arn:aws:events:<region>:<account>:connection/<name>[/<uuid>]
+    conn_name = conn_arn.split(":connection/", 1)[-1].split("/", 1)[0]
+    conn = eventbridge._connections.get(conn_name)
+    if conn is None:
+        raise _ExecutionError("Events.ConnectionResource.ResourceNotFound", "Connection resource not found.")
+    if conn.get("ConnectionState") != "AUTHORIZED":
+        raise _ExecutionError(
+            "Events.ConnectionResource.InvalidConnectionState",
+            "Connection resource is not authorized. This is likely a configuration issue with your connection.")
+
+    # The connection's own parameters win over the task's, for a header whatever its case.
+    invocation = (conn.get("AuthParameters") or {}).get("InvocationHttpParameters") or {}
+    conn_query = eventbridge._connection_params_map(invocation.get("QueryStringParameters"))
+    conn_body = eventbridge._connection_params_map(invocation.get("BodyParameters"))
+    fixed_headers = [
+        ("User-Agent", f"Amazon|StepFunctions|HttpInvoke|{get_region()}"),
+        ("Range", "bytes=0-262144"),
+    ]
+    fixed_lower = {"user-agent", "range"}
+    # A task cannot replace User-Agent or Range; leading/trailing whitespace on keys is trimmed.
+    task_hdr_pairs = [
+        (name.strip(), ", ".join(value) if isinstance(value, list) else value)
+        for name, value in task_headers.items()
+        if name.strip().lower() not in fixed_lower
+    ]
+    conn_hdr_map = {
+        name.lower(): (name, value)
+        for name, value in eventbridge._connection_params_map(invocation.get("HeaderParameters")).items()
+        if name.lower() not in fixed_lower
+    }
+
+    has_task_body = "RequestBody" in input_data
+    task_body = input_data.get("RequestBody")
+    if conn_body:
+        if has_task_body and not isinstance(task_body, dict):
+            raise _ExecutionError(
+                "States.Runtime", "Cannot merge connection body authorization parameters with request body.")
+        body = {**(task_body if has_task_body else {}), **conn_body}
+        has_body_to_send = True
+    else:
+        body = task_body
+        has_body_to_send = has_task_body
+
+    transform = input_data.get("Transform") or {}
+    url_encoded = isinstance(transform, dict) and transform.get("RequestBodyEncoding") == "URL_ENCODED"
+    array_format = (
+        ((transform.get("RequestEncodingOptions") or {}).get("ArrayFormat") or "INDICES")
+        if isinstance(transform, dict)
+        else "INDICES"
+    )
+
+    def serialize_body(val):
+        if url_encoded and isinstance(val, (dict, list)):
+            return _http_task_form_encode(val, array_format)
+        if isinstance(val, str):
+            return val
+        return json.dumps(val, separators=(",", ":"))
+
+    data = None
+    body_text = None
+    task_body_text = None
+    default_content_type = None
+    if has_body_to_send:
+        body_text = serialize_body(body)
+        data = body_text.encode("utf-8")
+        default_content_type = (
+            "application/json; charset=UTF-8" if (has_task_body and isinstance(task_body, dict)) else "*/*; charset=UTF-8"
+        )
+        task_body_text = serialize_body(task_body if has_task_body else {})
+
+    def build_url_pairs(pairs):
+        if not pairs:
+            return base_endpoint
+        encoded = "&".join(
+            f"{urllib.parse.quote(name, safe='')}={urllib.parse.quote(text, safe='')}" for name, text in pairs
+        )
+        return f"{base_endpoint}?{encoded}"
+
+    task_query_pairs = [
+        pair for name, value in task_query.items() for pair in _http_task_query_pairs(name, value)
+    ]
+    conn_query_pairs = [
+        pair for name, value in conn_query.items() for pair in _http_task_query_pairs(name, value)
+    ]
+    conn_query_keys = {name for name, _ in conn_query_pairs}
+    task_endpoint = build_url_pairs(task_query_pairs)
+    endpoint = build_url_pairs([p for p in task_query_pairs if p[0] not in conn_query_keys] + conn_query_pairs)
+    token_key = (get_account_id(), get_region(), conn_name)
+    is_oauth = conn.get("AuthorizationType") == "OAUTH_CLIENT_CREDENTIALS"
+
+    def send(auth_headers):
+        auth_hdr_map = {
+            name.lower(): (name, value)
+            for name, value in auth_headers.items()
+            if name.lower() not in fixed_lower
+        }
+        task_trace_dict = {name: [value] for name, value in task_hdr_pairs}
+        for name, value in fixed_headers:
+            task_trace_dict[name] = [value]
+
+        wire_trace_dict = {
+            name: [value]
+            for name, value in task_hdr_pairs
+            if name.lower() not in conn_hdr_map and name.lower() not in auth_hdr_map
+        }
+        for low, (name, value) in conn_hdr_map.items():
+            if low not in auth_hdr_map:
+                wire_trace_dict[name] = [value]
+        for name, value in auth_hdr_map.values():
+            wire_trace_dict[name] = [value]
+        for name, value in fixed_headers:
+            wire_trace_dict[name] = [value]
+
+        if trace is not None:
+            # TestState TRACE omits all connection-supplied headers, query params, and body params unless
+            # revealSecrets=True, and does not list the auto-defaulted Content-Type (AWS capture 2026-11-24, us-west-2).
+            shown_headers = wire_trace_dict if reveal_secrets else task_trace_dict
+            req_trace = {
+                "protocol": url.scheme,
+                "method": input_data["Method"],
+                "url": endpoint if reveal_secrets else task_endpoint,
+                "headers": json.dumps(shown_headers, separators=(",", ":")),
+            }
+            shown_body = body_text if reveal_secrets else task_body_text
+            if shown_body is not None:
+                req_trace["body"] = shown_body
+            trace["request"] = req_trace
+
+        conn_denied = [
+            low for low in conn_hdr_map
+            if low not in auth_hdr_map and (
+                low in _HTTP_TASK_RUNTIME_DENIED_HEADERS
+                or low in _HTTP_TASK_SCHEMA_DENIED_HEADERS
+                or low.startswith(_HTTP_TASK_DENIED_HEADER_PREFIXES)
+            )
+        ]
+        if conn_denied:
+            raise _ExecutionError(
+                "States.Runtime",
+                f"The 'Headers' field contains unsupported values: [{', '.join(conn_denied)}]",
+            )
+
+        if any(name.lower() == "content-length" for name in wire_trace_dict) or (
+            input_data["Method"] == "OPTIONS" and data is not None
+        ):
+            raise _ExecutionError(
+                "States.Runtime", "AWS Step Functions experienced an internal failure while calling the service http"
+            )
+
+        # Collapse duplicate-case task headers with ',' for urllib (matches AWS wire behavior on {"X-Dup":"1","x-dup":"2"}).
+        wire_by_lower = {}
+        for name, value in task_hdr_pairs:
+            low = name.lower()
+            if low in conn_hdr_map or low in auth_hdr_map:
+                continue
+            if low in wire_by_lower:
+                prev_name, prev_val = wire_by_lower[low]
+                wire_by_lower[low] = (prev_name, f"{prev_val},{value}")
+            else:
+                wire_by_lower[low] = (name, value)
+        for low, pair in conn_hdr_map.items():
+            if low not in auth_hdr_map:
+                wire_by_lower[low] = pair
+        for low, pair in auth_hdr_map.items():
+            wire_by_lower[low] = pair
+        for name, value in fixed_headers:
+            wire_by_lower[name.lower()] = (name, value)
+
+        req_headers = dict(wire_by_lower.values())
+        if default_content_type and "content-type" not in wire_by_lower:
+            req_headers["Content-Type"] = default_content_type
+        def read_capped(resp):
+            import http.client
+
+            limit = _HTTP_TASK_MAX_RESPONSE_BYTES + 1
+            chunks = []
+            total = 0
+            while total < limit:
+                chunk = resp.read(min(65536, limit - total))
+                if not chunk:
+                    remaining = getattr(resp, "length", None)
+                    if remaining is None:
+                        remaining = getattr(getattr(resp, "fp", None), "length", None)
+                    if remaining is not None and remaining > 0:
+                        raise http.client.IncompleteRead(b"".join(chunks), remaining)
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            return b"".join(chunks)
+
+        request = urllib.request.Request(endpoint, data=data, method=input_data["Method"], headers=req_headers)
+        try:
+            try:
+                with eventbridge._http_open(request, timeout=_HTTP_TASK_TIMEOUT_SECONDS) as response:
+                    return response.status, response.headers, read_capped(response)
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.headers, read_capped(exc)
+        except OSError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, socket.gaierror):
+                raise _ExecutionError(
+                    "States.Http.IpError", f"Unable to resolve domain '{url.hostname}' to IpV4 address.") from None
+            if isinstance(reason, TimeoutError):
+                raise _ExecutionError("States.Http.Socket", "Request timed out.") from None
+            # AWS cannot reach a closed local port (it refuses localhost and ports), so it has no answer to copy here.
+            raise _ExecutionError("States.Http.Socket", str(reason)) from None
+        except Exception as exc:
+            raise _ExecutionError("States.Http.Socket", str(exc)) from None
+
+    try:
+        auth_headers = eventbridge._connection_auth_headers(conn, token_key)
+    except Exception:
+        eventbridge._evict_oauth_token(conn_name)
+        raise _ExecutionError(
+            "Events.ConnectionResource.InvalidConnectionState",
+            "Connection resource is not authorized. This is likely a configuration issue with your connection.",
+        ) from None
+
+    status, response_headers, raw = send(auth_headers)
+    if status == 401 and is_oauth:
+        # On 401 with OAuth, real AWS retries once and triggers EventBridge token refresh rather than immediately
+        # deauthorizing the connection (AWS capture 2026-11-24, us-west-2). Refresh synchronously here, matching
+        # EventBridge API destinations.
+        try:
+            refreshed = eventbridge._connection_auth_headers(conn, token_key, force_refresh=True)
+        except Exception:
+            eventbridge._evict_oauth_token(conn_name)
+        else:
+            status, response_headers, raw = send(refreshed)
+
+    if len(raw) > _HTTP_TASK_MAX_RESPONSE_BYTES:
+        raise _ExecutionError(
+            "States.DataLimitExceeded",
+            "The state/task 'http' returned a result with a size exceeding the maximum number of bytes service limit.",
+        )
+
+    resp_hdr_map = {}
+    seen_resp_lower = set()
+    for name in response_headers.keys():
+        low = name.lower()
+        if low not in seen_resp_lower:
+            seen_resp_lower.add(low)
+            resp_hdr_map[name] = response_headers.get_all(name)
+
+    has_resp_body = input_data["Method"] != "HEAD" and status not in (204, 304)
+    raw_ct = response_headers.get("Content-Type")
+    raw_media_type = raw_ct.split(";", 1)[0].strip() if raw_ct else ""
+    explicit_charset = response_headers.get_content_charset()
+    charset_valid = True
+    if explicit_charset:
+        try:
+            codecs.lookup(explicit_charset)
+        except LookupError:
+            charset_valid = False
+
+    status_text = _HTTP_TASK_STATUS_TEXT.get(status)
+    if trace is not None:
+        resp_trace = {
+            "protocol": url.scheme,
+            "statusCode": str(status),
+            "headers": json.dumps(resp_hdr_map, separators=(",", ":")),
+        }
+        if status_text:
+            resp_trace["statusMessage"] = status_text
+        if has_resp_body and charset_valid:
+            # AWS TRACE decodes response.body using the explicit charset, or ASCII with replacement when omitted.
+            resp_trace["body"] = raw.decode(explicit_charset or "ascii", errors="replace")
+        trace["response"] = resp_trace
+
+    if status == 401 and not is_oauth:
+        conn["ConnectionState"] = "DEAUTHORIZED"
+        conn["StateReason"] = ("Request failed due to Unauthorized access. Authorization could not be granted "
+                               "using the credentials provided in the request.")
+        eventbridge._evict_oauth_token(conn_name)
+    if not 200 <= status < 300:
+        raise _ExecutionError(f"States.Http.StatusCode.{status}", status_text)
+    if has_resp_body and not charset_valid:
+        raise _ExecutionError(
+            "States.Runtime", "AWS Step Functions experienced an internal failure while calling the service http"
+        )
+    if raw and (
+        raw_media_type == "application/octet-stream"
+        or raw_media_type.startswith(("image/", "video/", "audio/"))
+    ):
+        raise _ExecutionError(
+            "States.Runtime",
+            f"Unsupported response content-type '{raw_ct}'. Please see documentation for list of unsupported content-types.",
+        )
+
+    result = {
+        "Headers": resp_hdr_map,
+        "StatusCode": status,
+    }
+    if status_text:
+        result["StatusText"] = status_text
+    if has_resp_body:
+        body_bytes = raw
+        raw_ce = response_headers.get("Content-Encoding")
+        if raw_ce and body_bytes:
+            import zlib
+
+            enc = raw_ce.strip()
+            if enc == "gzip":
+                wbits = 16 + zlib.MAX_WBITS
+            elif enc == "deflate":
+                wbits = zlib.MAX_WBITS
+            elif enc != "br" or brotli is None:
+                raise _ExecutionError(
+                    "States.Http.InvalidCompressionType",
+                    "Invalid Compression type received from the server",
+                )
+            try:
+                if enc == "br":
+                    body_bytes = brotli.decompress(body_bytes)
+                    over = len(body_bytes) > _HTTP_TASK_MAX_RESPONSE_BYTES
+                else:
+                    decomp = zlib.decompressobj(wbits)
+                    body_bytes = decomp.decompress(body_bytes, _HTTP_TASK_MAX_RESPONSE_BYTES + 1)
+                    if len(body_bytes) <= _HTTP_TASK_MAX_RESPONSE_BYTES:
+                        body_bytes += decomp.flush(_HTTP_TASK_MAX_RESPONSE_BYTES + 1 - len(body_bytes))
+                    over = len(body_bytes) > _HTTP_TASK_MAX_RESPONSE_BYTES or bool(decomp.unconsumed_tail)
+            except Exception:
+                raise _ExecutionError(
+                    "States.Http.FailedToParseResponse", "Failed to parse HTTP response"
+                ) from None
+            if over:
+                raise _ExecutionError(
+                    "States.DataLimitExceeded",
+                    "The state/task 'http' returned a result with a size exceeding the maximum number of bytes service limit.",
+                )
+        try:
+            decoded = body_bytes.decode(explicit_charset or "utf-8", errors="strict")
+        except UnicodeDecodeError:
+            raise _ExecutionError(
+                "States.Runtime",
+                "Response from HTTP request cannot be read as a valid String. "
+                "This is likely caused by the response being binary/image/video/audio data.",
+            ) from None
+        if raw_media_type == "application/json" and decoded != "":
+            stripped = decoded.lstrip()
+            if not stripped:
+                result["ResponseBody"] = None
+            else:
+                def _reject_constant(token):
+                    raise ValueError(f"Unsupported JSON constant: {token}")
+
+                try:
+                    parsed, end = json.JSONDecoder(parse_constant=_reject_constant).raw_decode(stripped)
+                    if (
+                        (isinstance(parsed, (int, float, bool)) or parsed is None)
+                        and end < len(stripped)
+                        and not stripped[end].isspace()
+                        and stripped[end] not in '{["}],:'
+                    ):
+                        result["ResponseBody"] = decoded
+                    else:
+                        result["ResponseBody"] = parsed
+                except ValueError:
+                    result["ResponseBody"] = decoded
+        else:
+            result["ResponseBody"] = decoded
+    if len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > _HTTP_TASK_MAX_RESPONSE_BYTES:
+        raise _ExecutionError(
+            "States.DataLimitExceeded",
+            "The state/task 'http' returned a result with a size exceeding the maximum number of bytes service limit.",
+        )
+    return result
+
+
 _SERVICE_DISPATCH = {
+    "arn:aws:states:::http:invoke": _invoke_http_endpoint,
     "arn:aws:states:::sqs:sendMessage": _invoke_sqs_send_message,
     "arn:aws:states:::sns:publish": _invoke_sns_publish,
     "arn:aws:states:::events:putEvents": _invoke_events_put_events,
@@ -5967,8 +6987,8 @@ def _publish_state_machine_version(data):
     if requested_revision and requested_revision != sm.get("revisionId"):
         return error_response_json(
             "ConflictException",
-            "Request cannot be applied because the state machine's "
-            "revisionId has changed since the supplied revisionId was read.",
+            f"Failed to publish the State Machine version for revision {requested_revision}. "
+            f"The current State Machine revision is {sm.get('revisionId')}.",
             400,
         )
 
@@ -6045,10 +7065,7 @@ def _list_state_machine_versions(data):
     # AWS returns versions in descending creationDate order (newest first).
     matching.sort(key=lambda v: v["creationDate"], reverse=True)
 
-    max_results = data.get("maxResults") or len(matching)
-    return json_response({
-        "stateMachineVersions": matching[:max_results],
-    })
+    return _offset_page(data, "stateMachineVersions", matching)
 
 
 # ---------------------------------------------------------------------------
@@ -6244,7 +7261,4 @@ def _list_state_machine_aliases(data):
         })
     matching.sort(key=lambda a: a["creationDate"], reverse=True)
 
-    max_results = data.get("maxResults") or len(matching)
-    return json_response({
-        "stateMachineAliases": matching[:max_results],
-    })
+    return _offset_page(data, "stateMachineAliases", matching)

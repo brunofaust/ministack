@@ -58,8 +58,10 @@ def _version() -> str:
             _VERSION = "dev"
     return _VERSION
 
-# Matches host headers like "{apiId}.execute-api.<host>" or "{apiId}.execute-api.<host>:4566"
-_EXECUTE_API_RE = re.compile(r"^([a-f0-9]{8})\.execute-api\." + re.escape(_MINISTACK_HOST) + r"(?::\d+)?$")
+# Matches host headers like "{apiId}.execute-api.<host>[:port]" or AWS's "{apiId}.execute-api.<region>.amazonaws.com"
+_EXECUTE_API_RE = re.compile(
+    r"^([a-f0-9]{8})\.execute-api\.(?:[a-z0-9-]+\.amazonaws\.com|" + re.escape(_MINISTACK_HOST) + r")(?::\d+)?$"
+)
 # A distribution's DomainName: <label>.cloudfront.net, or <label>.cloudfront.<MINISTACK_HOST>.
 _CLOUDFRONT_HOST_RE = re.compile(
     r"^([a-z0-9]+)\.cloudfront\.(?:net|" + re.escape(_MINISTACK_HOST) + r")(?::\d+)?$"
@@ -233,7 +235,7 @@ _NON_S3_VHOST_NAMES = frozenset(
 )
 
 from ministack.core import container_reaper
-from ministack.core.concurrency import spawn_background
+from ministack.core.concurrency import run_reentrant, spawn_background
 from ministack.core.hypercorn_compat import install as _install_hypercorn_compat
 from ministack.core.iam_evaluator import (
     AmbiguousAccessKeyError,
@@ -347,6 +349,29 @@ class _ErrorModule:
 
     def reset(self):
         pass
+
+
+# SNS names the topic in these denials and spells the action SNS:<name> (AWS capture).
+_SNS_NAMED_DENIALS = frozenset(f"sns:{a}" for a in (
+    "TagResource", "UntagResource", "ListTagsForResource", "GetSubscriptionAttributes", "SetSubscriptionAttributes",
+    "Unsubscribe"))
+_PASSES_ROLE = frozenset({"lambda:CreateFunction", "lambda:UpdateFunctionConfiguration"})
+
+
+def _safe_json(body: bytes):
+    try:
+        data = json.loads(body or b"{}")
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _safe_body_field(body: bytes, field: str):
+    try:
+        data = json.loads(body or b"{}")
+    except (ValueError, TypeError):
+        return None
+    return data.get(field) if isinstance(data, dict) else None
 
 
 def _get_module(name: str):
@@ -1061,6 +1086,8 @@ async def _handle_cognito_get_request(method: str, path: str, headers: dict, que
         return _get_module("cognito").handle_oauth2_userinfo(method, path, headers, b"", query_params)
     if path == "/logout" and method == "GET":
         return _get_module("cognito").handle_logout(method, path, headers, query_params)
+    if path == "/forgotPassword" and method == "GET":
+        return _get_module("cognito").handle_forgot_password_page(method, path, headers, query_params)
     return None
 
 
@@ -1394,6 +1421,10 @@ async def _handle_pre_body_request(method: str, path: str, headers: dict, query_
     if response is not None:
         return response
 
+    response = _handle_elb_public_key_request(method, path, host)
+    if response is not None:
+        return response
+
     return await _handle_admin_reset(path, method, query_params)
 
 
@@ -1413,6 +1444,34 @@ def _handle_elasticache_ca_request(method: str, path: str):
             json.dumps({"message": str(e)}).encode(),
         )
     return (200, {"Content-Type": "application/x-pem-file"}, cert_pem.encode())
+
+
+_ELB_PUBLIC_KEYS_PREFIX = "/_ministack/elb/public-keys/"
+_ELB_PUBLIC_KEYS_HOST_RE = re.compile(r"^public-keys\.auth\.elb\.[a-z0-9-]+\.amazonaws\.com(?::\d+)?$", re.IGNORECASE)
+
+
+def _handle_elb_public_key_request(method: str, path: str, host: str):
+    """`GET public-keys.auth.elb.<region>.amazonaws.com/<kid>` (or
+    `/_ministack/elb/public-keys/<kid>`) returns the PEM key that verifies
+    x-amzn-oidc-data; an unknown kid gets AWS's S3 AccessDenied."""
+    if method != "GET":
+        return None
+    if _ELB_PUBLIC_KEYS_HOST_RE.match(host):
+        kid = path[1:]
+    elif path.startswith(_ELB_PUBLIC_KEYS_PREFIX):
+        kid = path[len(_ELB_PUBLIC_KEYS_PREFIX):]
+    else:
+        return None
+    from ministack.services import alb
+
+    public_key_pem = alb.oidc_public_key_pem(kid)
+    if public_key_pem is None:
+        return (
+            403,
+            {"Content-Type": "application/xml"},
+            b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>',
+        )
+    return (200, {"Content-Type": "application/x-pem-file"}, public_key_pem.encode())
 
 
 def _handle_rds_ca_request(method: str, path: str):
@@ -1504,7 +1563,9 @@ def _handle_transfer_sftp_ports_request(method: str, path: str):
 async def _handle_cognito_body_request(method: str, path: str, headers: dict, body: bytes, query_params: dict):
     """Handle Cognito routes that require the parsed request body."""
     if path in ("/oauth2/login", "/login") and method == "POST":
-        return _get_module("cognito").handle_login_submit(method, path, headers, body, query_params)
+        # A sign-in can run a trigger that calls back into MiniStack, so it stays off the event loop.
+        return await run_reentrant(_get_module("cognito").handle_login_submit, method, path, headers, body,
+                                   query_params, thread_name="ministack-cognito-trigger")
     if path == "/oauth2/token" and method == "POST":
         return await _get_module("cognito").handle_oauth2_token(method, path, headers, body, query_params)
     if path in _COGNITO_USERINFO_PATHS and method == "POST":
@@ -2060,11 +2121,12 @@ def _resolve_cloudfront_alias_request(host: str):
 
 async def _serve_cloudfront_distribution(
     dist, path: str, raw_path: str, raw_query_string: str, method: str,
-    headers: dict, body: bytes, query_params: dict, client_ip: str,
+    headers: dict, body: bytes, query_params: dict, client_ip: str, http_version: str = "1.1",
 ):
     try:
         return await _get_module("cloudfront").handle_viewer_request(
             dist, method, path, raw_path, raw_query_string, headers, body, query_params, client_ip,
+            http_version=http_version,
         )
     except Exception as e:
         logger.exception("Error in CloudFront data-plane dispatch: %s", e)
@@ -2073,7 +2135,7 @@ async def _serve_cloudfront_distribution(
 
 async def _handle_cloudfront_dataplane_request(
     host: str, path: str, raw_path: str, raw_query_string: str, method: str,
-    headers: dict, body: bytes, query_params: dict, client_ip: str,
+    headers: dict, body: bytes, query_params: dict, client_ip: str, http_version: str = "1.1",
 ):
     """Serve a CloudFront distribution's viewer traffic, matched by its ``<label>.cloudfront.net`` Host."""
     label = _parse_cloudfront_dataplane_host(host)
@@ -2081,12 +2143,12 @@ async def _handle_cloudfront_dataplane_request(
     if dist is None:
         return None
     return await _serve_cloudfront_distribution(
-        dist, path, raw_path, raw_query_string, method, headers, body, query_params, client_ip)
+        dist, path, raw_path, raw_query_string, method, headers, body, query_params, client_ip, http_version)
 
 
 async def _handle_cloudfront_alias_request(
     host: str, path: str, raw_path: str, raw_query_string: str, method: str,
-    headers: dict, body: bytes, query_params: dict, client_ip: str,
+    headers: dict, body: bytes, query_params: dict, client_ip: str, http_version: str = "1.1",
 ):
     """Serve a request whose Host is a distribution's alternate domain name. Runs after every other Host-claiming
     handler: on AWS DNS sends those hosts to their own service, here the Host is the only signal."""
@@ -2098,7 +2160,7 @@ async def _handle_cloudfront_alias_request(
     if dist is None:
         return None
     return await _serve_cloudfront_distribution(
-        dist, path, raw_path, raw_query_string, method, headers, body, query_params, client_ip)
+        dist, path, raw_path, raw_query_string, method, headers, body, query_params, client_ip, http_version)
 
 
 def _invoke_as_api_owner(api_id: str) -> str | None:
@@ -2301,12 +2363,13 @@ async def _handle_alb_request(
         return None
 
     alb_module = _get_module("alb")
-    load_balancer = alb_module.find_lb_for_host(host)
+    load_balancer = None
     dispatch_path = path
     # Instance and IP targets get the path as the client sent it, percent-encoding included.
     raw_dispatch_path = raw_path
 
-    if load_balancer is None and path.startswith(_ALB_PATH_PREFIX):
+    # /_alb/<name>/ names the load balancer dialed; Host then only feeds its listener rules.
+    if path.startswith(_ALB_PATH_PREFIX):
         path_parts = path[len(_ALB_PATH_PREFIX) :].split("/", 1)
         load_balancer = alb_module._find_lb_by_name(path_parts[0])
         if load_balancer:
@@ -2315,6 +2378,8 @@ async def _handle_alb_request(
                 raw_parts = raw_path[len(_ALB_PATH_PREFIX) :].split("/", 1)
                 raw_dispatch_path = "/" + raw_parts[1] if len(raw_parts) > 1 else "/"
 
+    if load_balancer is None:
+        load_balancer = alb_module.find_lb_for_host(host)
     if load_balancer is None:
         return None
 
@@ -2420,6 +2485,12 @@ async def _handle_s3_vhost_request(host: str, path: str, method: str, headers: d
     bucket = _extract_s3_vhost_bucket(host)
     if not bucket or _S3_VHOST_EXCLUDE_RE.search(host) or bucket in _NON_S3_VHOST_NAMES:
         return None
+    # A distribution's alternate domain name is viewer traffic unless a bucket by that name exists.
+    if (not headers.get("authorization", "").startswith("AWS4-HMAC-SHA256")
+            and not any(k.lower() == "x-amz-credential" for k in (query_params or {}))
+            and _get_module("s3")._bucket_owner_account(bucket) is None
+            and _resolve_cloudfront_alias_request(host) is not None):
+        return None
     # An access point ARN is addressed as `<name>-<account>.<host>`, signed `s3` or unsigned.
     access_point_region = access_point_alias = None
     ap_match = _ACCESS_POINT_HOST_RE.match(bucket)
@@ -2446,8 +2517,9 @@ async def _handle_s3_vhost_request(host: str, path: str, method: str, headers: d
         return await s3_object_lambda.handle_request(record, olap_region, method, path.lstrip("/"), headers, body,
                                                      query_params, url)
     if ap_match and s3.signed_service(headers, query_params) in ("s3", None):
-        target = s3.resolve_access_point_host(ap_match.group("name"), ap_match.group("account"),
-                                              s3._signed_region(headers, query_params))
+        target = s3.resolve_access_point_host(
+            ap_match.group("name"), ap_match.group("account"), s3._signed_region(headers, query_params),
+            allow_foreign=s3.is_foreign_access_point_put(method, path.lstrip("/"), headers, query_params))
         if target is not None:
             ap_bucket, ap_region, ap_error = target
             if ap_error:
@@ -2483,6 +2555,11 @@ async def _handle_s3_vhost_request(host: str, path: str, method: str, headers: d
     if AUTH:
         object_error = (None if method in {"HEAD", "DELETE"} and access_point_region is not None else
                         _get_module("s3").validate_object_request(method, vhost_path, headers, query_params))
+        if object_error is None:
+            # An access point ARN host is validated as its alias, which names another account's access point.
+            write_path = (vhost_path if access_point_alias is None
+                          else f"/{access_point_alias}{vhost_path[len(bucket) + 1:]}")
+            object_error = _get_module("s3").validate_write_request(method, write_path, headers, query_params)
         if object_error is not None:
             return object_error
         from ministack.core.iam_actions import (
@@ -2501,10 +2578,12 @@ async def _handle_s3_vhost_request(host: str, path: str, method: str, headers: d
         if s3_action:
             s3_resource = extract_resource_arn("s3", method, iam_path, s3_headers, body, query_params, "", "")
             service_context = s3_service_context(f"s3:{s3_action}", query_params, iam_path, s3_headers)
-            for resource, keys in s3_access_point_resources(s3_resource):
+            for resource, keys in s3_access_point_resources(s3_resource, f"s3:{s3_action}"):
                 denied = _enforce_data_plane(
                     "s3", f"s3:{s3_action}", headers, query_params, "", resource_arn=resource,
                     service_context={**service_context, **keys},
+                    denied_response=(lambda result, keys=keys, resource=resource: _s3_foreign_denied(
+                        keys, f"s3:{s3_action}", result, resource, headers, query_params)),
                 )
                 if denied:
                     return denied
@@ -2640,6 +2719,17 @@ def _enforce_data_plane(
     return None
 
 
+def _s3_foreign_denied(keys: dict, iam_action: str, denied, resource: str, headers: dict, query_params: dict):
+    """The answer to a denial in a step of a PutObject through another account's access point, or None."""
+    from ministack.core.iam_actions import access_denied_response, s3_foreign_denial_message
+
+    message = s3_foreign_denial_message(keys, iam_action, denied.principal_arn, denied, resource)
+    if not message:
+        return None
+    return access_denied_response("s3", iam_action, denied.principal_arn, "", headers=headers, message=message,
+                                  explicit_deny=denied.decision == "Deny")
+
+
 def _enforce_ses_v2(method: str, path: str, headers: dict, body: bytes, query_params: dict, request_id: str):
     """Authorize an SES v2 call as ses:<operation> on the resource it names, which its denial names too."""
     if not AUTH:
@@ -2650,10 +2740,59 @@ def _enforce_ses_v2(method: str, path: str, headers: dict, body: bytes, query_pa
     iam_action = extract_iam_action("ses", method, path, headers, body, query_params)
     if iam_action is None:
         return _authenticate_only("sesv2", headers, query_params, request_id)
+    if iam_action == "ses:SendEmail" and path.rstrip("/") == f"{_SES_V2_PREFIX}/outbound-emails":
+        return _enforce_ses_v2_send(headers, body, query_params, request_id)
     resource_arn = extract_resource_arn("ses", method, path, headers, body, query_params,
                                         extract_region(headers, query_params), get_account_id())
     return _enforce_data_plane("sesv2", iam_action, headers, query_params, request_id, resource_arn=resource_arn,
                                named_resource=resource_arn)
+
+
+def _enforce_ses_v2_send(headers: dict, body: bytes, query_params: dict, request_id: str):
+    """SendEmail, as captured on AWS: a templated send is ses:SendTemplatedEmail; in the sandbox each To, Cc and
+    Bcc address is checked first, then the sender (FromEmailAddressIdentityArn, else the From address), then the
+    feedback forwarding address. The configuration set, template and reply-to addresses are not checked."""
+    from email.utils import parseaddr
+
+    from ministack.core.iam_evaluator import AuthError, enforce
+    from ministack.core.responses import get_account_id
+    from ministack.services import ses
+
+    data = _safe_json(body)
+    data = data if isinstance(data, dict) else {}
+    content = data.get("Content") if isinstance(data.get("Content"), dict) else {}
+    iam_action = "ses:SendTemplatedEmail" if content.get("Template") else "ses:SendEmail"
+    region = extract_region(headers, query_params)
+
+    def identity(value):
+        address = parseaddr(value)[1] if isinstance(value, str) else ""
+        return f"arn:aws:ses:{region}:{get_account_id()}:identity/{address or value}"
+
+    checks = []
+    if not ses._production_access_enabled():
+        destination = data.get("Destination") if isinstance(data.get("Destination"), dict) else {}
+        for field in ("ToAddresses", "CcAddresses", "BccAddresses"):
+            addresses = destination.get(field)
+            checks += [identity(a) for a in addresses if isinstance(a, str)] if isinstance(addresses, list) else []
+    sender_arn = data.get("FromEmailAddressIdentityArn")
+    if isinstance(sender_arn, str) and sender_arn:
+        checks.append(sender_arn)
+    elif isinstance(data.get("FromEmailAddress"), str):
+        checks.append(identity(data["FromEmailAddress"]))
+    feedback = data.get("FeedbackForwardingEmailAddress")
+    if isinstance(feedback, str) and feedback:
+        checks.append(identity(feedback))
+    access_key = extract_access_key_id(headers, query_params)
+    for resource_arn in checks or ["*"]:
+        denied = enforce(access_key, iam_action, "sesv2", region, resource_arn=resource_arn)
+        if isinstance(denied, AuthError):
+            return _credential_failure("sesv2", iam_action, request_id, denied, headers)
+        if denied:
+            message = (f"User '{denied.principal_arn}' is not authorized to perform '{iam_action}' "
+                       f"on resource '{resource_arn}'")
+            return 403, {"Content-Type": "application/json", "x-amzn-errortype": "AccessDeniedException"}, \
+                json.dumps({"message": message}).encode()
+    return None
 
 
 def _iceberg_json_failure(failure):
@@ -2728,6 +2867,7 @@ async def _handle_special_data_plane_request(
     raw_path: str | None = None,
     raw_query_string: str = "",
     client_ip: str = "127.0.0.1",
+    http_version: str = "1.1",
 ):
     """Handle special-case service entrypoints before the generic router."""
     # S3 Object Lambda's WriteGetObjectResponse, on any host: its modeled host
@@ -2776,7 +2916,7 @@ async def _handle_special_data_plane_request(
     host = headers.get("host", "")
     if response := await _handle_cloudfront_dataplane_request(
         host, path, raw_path if raw_path is not None else path, raw_query_string, method,
-        headers, body, query_params, client_ip,
+        headers, body, query_params, client_ip, http_version,
     ):
         # A distribution adds its own headers (Via, X-Amz-Cf-Id, X-Amz-Cf-Pop, X-Cache), not an API's request ids.
         return response
@@ -2807,7 +2947,7 @@ async def _handle_special_data_plane_request(
     # A distribution's alternate domain name yields to every service that claims the Host.
     return await _handle_cloudfront_alias_request(
         host, path, raw_path if raw_path is not None else path, raw_query_string, method,
-        headers, body, query_params, client_ip,
+        headers, body, query_params, client_ip, http_version,
     )
 
 
@@ -3080,6 +3220,8 @@ async def _dispatch_service_request(
 
     if AUTH and service == "s3":
         object_error = _get_module("s3").validate_object_request(method, path, headers, query_params)
+        if object_error is None:
+            object_error = _get_module("s3").validate_write_request(method, path, headers, query_params)
         if object_error is not None:
             return object_error
 
@@ -3091,16 +3233,22 @@ async def _dispatch_service_request(
         from ministack.core.iam_actions import (
             access_denied_response,
             agentcore_endpoint_arn,
+            dynamodb_leading_keys,
             dynamodb_resource_arns,
             dynamodb_service_context,
             dynamodb_transaction_checks,
+            dynamodb_transaction_items,
+            eventbridge_entry_checks,
             eventbridge_resource_arns,
             extract_iam_action,
             extract_resource_arn,
+            identity_denial_message,
             iot_resource_arns,
             logs_service_context,
+            request_field_context,
             request_tag_context,
             s3_access_point_resources,
+            s3_foreign_denial_message,
             s3_service_context,
             verified_access_resource_arns,
         )
@@ -3109,6 +3257,7 @@ async def _dispatch_service_request(
 
         pin_request_caller(headers, query_params)
         iam_action = extract_iam_action(service, method, path, headers, body, routing_params)
+        denial_message = ""
         if service == "ses" and (path.startswith("/v2/") or "sesv2" in headers.get("x-amz-target", "").lower()):
             # SES v2 also answers on paths without /v2/email when the target header names it: authorize the call
             # as the /v2/email operation it performs, never as an action the target header names.
@@ -3147,7 +3296,9 @@ async def _dispatch_service_request(
                     iam_action.split(":", 1)[1], body, resource_arn, region, get_account_id()
                 )
             service_context = {**request_tag_context(service, iam_action, body, routing_params),
+                               **request_field_context(service, iam_action, body, routing_params, region),
                                **(service_context or {})}
+            dynamodb_body = _safe_json(body) if service == "dynamodb" else None
             # A DynamoDB transaction is not itself an IAM action: each item is
             # authorized as the single-item action it performs, on its table.
             transaction_checks = (
@@ -3158,23 +3309,31 @@ async def _dispatch_service_request(
                 denied = None
                 item_context = {**(service_context or {}),
                                 "dynamodb:EnclosingOperation": [iam_action.split(":", 1)[1]]}
-                for item_action, item_arn in transaction_checks:
+                item_details = dynamodb_transaction_items(body)
+                for index, (item_action, item_arn) in enumerate(transaction_checks):
+                    detail = item_details[index] if index < len(item_details) else None
                     denied = enforce(
                         access_key, item_action, service, region,
-                        resource_arn=item_arn, service_context=item_context,
+                        resource_arn=item_arn,
+                        service_context={**item_context, **dynamodb_leading_keys(item_action, detail, item_arn)},
                     )
                     if denied:
                         iam_action = item_action  # named in the AccessDenied message
                         break
             else:
                 # Through an S3 access point alias the check is made on the access point and on its bucket.
-                for checked_arn, keys in (s3_access_point_resources(resource_arn) if service == "s3"
-                                          else [(resource_arn, {})]):
+                for checked_arn, keys in (s3_access_point_resources(resource_arn, iam_action) if service == "s3"
+                                          else [(resource_arn, dynamodb_leading_keys(iam_action, dynamodb_body,
+                                                                                     resource_arn))]
+                                          if service == "dynamodb" else [(resource_arn, {})]):
                     denied = enforce(
                         access_key, iam_action, service, region,
                         resource_arn=checked_arn, service_context={**service_context, **keys},
                     )
                     if denied:
+                        denial_message = (s3_foreign_denial_message(keys, iam_action, denied.principal_arn, denied,
+                                                                    checked_arn)
+                                          if service == "s3" and not isinstance(denied, AuthError) else "")
                         break
             # A malformed Logs tagging ARN fails validation ahead of a policy denial.
             if service == "logs" and logs_validation_error is not None and not isinstance(denied, AuthError):
@@ -3195,6 +3354,31 @@ async def _dispatch_service_request(
                     if denied:
                         iam_action = extra_action
                         break
+            if service == "s3" and not denied:
+                # SSE-KMS: the caller needs the key permission too, checked as a KMS call made through S3.
+                for kms_action, key_arn, object_arn in _get_module("s3").kms_checks(
+                        method, path, _get_module("s3")._merge_hoisted_amz_headers(headers, query_params),
+                        query_params):
+                    kms_denied = enforce(access_key, kms_action, "kms", region, resource_arn=key_arn,
+                                         service_context={"kms:viaservice": f"s3.{region}.amazonaws.com",
+                                                          "kms:encryptioncontext:aws:s3:arn": object_arn})
+                    if kms_denied:
+                        denied, iam_action, resource_arn = kms_denied, kms_action, key_arn
+                        if not isinstance(kms_denied, AuthError):
+                            denial_message = identity_denial_message(kms_action, kms_denied.principal_arn, key_arn,
+                                                                     kms_denied.decision == "Deny")
+                        break
+            if service == "lambda" and not denied and iam_action in _PASSES_ROLE:
+                # Passing an execution role is authorized as iam:PassRole on it (IAM User Guide, PassRole).
+                role_arn = _safe_body_field(body, "Role")
+                if isinstance(role_arn, str) and role_arn.startswith("arn:"):
+                    passed = enforce(access_key, "iam:PassRole", "iam", region, resource_arn=role_arn,
+                                     service_context={"iam:PassedToService": "lambda.amazonaws.com"})
+                    if passed:
+                        denied, iam_action, resource_arn = passed, "iam:PassRole", role_arn
+                        if not isinstance(passed, AuthError):
+                            denial_message = identity_denial_message(
+                                "iam:PassRole", passed.principal_arn, role_arn, passed.decision == "Deny")
             if service == "dynamodb" and not denied and not transaction_checks:
                 resources = dynamodb_resource_arns(body, region, get_account_id())
                 for extra_arn in resources[1:]:
@@ -3204,9 +3388,11 @@ async def _dispatch_service_request(
                         service,
                         region,
                         resource_arn=extra_arn,
-                        service_context=service_context,
+                        service_context={**service_context,
+                                         **dynamodb_leading_keys(iam_action, dynamodb_body, extra_arn)},
                     )
                     if denied:
+                        resource_arn = extra_arn
                         break
             # PutEvents carries one entry per event, and entries may name
             # different buses: AWS authorizes each against its own bus.
@@ -3215,13 +3401,16 @@ async def _dispatch_service_request(
                 if endpoint_arn:
                     denied = enforce(access_key, iam_action, service, region, resource_arn=endpoint_arn)
             if service == "events" and not denied:
-                for extra_arn in eventbridge_resource_arns(
-                        body, region, get_account_id())[1:]:
+                extra_checks = (eventbridge_entry_checks(body, region, get_account_id())[1:]
+                                if iam_action == "events:PutEvents"
+                                else [(arn, {}) for arn in eventbridge_resource_arns(body, region, get_account_id())[1:]])
+                for extra_arn, entry_context in extra_checks:
                     denied = enforce(
                         access_key, iam_action, service, region,
-                        resource_arn=extra_arn,
+                        resource_arn=extra_arn, service_context={**service_context, **entry_context},
                     )
                     if denied:
+                        resource_arn = extra_arn
                         break
             # A thing-group membership call is also checked on the thing it names.
             if service == "iot" and not denied:
@@ -3258,10 +3447,21 @@ async def _dispatch_service_request(
             if denied:
                 if isinstance(denied, AuthError):
                     return _credential_failure(service, iam_action, request_id, denied, headers)
+                if service == "sns" and iam_action in _SNS_NAMED_DENIALS and not denial_message:
+                    named = "SNS:" + iam_action.split(":", 1)[1]
+                    denial_message = identity_denial_message(named, denied.principal_arn, resource_arn,
+                                                             denied.decision == "Deny")
+                if service == "lambda" and iam_action == "lambda:CreateFunction" and not denial_message:
+                    denial_message = identity_denial_message(iam_action, denied.principal_arn, resource_arn,
+                                                             denied.decision == "Deny")
+                if (service == "sqs" and iam_action == "sqs:GetQueueUrl" and resource_arn.startswith("arn:")
+                        and resource_arn.split(":")[4] != get_account_id()):
+                    return _get_module("sqs").nonexistent_queue_response(headers)
                 return access_denied_response(
                     service, iam_action, denied.principal_arn, request_id, headers=headers,
                     resource_arn=resource_arn, explicit_deny=denied.decision == "Deny",
-                    resource_policy_arn=denied.resource_policy_arn,
+                    resource_policy_arn=denied.resource_policy_arn, message=denial_message,
+                    no_resource_allow=getattr(denied, "no_resource_allow", False),
                 )
 
     handler = SERVICE_HANDLERS.get(service)
@@ -3528,6 +3728,7 @@ async def app(scope, receive, send):
         raw_path=scope["raw_path"].decode("ascii") if scope.get("raw_path") else None,
         raw_query_string=query_string,
         client_ip=(scope.get("client") or ("127.0.0.1",))[0],
+        http_version=scope.get("http_version", "1.1"),
     )
     if response is not None and head_path is not None:
         response = _get_module("s3").format_head_response(head_path, headers, response)
@@ -3783,6 +3984,10 @@ def _stop_docker_containers(include_unlabelled: bool = False):
     if client is None:
         return
     container_reaper.reap_all(client, include_unlabelled=include_unlabelled)
+    # *_PERSIST=0 keeps no data across a restart, so that service's named volumes go too.
+    for service, flag in (("rds", "RDS_PERSIST"), ("mwaa", "MWAA_PERSIST"), ("dsql", "DSQL_PERSIST")):
+        if os.environ.get(flag, "0").lower() not in ("1", "true", "yes"):
+            container_reaper.reap_volumes(client, service)
 
 
 def _build_persistence_save_dict():

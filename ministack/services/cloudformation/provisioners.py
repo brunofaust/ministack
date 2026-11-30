@@ -757,6 +757,11 @@ _CUSTOM_NAME_REPLACEMENT = {
         "exists": "A policy called {name} already exists. Duplicate names are not allowed.",
     },
     "AWS::ECR::Repository": {"name": "RepositoryName"},
+    "AWS::ECR::RepositoryCreationTemplate": {"name": "Prefix"},
+    "AWS::ECR::PullThroughCacheRule": {
+        "name": "EcrRepositoryPrefix",
+        "requires_replacement": lambda old, new: old != new,
+    },
     "AWS::IoT::ProvisioningTemplate": {
         "name": "TemplateName",
         "requires_replacement": lambda old, new: (
@@ -1175,6 +1180,7 @@ _STACK_TAG_PROPERTY: dict[str, tuple[str, str]] = {
     "AWS::DocDB::DBInstance": ("Tags", "list"),
     "AWS::DocDB::DBSubnetGroup": ("Tags", "list"),
     "AWS::DocDB::DBClusterParameterGroup": ("Tags", "list"),
+    "AWS::S3::Bucket": ("Tags", "list"),
     "AWS::SES::ConfigurationSet": ("Tags", "list"),
     "AWS::SNS::Topic": ("Tags", "list"),
     "AWS::SQS::Queue": ("Tags", "list"),
@@ -1691,6 +1697,9 @@ def _s3_create(logical_id, props, stack_name):
     if "NotificationConfiguration" in props:
         _s3_apply_notification(name, props["NotificationConfiguration"])
     _s3_apply_configurations(name, props)
+    tags = _tag_map(props.get("Tags"))
+    if tags:
+        _s3._bucket_tags[name] = tags
     return name, _s3_attrs(name)
 
 
@@ -1714,6 +1723,12 @@ def _s3_update(physical_id, old_props, new_props, stack_name):
             # Property removed on update — clear the configuration, as AWS does.
             _s3._bucket_notifications.pop(name, None)
         _s3_apply_configurations(name, new_props, old_props)
+        tags = dict(_s3._bucket_tags.get(name) or {})
+        _reconcile_tag_map(tags, old_props, new_props)
+        if tags:
+            _s3._bucket_tags[name] = tags
+        else:
+            _s3._bucket_tags.pop(name, None)
     else:
         return _s3_create(name, new_props, stack_name)
     return name, _s3_attrs(name)
@@ -2142,7 +2157,9 @@ def _ddb_create(logical_id, props, stack_name):
     if stream_spec.get("StreamViewType") and "StreamEnabled" not in stream_spec:
         stream_spec = {**stream_spec, "StreamEnabled": True}
     stream_enabled = stream_spec.get("StreamEnabled", False)
-    stream_arn = f"{arn}/stream/{now_iso()}" if stream_enabled else None
+    from ministack.services.dynamodb import _stream_label
+    stream_label = _stream_label() if stream_enabled else None
+    stream_arn = f"{arn}/stream/{stream_label}" if stream_enabled else None
 
     billing = props.get("BillingMode", "PROVISIONED")
 
@@ -2168,7 +2185,7 @@ def _ddb_create(logical_id, props, stack_name):
         "LocalSecondaryIndexes": lsis,
         "StreamSpecification": stream_spec if stream_enabled else None,
         "LatestStreamArn": stream_arn,
-        "LatestStreamLabel": now_iso() if stream_enabled else None,
+        "LatestStreamLabel": stream_label,
         "DeletionProtectionEnabled": props.get("DeletionProtectionEnabled", False),
         "SSEDescription": None,
         "Tags": [],
@@ -2250,7 +2267,8 @@ def _ddb_update(physical_id, old_props, new_props, stack_name, logical_id=None):
             if new_stream.get("StreamViewType") and "StreamEnabled" not in new_stream:
                 new_stream = {**new_stream, "StreamEnabled": True}
             data["StreamSpecification"] = new_stream
-        else:
+        elif (table.get("StreamSpecification") or {}).get("StreamEnabled"):
+            # AWS refuses to disable a stream the table doesn't have.
             data["StreamSpecification"] = {"StreamEnabled": False}
     if old_props.get("SSESpecification") != new_props.get("SSESpecification"):
         data["SSESpecification"] = new_props.get("SSESpecification") or {"Enabled": False}
@@ -5057,7 +5075,8 @@ def _cfn_nested_stack_deploy(logical_id, props, parent_stack_name, *,
         "_resolved_params": param_values,
         "_conditions": _evaluate_conditions(template, param_values),
         "_parent_stack_name": parent_stack_name,
-        "RootId": _cr_stack_id(parent_stack_name),
+        # AWS: ParentId is the direct parent, RootId the top-level stack at every depth.
+        "RootId": _nested_root_id(parent_stack_name),
         "ParentId": _cr_stack_id(parent_stack_name),
         # The parent's acknowledgement covers every level of nesting, so a
         # child of this child reads the same set. Only the check needs it, so
@@ -5108,7 +5127,7 @@ def _cfn_nested_stack_deploy(logical_id, props, parent_stack_name, *,
                               if v is not _NO_VALUE_SENTINEL()}
 
         _add_event(child_stack_id, child_name, child_logical_id, resource_type,
-                   f"{status_prefix}_IN_PROGRESS")
+                   f"{status_prefix}_IN_PROGRESS", properties=resolved_props)
         name_seed = ""
         try:
             prev = prev_resources.get(child_logical_id)
@@ -5151,7 +5170,7 @@ def _cfn_nested_stack_deploy(logical_id, props, parent_stack_name, *,
                 f"Resource {child_logical_id} failed: {exc}"
             )
             _add_event(child_stack_id, child_name, child_logical_id, resource_type,
-                       f"{status_prefix}_FAILED", str(exc))
+                       f"{status_prefix}_FAILED", str(exc), properties=resolved_props)
             raise
 
         provisioned[child_logical_id] = {
@@ -5166,7 +5185,8 @@ def _cfn_nested_stack_deploy(logical_id, props, parent_stack_name, *,
         if name_seed:
             provisioned[child_logical_id]["_name_seed"] = name_seed
         _add_event(child_stack_id, child_name, child_logical_id, resource_type,
-                   f"{status_prefix}_COMPLETE", physical_id=physical_id)
+                   f"{status_prefix}_COMPLETE", physical_id=physical_id,
+                   properties=resolved_props)
 
     if is_update:
         snapshot = previous_stack_snapshot or {}
@@ -5387,6 +5407,12 @@ def _stack_set_delete(physical_id, props):
 
 
 # --- CloudFormation Custom Resource ---
+
+def _nested_root_id(parent_stack_name: str) -> str:
+    """The top-level stack's id: the parent's RootId when the parent is itself nested."""
+    from ministack.services.cloudformation import _stacks
+    return (_stacks.get(parent_stack_name) or {}).get("RootId") or _cr_stack_id(parent_stack_name)
+
 
 def _cr_stack_id(stack_name: str) -> str:
     """Return the StackId for stack_name, falling back to a synthesised ARN."""
@@ -7166,7 +7192,7 @@ def _sm_secret_create(logical_id, props, stack_name):
         "Tags": props.get("Tags", []),
         "CreatedDate": int(_time.time()), "LastChangedDate": int(_time.time()),
         "LastAccessedDate": None, "DeletedDate": None,
-        "RotationEnabled": False, "RotationLambdaARN": None,
+        "RotationEnabled": None, "RotationLambdaARN": None,
         "RotationRules": None, "ReplicationStatus": [],
         "KmsKeyId": props.get("KmsKeyId"),
         "Versions": {
@@ -7231,8 +7257,8 @@ def _sm_secret_update(physical_id, old_props, new_props, stack_name, logical_id=
     _reconcile_tag_list(secret.setdefault("Tags", []), old_props, new_props)
     if new_props.get("ReplicaRegions") and new_props["ReplicaRegions"] != old_props.get("ReplicaRegions"):
         # Regions added or re-keyed since the previous template are applied;
-        # a region dropped from the template keeps its replica, the service
-        # has no RemoveRegionsFromReplication to take it down with.
+        # a region dropped from the template keeps its replica: the update
+        # does not call RemoveRegionsFromReplication.
         _sm_secret_replicate(physical_id, new_props["ReplicaRegions"])
     return physical_id, {"Id": secret["ARN"], "Arn": secret["ARN"]}
 
@@ -7453,7 +7479,7 @@ def _cognito_user_pool_delete(physical_id, props):
 # request omits it, since the resource reference says a parameter without a
 # value is set to its default. None clears AnalyticsConfiguration and the
 # access and ID token validities, which the client record omits on read.
-# RefreshTokenRotation has no field on the record and is not modelled.
+# RefreshTokenRotation is kept when an update leaves it out, so it is not here.
 _COGNITO_USER_POOL_CLIENT_UPDATABLE = {
     "ClientName": "",
     "RefreshTokenValidity": 30,
@@ -7478,12 +7504,19 @@ _COGNITO_USER_POOL_CLIENT_UPDATABLE = {
 }
 
 
+def _cognito_refresh_token_rotation(rotation):
+    grace = rotation.get("RetryGracePeriodSeconds")
+    return {**rotation, **({"RetryGracePeriodSeconds": int(grace)} if grace is not None else {})}
+
+
 def _cognito_user_pool_client_create(logical_id, props, stack_name):
     """Create the app client through the service's CreateUserPoolClient so
     the record carries every property UpdateUserPoolClient can change
     later, and a replacement (UserPoolId or GenerateSecret changed) carries
     the whole template over."""
     payload = {key: props[key] for key in _COGNITO_USER_POOL_CLIENT_UPDATABLE if key in props}
+    if props.get("RefreshTokenRotation"):
+        payload["RefreshTokenRotation"] = _cognito_refresh_token_rotation(props["RefreshTokenRotation"])
     payload["UserPoolId"] = props.get("UserPoolId", "")
     payload["GenerateSecret"] = bool(props.get("GenerateSecret", False))
     status, _, body = _cognito._create_user_pool_client(payload)
@@ -7531,6 +7564,8 @@ def _cognito_user_pool_client_update(physical_id, old_props, new_props, stack_na
     payload = _declared_or_default(
         old_props, new_props, _COGNITO_USER_POOL_CLIENT_UPDATABLE
     )
+    if new_props.get("RefreshTokenRotation") and new_props["RefreshTokenRotation"] != old_props.get("RefreshTokenRotation"):
+        payload["RefreshTokenRotation"] = _cognito_refresh_token_rotation(new_props["RefreshTokenRotation"])
     if payload:
         payload["UserPoolId"] = new_props.get("UserPoolId", "")
         payload["ClientId"] = physical_id
@@ -7961,6 +7996,106 @@ def _ecr_repo_delete(physical_id, props):
     })
     if status >= 400:
         raise ValueError(json.loads(body).get("message", body))
+
+
+def _ecr_call(handler, data):
+    status, _, body = handler(data)
+    if status >= 400:
+        raise ValueError(json.loads(body).get("message", body))
+    return json.loads(body)
+
+
+_ECR_PTC_PROPS = {
+    "EcrRepositoryPrefix": "ecrRepositoryPrefix", "UpstreamRegistryUrl": "upstreamRegistryUrl",
+    "CredentialArn": "credentialArn", "CustomRoleArn": "customRoleArn",
+    "UpstreamRegistry": "upstreamRegistry", "UpstreamRepositoryPrefix": "upstreamRepositoryPrefix",
+}
+
+
+def _ecr_ptc_rule_create(logical_id, props, stack_name):
+    data = {api: props[cfn] for cfn, api in _ECR_PTC_PROPS.items() if props.get(cfn) is not None}
+    rule = _ecr_call(_ecr._create_pull_through_cache_rule, data)
+    return rule["ecrRepositoryPrefix"], {}
+
+
+def _ecr_ptc_rule_delete(physical_id, props):
+    if physical_id in _ecr._ptc_rules:
+        _ecr_call(_ecr._delete_pull_through_cache_rule, {"ecrRepositoryPrefix": physical_id})
+
+
+def _ecr_rct_to_api(props):
+    data = {"prefix": props.get("Prefix"), "appliedFor": props.get("AppliedFor")}
+    for cfn, api in (("Description", "description"), ("ImageTagMutability", "imageTagMutability"),
+                     ("LifecyclePolicy", "lifecyclePolicy"), ("RepositoryPolicy", "repositoryPolicy"),
+                     ("CustomRoleArn", "customRoleArn")):
+        if props.get(cfn) is not None:
+            value = props[cfn]
+            data[api] = value if isinstance(value, str) or cfn not in ("LifecyclePolicy", "RepositoryPolicy") \
+                else json.dumps(value)
+    encryption = props.get("EncryptionConfiguration")
+    if encryption:
+        data["encryptionConfiguration"] = {"encryptionType": encryption.get("EncryptionType"),
+                                           **({"kmsKey": encryption["KmsKey"]} if encryption.get("KmsKey") else {})}
+    filters = props.get("ImageTagMutabilityExclusionFilters")
+    if filters:
+        data["imageTagMutabilityExclusionFilters"] = [
+            {"filterType": f.get("ImageTagMutabilityExclusionFilterType"),
+             "filter": f.get("ImageTagMutabilityExclusionFilterValue")} for f in filters]
+    if props.get("ResourceTags") is not None:
+        data["resourceTags"] = [{"Key": t.get("Key"), "Value": t.get("Value", "")} for t in props["ResourceTags"]]
+    return data
+
+
+def _ecr_rct_attrs(template):
+    def iso(epoch):
+        return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(epoch))
+    return template["prefix"], {"CreatedAt": iso(template["createdAt"]), "UpdatedAt": iso(template["updatedAt"])}
+
+
+def _ecr_rct_create(logical_id, props, stack_name):
+    return _ecr_rct_attrs(_ecr_call(_ecr._create_creation_template, _ecr_rct_to_api(props))
+                          ["repositoryCreationTemplate"])
+
+
+def _ecr_rct_update(physical_id, old_props, new_props, stack_name):
+    template = _ecr._creation_templates.get(physical_id)
+    if template is None:
+        return _ecr_rct_create(None, new_props, stack_name)
+    kept = dict(template)
+    for key in _ecr._RCT_SETTINGS:
+        if key != "appliedFor":
+            template.pop(key, None)
+    try:
+        answer = _ecr_call(_ecr._update_creation_template, _ecr_rct_to_api(new_props))
+    except ValueError:
+        template.clear()
+        template.update(kept)
+        raise
+    return _ecr_rct_attrs(answer["repositoryCreationTemplate"])
+
+
+def _ecr_rct_delete(physical_id, props):
+    if physical_id in _ecr._creation_templates:
+        _ecr_call(_ecr._delete_creation_template, {"prefix": physical_id})
+
+
+def _ecr_registry_policy_text(props):
+    policy = props.get("PolicyText")
+    return policy if isinstance(policy, str) else json.dumps(policy)
+
+
+def _ecr_registry_policy_create(logical_id, props, stack_name):
+    registry = _ecr_call(_ecr._put_registry_policy, {"policyText": _ecr_registry_policy_text(props)})
+    return registry["registryId"], {"RegistryId": registry["registryId"]}
+
+
+def _ecr_registry_policy_update(physical_id, old_props, new_props, stack_name):
+    return _ecr_registry_policy_create(None, new_props, stack_name)
+
+
+def _ecr_registry_policy_delete(physical_id, props):
+    if _ecr._registry_policies.get(_ecr._REGISTRY_POLICY_KEY) is not None:
+        _ecr_call(_ecr._delete_registry_policy, {})
 
 
 # --- CodeBuild Project provisioner ---
@@ -11121,6 +11256,10 @@ def _apigw_v2_api_props(props, stack_name, logical_id):
     }
 
 
+def _apigw_v2_cors(cfg):
+    return {k[:1].lower() + k[1:]: v for k, v in cfg.items()}
+
+
 def _apigw_v2_api_create(logical_id, props, stack_name):
     api_id = _apigw_v2._resolve_custom_api_id(props.get("Tags", {}), _apigw_v2._apis) or new_uuid()[:8]
     protocol = props.get("ProtocolType", "HTTP")
@@ -11133,7 +11272,7 @@ def _apigw_v2_api_create(logical_id, props, stack_name):
         **_apigw_v2_api_props(props, stack_name, logical_id),
     }
     if props.get("CorsConfiguration"):
-        api["corsConfiguration"] = props["CorsConfiguration"]
+        api["corsConfiguration"] = _apigw_v2_cors(props["CorsConfiguration"])
     _apigw_v2._apis[api_id] = api
     _apigw_v2._routes[api_id] = {}
     _apigw_v2._integrations[api_id] = {}
@@ -11166,7 +11305,7 @@ def _apigw_v2_api_update(physical_id, old_props, new_props, stack_name, logical_
         return replaced
     payload = _apigw_v2_api_props(new_props, stack_name, logical_id or physical_id)
     if new_props.get("CorsConfiguration"):
-        payload["corsConfiguration"] = new_props["CorsConfiguration"]
+        payload["corsConfiguration"] = _apigw_v2_cors(new_props["CorsConfiguration"])
     resp = _apigw_v2._update_api(physical_id, payload)
     if resp[0] >= 400:
         raise ValueError(f"AWS::ApiGatewayV2::Api update failed: {resp[2]!r}")
@@ -11754,7 +11893,7 @@ def _ses_configuration_set_event_destination_create(logical_id, props, stack_nam
     destination = props.get("EventDestination", {}) or {}
     dest_name = destination.get("Name") or _physical_name(
         stack_name, logical_id, max_len=64)
-    # Recorded through the SES v2 API; the emulator does not deliver SES events.
+    # Recorded through the SES v2 API, so sends publish to an EventBridge destination like one made there.
     _ses_event_destination_put(config_set, dest_name, props, create=True)
     # The physical id encodes both names so delete can locate the destination.
     return f"{config_set}|{dest_name}", {"Id": dest_name}
@@ -11914,7 +12053,7 @@ def _waf_web_acl_parts(physical_id, props):
 def _waf_web_acl_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=128)
     uid, arn, record = _waf.create_web_acl_record(
-        name, props.get("Scope", "REGIONAL"), props)
+        name, props.get("Scope", "REGIONAL"), {**props, "Rules": _waf.api_rules_from_cfn(props.get("Rules", []))})
     # Ref is "name|id|scope", not the bare id: "The Ref for the resource,
     # containing the resource name, physical ID, and scope, formatted as
     # follows: name|id|scope" (aws-resource-wafv2-webacl). The scope comes
@@ -11957,7 +12096,7 @@ def _waf_web_acl_update(physical_id, old_props, new_props, stack_name,
     if replaced is not None:
         return replaced
 
-    _waf.update_web_acl_record(acl, new_props)
+    _waf.update_web_acl_record(acl, {**new_props, "Rules": _waf.api_rules_from_cfn(new_props.get("Rules", []))})
     return physical_id, {"Arn": acl["ARN"], "Id": acl_id}
 
 
@@ -12069,20 +12208,20 @@ def _cf_distribution_delete(physical_id, props):
 
 def _cf_kvs_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
-    arn = _cf._kvs_arn(name)
     if name not in _cf._kvstores:
+        kvs_id = new_uuid()
         _cf._kvstores[name] = {
-            "Id": new_uuid(),
+            "Id": kvs_id,
             "Name": name,
             "Comment": props.get("Comment", ""),
-            "ARN": arn,
+            "ARN": _cf._kvs_arn(kvs_id),
             "Status": "READY",
             "LastModifiedTime": now_iso(),
             "ETag": new_uuid(),
         }
     record = _cf._kvstores[name]
     # Return refs the spec exposes via Fn::GetAtt: Arn, Id, Status.
-    return name, {"Arn": arn, "Id": record["Id"], "Status": record["Status"]}
+    return name, {"Arn": record["ARN"], "Id": record["Id"], "Status": record["Status"]}
 
 
 def _cf_kvs_update(physical_id, old_props, new_props, stack_name):
@@ -12817,6 +12956,42 @@ def _sm_target_attachment_update(physical_id, old_props, new_props, stack_name):
 
 def _sm_target_attachment_delete(physical_id, props):
     _sm_rewrite_secret(physical_id, {}, "AWS::SecretsManager::SecretTargetAttachment", "delete")
+
+
+# ---------------------------------------------------------------------------
+# SecretsManager RotationSchedule
+# ---------------------------------------------------------------------------
+
+def _sm_rotation_schedule_rotate(props, immediately):
+    if props.get("HostedRotationLambda"):
+        raise ValueError("AWS::SecretsManager::RotationSchedule: HostedRotationLambda is not supported")
+    data = {"SecretId": props.get("SecretId"), "RotateImmediately": immediately}
+    if props.get("RotationLambdaARN"):
+        data["RotationLambdaARN"] = props["RotationLambdaARN"]
+    rules = props.get("RotationRules")
+    if rules:
+        data["RotationRules"] = {k: int(v) if k == "AutomaticallyAfterDays" else v for k, v in rules.items()}
+    status, _headers, body = _sm._rotate_secret(data)
+    if status >= 400:
+        err = json.loads(body)
+        raise ValueError(err.get("message") or err.get("Message") or body)
+    return json.loads(body)["ARN"]
+
+
+def _sm_rotation_schedule_create(logical_id, props, stack_name):
+    return _sm_rotation_schedule_rotate(props, True), {}
+
+
+def _sm_rotation_schedule_update(physical_id, old_props, new_props, stack_name):
+    if old_props.get("SecretId") != new_props.get("SecretId"):
+        # A replacement: the schedule moves to the new secret, and the cleanup cancels the old one.
+        return _sm_rotation_schedule_rotate(new_props, True), {}
+    immediately = str(new_props.get("RotateImmediatelyOnUpdate", True)).lower() != "false"
+    return _sm_rotation_schedule_rotate(new_props, immediately), {}
+
+
+def _sm_rotation_schedule_delete(physical_id, props):
+    _sm._cancel_rotate_secret({"SecretId": physical_id})
 
 
 # ---------------------------------------------------------------------------
@@ -15412,6 +15587,11 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::IAM::User": ("UserName",),
     "AWS::IAM::ManagedPolicy": ("ManagedPolicyName", "Description", "Path"),
     "AWS::ECR::Repository": ("RepositoryName", "EncryptionConfiguration"),
+    "AWS::ECR::RepositoryCreationTemplate": ("Prefix",),
+    "AWS::ECR::PullThroughCacheRule": (
+        "CredentialArn", "CustomRoleArn", "EcrRepositoryPrefix", "UpstreamRegistry",
+        "UpstreamRegistryUrl", "UpstreamRepositoryPrefix",
+    ),
     "AWS::IoT::ProvisioningTemplate": ("TemplateName", "TemplateType"),
     "AWS::IoT::JobTemplate": (
         "JobTemplateId", "JobArn", "Description", "Document", "DocumentSource",
@@ -15449,6 +15629,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::RDS::DBParameterGroup": ("DBParameterGroupName", "Description", "Family"),
     "AWS::RDS::DBClusterParameterGroup": ("DBClusterParameterGroupName", "Description", "Family"),
     "AWS::SecretsManager::SecretTargetAttachment": ("SecretId",),
+    "AWS::SecretsManager::RotationSchedule": ("SecretId",),
     "AWS::ElastiCache::CacheCluster": (
         "Port", "SnapshotArns", "SnapshotName", "CacheSubnetGroupName", "ClusterName",
         "Engine", "NetworkType",
@@ -16026,6 +16207,20 @@ _RESOURCE_HANDLERS = {
         "update_with_logical_id": True,
         "delete": _ecr_repo_delete,
     },
+    "AWS::ECR::PullThroughCacheRule": {
+        "create": _ecr_ptc_rule_create,
+        "delete": _ecr_ptc_rule_delete,
+    },
+    "AWS::ECR::RepositoryCreationTemplate": {
+        "create": _ecr_rct_create,
+        "update": _ecr_rct_update,
+        "delete": _ecr_rct_delete,
+    },
+    "AWS::ECR::RegistryPolicy": {
+        "create": _ecr_registry_policy_create,
+        "update": _ecr_registry_policy_update,
+        "delete": _ecr_registry_policy_delete,
+    },
     "AWS::CertificateManager::Certificate": {
         "create": _acm_certificate_create,
         "update": _acm_certificate_update,
@@ -16373,6 +16568,11 @@ _RESOURCE_HANDLERS = {
         "update": _docdb_cluster_param_group_update,
         "update_with_logical_id": True,
         "delete": _rds_cluster_param_group_delete,
+    },
+    "AWS::SecretsManager::RotationSchedule": {
+        "create": _sm_rotation_schedule_create,
+        "update": _sm_rotation_schedule_update,
+        "delete": _sm_rotation_schedule_delete,
     },
     "AWS::SecretsManager::SecretTargetAttachment": {
         "create": _sm_target_attachment_create,

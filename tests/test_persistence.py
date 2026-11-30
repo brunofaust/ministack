@@ -135,6 +135,19 @@ def test_account_region_scoped_dict_isolates_account_and_region():
         set_request_region(original_region)
 
 
+def test_save_state_syncs_the_file_before_the_rename(monkeypatch, tmp_path):
+    """A host that stops right after shutdown must not come back to an empty state file."""
+    monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+    monkeypatch.setattr(persistence, "STATE_DIR", str(tmp_path))
+    events = []
+    real_fsync, real_replace = persistence.os.fsync, persistence.os.replace
+    monkeypatch.setattr(persistence.os, "fsync", lambda fd: (events.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(persistence.os, "replace", lambda a, b: (events.append("replace"), real_replace(a, b))[1])
+    persistence.save_state("fsync-probe", {"k": 1})
+    assert events == ["fsync", "replace"]
+    assert persistence.load_state("fsync-probe") == {"k": 1}
+
+
 def test_account_region_scoped_dict_persistence_round_trip(monkeypatch, tmp_path):
     """Account+region scoped stores must survive the JSON persistence path."""
     from ministack.core.responses import (
@@ -2061,6 +2074,55 @@ def test_secretsmanager_resource_policies_survive_warm_boot():
         "_resource_policies must be in both."
     )
     mod.reset()
+
+
+def test_secretsmanager_replication_changes_survive_warm_boot():
+    """RemoveRegionsFromReplication and StopReplicationToReplica change a primary and its replica in two
+    regions. Both must come back from disk as they were left, not as the replication they replaced."""
+    import json as _json
+
+    from ministack.core.responses import get_region, set_request_region
+
+    mod = _get_module("secretsmanager")
+    original_region = get_region()
+
+    def call(region, fn, **data):
+        set_request_region(region)
+        status, _, body = fn(data)
+        return status, _json.loads(body)
+
+    mod.reset()
+    try:
+        for name in ("kept", "removed", "stopped"):
+            call("us-east-1", mod._create_secret, Name=name, SecretString="v1")
+            call("us-east-1", mod._replicate_secret_to_regions, SecretId=name,
+                 AddReplicaRegions=[{"Region": "us-west-2"}])
+        call("us-east-1", mod._remove_regions_from_replication, SecretId="removed",
+             RemoveReplicaRegions=["us-west-2"])
+        call("us-west-2", mod._stop_replication_to_replica, SecretId="stopped")
+
+        _round_trip_dict(mod, "secretsmanager")
+
+        _, kept = call("us-east-1", mod._describe_secret, SecretId="kept")
+        assert [s["Region"] for s in kept["ReplicationStatus"]] == ["us-west-2"]
+        assert call("us-west-2", mod._describe_secret, SecretId="kept")[1]["PrimaryRegion"] == "us-east-1"
+
+        _, removed = call("us-east-1", mod._describe_secret, SecretId="removed")
+        assert "ReplicationStatus" not in removed
+        assert call("us-west-2", mod._describe_secret, SecretId="removed")[0] == 400
+
+        _, stopped = call("us-east-1", mod._describe_secret, SecretId="stopped")
+        assert "ReplicationStatus" not in stopped
+        status, west = call("us-west-2", mod._describe_secret, SecretId="stopped")
+        assert status == 200 and "PrimaryRegion" not in west
+        # The restored replica is standalone and writable, and the restored link still holds for the other.
+        assert call("us-west-2", mod._put_secret_value, SecretId="stopped", SecretString="v2")[0] == 200
+        assert call("us-west-2", mod._put_secret_value, SecretId="kept", SecretString="v2")[0] == 400
+        assert call("us-east-1", mod._delete_secret, SecretId="kept", ForceDeleteWithoutRecovery=True)[0] == 400
+        assert call("us-east-1", mod._delete_secret, SecretId="removed", ForceDeleteWithoutRecovery=True)[0] == 200
+    finally:
+        mod.reset()
+        set_request_region(original_region)
 
 
 # ── kinesis._consumers ─────────────────────────────────────────────────

@@ -47,6 +47,7 @@ from ministack.core.responses import (
     new_uuid,
     request_scope,
 )
+from ministack.core.responses import query_value as _query_value
 
 logger = logging.getLogger("alb")
 
@@ -57,6 +58,28 @@ TARGET_CONNECT_TIMEOUT = float(os.environ.get("ALB_TARGET_CONNECT_TIMEOUT_SECOND
 TARGET_IDLE_TIMEOUT = float(os.environ.get("ALB_TARGET_IDLE_TIMEOUT_SECONDS", "60"))
 
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
+
+# ALB rejects a request to a Lambda target whose raw body exceeds 1 MiB with 413
+# and does not invoke the function; instance/ip targets have no such limit.
+LAMBDA_TARGET_MAX_BODY_BYTES = 1_048_576
+_ENTITY_TOO_LARGE_BODY = (
+    b"<html>\r\n"
+    b"<head><title>413 Request Entity Too Large</title></head>\r\n"
+    b"<body>\r\n"
+    b"<center><h1>413 Request Entity Too Large</h1></center>\r\n"
+    b"</body>\r\n"
+    b"</html>\r\n"
+)
+_FRIENDLY_PAGE_PADDING = b"<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n" * 6
+
+
+def _entity_too_large(headers):
+    ua = headers.get("user-agent", "")
+    at = ua.find("MSIE ")
+    msie = at != -1 and at + 7 < len(ua) and "Opera" not in ua
+    padded = msie or ("Opera" not in ua and "Gecko/" not in ua and "Chrome/" in ua)
+    return (413, {"Content-Type": "text/html", "Connection": "close"},
+            _ENTITY_TOO_LARGE_BODY + (_FRIENDLY_PAGE_PADDING if padded else b""))
 
 # authenticate-oidc defaults, matching the AWS API.
 OIDC_DEFAULT_COOKIE_NAME = "AWSELBAuthSessionCookie"
@@ -180,6 +203,17 @@ def _parse_member_list(params, prefix):
     return items
 
 
+def _page(params, items):
+    """PageSize (1-400)/Marker offset paging; returns (page, NextMarker XML or "")."""
+    raw = _p(params, "PageSize")
+    marker = _p(params, "Marker")
+    start = int(marker) if marker.isdigit() else 0
+    if not re.fullmatch(r"-?[0-9]+", raw or ""):
+        return items[start:], ""
+    end = start + min(max(int(raw), 1), 400)
+    return items[start:end], (f"<NextMarker>{end}</NextMarker>" if end < len(items) else "")
+
+
 def _parse_tags(params):
     tags, i = [], 1
     while True:
@@ -205,6 +239,11 @@ def _elbv2_resource_tail(arn: str, prefix: str) -> str:
 def _load_balancer_id_from_arn(arn: str) -> str:
     tail = _elbv2_resource_tail(arn, "loadbalancer/")
     return tail.rpartition("/")[2] if tail else ""
+
+
+def _lb_type_segment(arn: str) -> str:
+    tail = _elbv2_resource_tail(arn, "loadbalancer/")
+    return tail.split("/", 1)[0] if tail else "app"
 
 
 def _listener_id_from_arn(arn: str) -> str:
@@ -253,6 +292,63 @@ def _resolve_taggable_elbv2_arns(arns):
             return [], err
         resolved.append(arn)
     return resolved, None
+
+
+def _shape(name):
+    import botocore.session
+
+    global _MODEL
+    if "_MODEL" not in globals():
+        _MODEL = botocore.session.get_session().get_service_model("elbv2")
+    return _MODEL.shape_for(name)
+
+
+def _shape_xml(value, shape):
+    if shape.type_name == "structure":
+        return "".join(f"<{k}>{_shape_xml(value[k], shape.members[k])}</{k}>" for k in shape.members if k in value)
+    if shape.type_name == "list":
+        return "".join(f"<member>{_shape_xml(v, shape.member)}</member>" for v in value)
+    if shape.type_name == "map":
+        return "".join(f"<entry><key>{_esc(str(k))}</key><value>{_shape_xml(v, shape.value)}</value></entry>"
+                       for k, v in value.items())
+    if shape.type_name == "boolean":
+        return "true" if value else "false"
+    return _esc(str(value))
+
+
+def _members_xml(record, shape_name, members):
+    shape = _shape(shape_name)
+    return "".join(f"<{m}>{_shape_xml(record[m], shape.members[m])}</{m}>" for m in members if m in record)
+
+
+def _action_target_groups(action):
+    """Every target group a forward action names, in TargetGroupArn or ForwardConfig."""
+    arns = [action["TargetGroupArn"]] if action.get("TargetGroupArn") else []
+    for tg in (action.get("ForwardConfig") or {}).get("TargetGroups", []):
+        if tg.get("TargetGroupArn") and tg["TargetGroupArn"] not in arns:
+            arns.append(tg["TargetGroupArn"])
+    return arns
+
+
+def _forward_target_group(action):
+    """The target group a forward action sends this request to: weighted across ForwardConfig."""
+    if action.get("TargetGroupArn"):
+        return action["TargetGroupArn"]
+    groups = [tg for tg in (action.get("ForwardConfig") or {}).get("TargetGroups", [])
+              if tg.get("TargetGroupArn") and tg.get("Weight", 1) > 0]
+    if not groups:
+        return ""
+    return random.choices([g["TargetGroupArn"] for g in groups], [g.get("Weight", 1) for g in groups])[0]
+
+
+def _parse_subnets(params):
+    subnets = _parse_member_list(params, "Subnets")
+    if not subnets:
+        idx = 1
+        while sid := _p(params, f"SubnetMappings.member.{idx}.SubnetId"):
+            subnets.append(sid)
+            idx += 1
+    return subnets
 
 
 def _parse_actions(params, prefix="DefaultActions"):
@@ -308,6 +404,14 @@ def _parse_actions(params, prefix="DefaultActions"):
                 "ContentType": _p(params, f"{prefix}.member.{i}.FixedResponseConfig.ContentType", "text/plain"),
                 "MessageBody": _p(params, f"{prefix}.member.{i}.FixedResponseConfig.MessageBody", ""),
             }
+        for member in ("ForwardConfig", "AuthenticateCognitoConfig"):
+            value = _query_value(params, f"{prefix}.member.{i}.{member}", _shape("Action").members[member])
+            if value is not None:
+                action[member] = value
+        if "AuthenticateCognitoConfig" in action:
+            action["AuthenticateCognitoConfig"] = {
+                "SessionCookieName": OIDC_DEFAULT_COOKIE_NAME, "Scope": "openid", "SessionTimeout": 604800,
+                "OnUnauthenticatedRequest": "authenticate", **action["AuthenticateCognitoConfig"]}
         actions.append(action)
         i += 1
     return actions
@@ -432,7 +536,7 @@ def _error(code, message, status=400):
 
 def _attrs_xml(attrs):
     return "".join(
-        f"<member><Key>{a['Key']}</Key><Value>{a['Value']}</Value></member>"
+        f"<member><Key>{_esc(str(a['Key']))}</Key><Value>{_esc(str(a['Value']))}</Value></member>"
         for a in attrs
     )
 
@@ -442,67 +546,61 @@ def _attrs_xml(attrs):
 
 def _lb_xml(lb):
     azs = "".join(
-        f"<member><ZoneName>{get_region()}a</ZoneName><SubnetId>{s}</SubnetId>"
+        f"<member><ZoneName>{get_region()}a</ZoneName><SubnetId>{_esc(str(s))}</SubnetId>"
         f"<LoadBalancerAddresses/></member>"
         for s in lb.get("Subnets", [])
     )
-    sgs = "".join(f"<member>{sg}</member>" for sg in lb.get("SecurityGroups", []))
+    sgs = "".join(f"<member>{_esc(str(sg))}</member>" for sg in lb.get("SecurityGroups", []))
     return (
         f"<member>"
-        f"<LoadBalancerArn>{lb['LoadBalancerArn']}</LoadBalancerArn>"
-        f"<LoadBalancerName>{lb['LoadBalancerName']}</LoadBalancerName>"
-        f"<DNSName>{lb['DNSName']}</DNSName>"
+        f"<LoadBalancerArn>{_esc(str(lb['LoadBalancerArn']))}</LoadBalancerArn>"
+        f"<LoadBalancerName>{_esc(str(lb['LoadBalancerName']))}</LoadBalancerName>"
+        f"<DNSName>{_esc(str(lb['DNSName']))}</DNSName>"
         f"<CanonicalHostedZoneId>Z35SXDOTRQ7X7K</CanonicalHostedZoneId>"
-        f"<CreatedTime>{lb['CreatedTime']}</CreatedTime>"
-        f"<Scheme>{lb['Scheme']}</Scheme>"
-        f"<VpcId>{lb.get('VpcId','')}</VpcId>"
-        f"<State><Code>{lb['State']}</Code></State>"
-        f"<Type>{lb['Type']}</Type>"
+        f"<CreatedTime>{_esc(str(lb['CreatedTime']))}</CreatedTime>"
+        f"<Scheme>{_esc(str(lb['Scheme']))}</Scheme>"
+        f"<VpcId>{_esc(str(lb.get('VpcId','')))}</VpcId>"
+        f"<State><Code>{_esc(str(lb['State']))}</Code></State>"
+        f"<Type>{_esc(str(lb['Type']))}</Type>"
         f"<AvailabilityZones>{azs}</AvailabilityZones>"
         f"<SecurityGroups>{sgs}</SecurityGroups>"
-        f"<IpAddressType>{lb.get('IpAddressType','ipv4')}</IpAddressType>"
+        f"<IpAddressType>{_esc(str(lb.get('IpAddressType','ipv4')))}</IpAddressType>"
+        f"{_members_xml(lb, 'LoadBalancer', ('EnablePrefixForIpv6SourceNat', 'IpamPools'))}"
         f"</member>"
     )
 
 
 def _tg_xml(tg):
-    lb_arns = "".join(f"<member>{a}</member>" for a in tg.get("LoadBalancerArns", []))
+    lb_arns = "".join(f"<member>{_esc(str(a))}</member>" for a in tg.get("LoadBalancerArns", []))
     return (
         f"<member>"
-        f"<TargetGroupArn>{tg['TargetGroupArn']}</TargetGroupArn>"
-        f"<TargetGroupName>{tg['TargetGroupName']}</TargetGroupName>"
-        f"<Protocol>{tg.get('Protocol','HTTP')}</Protocol>"
-        f"<Port>{tg.get('Port',80)}</Port>"
-        f"<VpcId>{tg.get('VpcId','')}</VpcId>"
-        f"<HealthCheckProtocol>{tg.get('HealthCheckProtocol','HTTP')}</HealthCheckProtocol>"
-        f"<HealthCheckPort>{tg.get('HealthCheckPort','traffic-port')}</HealthCheckPort>"
-        f"<HealthCheckEnabled>{str(tg.get('HealthCheckEnabled',True)).lower()}</HealthCheckEnabled>"
-        f"<HealthCheckPath>{tg.get('HealthCheckPath','/')}</HealthCheckPath>"
-        f"<HealthCheckIntervalSeconds>{tg.get('HealthCheckIntervalSeconds',30)}</HealthCheckIntervalSeconds>"
-        f"<HealthCheckTimeoutSeconds>{tg.get('HealthCheckTimeoutSeconds',5)}</HealthCheckTimeoutSeconds>"
-        f"<HealthyThresholdCount>{tg.get('HealthyThresholdCount',5)}</HealthyThresholdCount>"
-        f"<UnhealthyThresholdCount>{tg.get('UnhealthyThresholdCount',2)}</UnhealthyThresholdCount>"
-        f"<Matcher><HttpCode>{tg.get('Matcher',{}).get('HttpCode','200')}</HttpCode></Matcher>"
+        f"<TargetGroupArn>{_esc(str(tg['TargetGroupArn']))}</TargetGroupArn>"
+        f"<TargetGroupName>{_esc(str(tg['TargetGroupName']))}</TargetGroupName>"
+        f"<Protocol>{_esc(str(tg.get('Protocol','HTTP')))}</Protocol>"
+        f"<Port>{_esc(str(tg.get('Port',80)))}</Port>"
+        f"<VpcId>{_esc(str(tg.get('VpcId','')))}</VpcId>"
+        f"{_members_xml(tg, 'TargetGroup', ('HealthCheckProtocol', 'HealthCheckPort', 'HealthCheckEnabled', 'HealthCheckIntervalSeconds', 'HealthCheckTimeoutSeconds', 'HealthyThresholdCount', 'UnhealthyThresholdCount', 'HealthCheckPath', 'Matcher'))}"
         f"<LoadBalancerArns>{lb_arns}</LoadBalancerArns>"
-        f"<TargetType>{tg.get('TargetType','instance')}</TargetType>"
+        f"<TargetType>{_esc(str(tg.get('TargetType','instance')))}</TargetType>"
+        f"{_members_xml(tg, 'TargetGroup', ('ProtocolVersion', 'IpAddressType', 'TargetControlPort'))}"
         f"</member>"
     )
 
 
 def _action_xml(a):
-    inner = f"<Type>{a['Type']}</Type><Order>{a.get('Order',1)}</Order>"
+    inner = f"<Type>{_esc(str(a['Type']))}</Type><Order>{_esc(str(a.get('Order',1)))}</Order>"
     if "TargetGroupArn" in a:
-        inner += f"<TargetGroupArn>{a['TargetGroupArn']}</TargetGroupArn>"
+        inner += f"<TargetGroupArn>{_esc(str(a['TargetGroupArn']))}</TargetGroupArn>"
     if "RedirectConfig" in a:
         rc = a["RedirectConfig"]
         inner += (
             f"<RedirectConfig>"
-            f"<Protocol>{rc.get('Protocol','#{protocol}')}</Protocol>"
-            f"<Port>{rc.get('Port','#{port}')}</Port>"
-            f"<Host>{rc.get('Host','#{host}')}</Host>"
-            f"<Path>{rc.get('Path','/#{path}')}</Path>"
+            f"<Protocol>{_esc(str(rc.get('Protocol','#{protocol}')))}</Protocol>"
+            f"<Port>{_esc(str(rc.get('Port','#{port}')))}</Port>"
+            f"<Host>{_esc(str(rc.get('Host','#{host}')))}</Host>"
+            f"<Path>{_esc(str(rc.get('Path','/#{path}')))}</Path>"
             f"<Query>{_esc(rc.get('Query', '#{query}'))}</Query>"
-            f"<StatusCode>{rc.get('StatusCode','HTTP_301')}</StatusCode>"
+            f"<StatusCode>{_esc(str(rc.get('StatusCode','HTTP_301')))}</StatusCode>"
             f"</RedirectConfig>"
         )
     if "AuthenticateOidcConfig" in a:
@@ -510,26 +608,27 @@ def _action_xml(a):
         # ClientSecret is deliberately absent: AWS never echoes it back.
         inner += (
             f"<AuthenticateOidcConfig>"
-            f"<Issuer>{oc.get('Issuer','')}</Issuer>"
-            f"<AuthorizationEndpoint>{oc.get('AuthorizationEndpoint','')}</AuthorizationEndpoint>"
-            f"<TokenEndpoint>{oc.get('TokenEndpoint','')}</TokenEndpoint>"
-            f"<UserInfoEndpoint>{oc.get('UserInfoEndpoint','')}</UserInfoEndpoint>"
-            f"<ClientId>{oc.get('ClientId','')}</ClientId>"
-            f"<Scope>{oc.get('Scope','openid')}</Scope>"
-            f"<SessionCookieName>{oc.get('SessionCookieName', OIDC_DEFAULT_COOKIE_NAME)}</SessionCookieName>"
-            f"<SessionTimeout>{oc.get('SessionTimeout', OIDC_DEFAULT_SESSION_TIMEOUT)}</SessionTimeout>"
-            f"<OnUnauthenticatedRequest>{oc.get('OnUnauthenticatedRequest','authenticate')}</OnUnauthenticatedRequest>"
+            f"<Issuer>{_esc(str(oc.get('Issuer','')))}</Issuer>"
+            f"<AuthorizationEndpoint>{_esc(str(oc.get('AuthorizationEndpoint','')))}</AuthorizationEndpoint>"
+            f"<TokenEndpoint>{_esc(str(oc.get('TokenEndpoint','')))}</TokenEndpoint>"
+            f"<UserInfoEndpoint>{_esc(str(oc.get('UserInfoEndpoint','')))}</UserInfoEndpoint>"
+            f"<ClientId>{_esc(str(oc.get('ClientId','')))}</ClientId>"
+            f"<Scope>{_esc(str(oc.get('Scope','openid')))}</Scope>"
+            f"<SessionCookieName>{_esc(str(oc.get('SessionCookieName', OIDC_DEFAULT_COOKIE_NAME)))}</SessionCookieName>"
+            f"<SessionTimeout>{_esc(str(oc.get('SessionTimeout', OIDC_DEFAULT_SESSION_TIMEOUT)))}</SessionTimeout>"
+            f"<OnUnauthenticatedRequest>{_esc(str(oc.get('OnUnauthenticatedRequest','authenticate')))}</OnUnauthenticatedRequest>"
             f"</AuthenticateOidcConfig>"
         )
     if "FixedResponseConfig" in a:
         frc = a["FixedResponseConfig"]
         inner += (
             f"<FixedResponseConfig>"
-            f"<StatusCode>{frc.get('StatusCode','200')}</StatusCode>"
-            f"<ContentType>{frc.get('ContentType','text/plain')}</ContentType>"
-            f"<MessageBody>{frc.get('MessageBody','')}</MessageBody>"
+            f"<StatusCode>{_esc(str(frc.get('StatusCode','200')))}</StatusCode>"
+            f"<ContentType>{_esc(str(frc.get('ContentType','text/plain')))}</ContentType>"
+            f"<MessageBody>{_esc(str(frc.get('MessageBody','')))}</MessageBody>"
             f"</FixedResponseConfig>"
         )
+    inner += _members_xml(a, "Action", ("ForwardConfig", "AuthenticateCognitoConfig"))
     return f"<member>{inner}</member>"
 
 
@@ -551,12 +650,13 @@ def _listener_xml(l):
     # Member order follows the botocore Listener shape.
     return (
         f"<member>"
-        f"<ListenerArn>{l['ListenerArn']}</ListenerArn>"
-        f"<LoadBalancerArn>{l['LoadBalancerArn']}</LoadBalancerArn>"
-        f"<Port>{l.get('Port',80)}</Port>"
-        f"<Protocol>{l.get('Protocol','HTTP')}</Protocol>"
+        f"<ListenerArn>{_esc(str(l['ListenerArn']))}</ListenerArn>"
+        f"<LoadBalancerArn>{_esc(str(l['LoadBalancerArn']))}</LoadBalancerArn>"
+        f"<Port>{_esc(str(l.get('Port',80)))}</Port>"
+        f"<Protocol>{_esc(str(l.get('Protocol','HTTP')))}</Protocol>"
         f"{certs_xml}{policy_xml}"
         f"<DefaultActions>{acts}</DefaultActions>"
+        f"{_members_xml(l, 'Listener', ('AlpnPolicy', 'MutualAuthentication'))}"
         f"</member>"
     )
 
@@ -604,8 +704,8 @@ def _condition_xml(c):
     change on every run to put the values back.
     """
     values = c.get("Values", [])
-    members = "".join(f"<member>{v}</member>" for v in values)
-    xml = f"<member><Field>{c['Field']}</Field><Values>{members}</Values>"
+    members = "".join(f"<member>{_esc(str(v))}</member>" for v in values)
+    xml = f"<member><Field>{_esc(str(c['Field']))}</Field><Values>{members}</Values>"
     config_key = _CONDITION_VALUE_KEYS.get(c.get("Field"))
     if config_key:
         xml += f"<{config_key}><Values>{members}</Values></{config_key}>"
@@ -824,8 +924,8 @@ def _rule_xml(r, with_transforms=True):
                   + "</Transforms>") if with_transforms else ""
     return (
         f"<member>"
-        f"<RuleArn>{r['RuleArn']}</RuleArn>"
-        f"<Priority>{r['Priority']}</Priority>"
+        f"<RuleArn>{_esc(str(r['RuleArn']))}</RuleArn>"
+        f"<Priority>{_esc(str(r['Priority']))}</Priority>"
         f"<Conditions>{conds}</Conditions>"
         f"<Actions>{acts}</Actions>"
         f"<IsDefault>{str(r.get('IsDefault',False)).lower()}</IsDefault>"
@@ -846,7 +946,9 @@ def _create_lb(params):
             return _error("DuplicateLoadBalancerName",
                           f"A load balancer with name '{name}' already exists.")
     lid = _short_id()
-    arn = f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}:loadbalancer/app/{name}/{lid}"
+    lb_type = _p(params, "Type", "application")
+    prefix = {"network": "net", "gateway": "gwy"}.get(lb_type, "app")
+    arn = f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}:loadbalancer/{prefix}/{name}/{lid}"
     lb = {
         "LoadBalancerArn": arn,
         "LoadBalancerName": name,
@@ -854,12 +956,18 @@ def _create_lb(params):
         "Scheme": _p(params, "Scheme", "internet-facing"),
         "VpcId": _p(params, "VpcId", "vpc-00000001"),
         "State": "active",
-        "Type": _p(params, "Type", "application"),
-        "Subnets": _parse_member_list(params, "Subnets"),
+        "Type": lb_type,
+        "Subnets": _parse_subnets(params),
         "SecurityGroups": _parse_member_list(params, "SecurityGroups"),
         "IpAddressType": _p(params, "IpAddressType", "ipv4"),
         "CreatedTime": _now_iso(),
     }
+    prefix_nat = _p(params, "EnablePrefixForIpv6SourceNat") or ("off" if lb_type == "network" else "")
+    if prefix_nat:
+        lb["EnablePrefixForIpv6SourceNat"] = prefix_nat
+    ipam_pools = _query_value(params, "IpamPools", _shape("IpamPools"))
+    if ipam_pools:
+        lb["IpamPools"] = ipam_pools
     _lbs[arn] = lb
     _tags[arn] = _parse_tags(params)
     _lb_attrs[arn] = [
@@ -892,8 +1000,9 @@ def _describe_lbs(params):
         results = [lb for lb in results if lb["LoadBalancerName"] in name_filter]
         if not results:
             return _error("LoadBalancerNotFound", "One or more load balancers not found", 400)
+    results, next_xml = _page(params, results)
     return _xml(200, "DescribeLoadBalancers",
-                f"<LoadBalancers>{''.join(_lb_xml(lb) for lb in results)}</LoadBalancers>")
+                f"<LoadBalancers>{''.join(_lb_xml(lb) for lb in results)}</LoadBalancers>{next_xml}")
 
 
 def _delete_lb(params):
@@ -949,24 +1058,24 @@ def _create_tg(params):
                           f"A target group with name '{name}' already exists.")
     tid = _short_id()
     arn = f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}:targetgroup/{name}/{tid}"
+    protocol = _p(params, "Protocol", "HTTP")
+    target_type = _p(params, "TargetType", "instance")
     tg = {
         "TargetGroupArn": arn,
         "TargetGroupName": name,
-        "Protocol": _p(params, "Protocol", "HTTP"),
+        "Protocol": protocol,
         "Port": int(_p(params, "Port", "80") or 80),
         "VpcId": _p(params, "VpcId", ""),
-        "HealthCheckProtocol": _p(params, "HealthCheckProtocol", "HTTP"),
-        "HealthCheckPort": _p(params, "HealthCheckPort", "traffic-port"),
-        "HealthCheckEnabled": _p(params, "HealthCheckEnabled", "true").lower() == "true",
-        "HealthCheckPath": _p(params, "HealthCheckPath", "/"),
-        "HealthCheckIntervalSeconds": int(_p(params, "HealthCheckIntervalSeconds", "30") or 30),
-        "HealthCheckTimeoutSeconds": int(_p(params, "HealthCheckTimeoutSeconds", "5") or 5),
-        "HealthyThresholdCount": int(_p(params, "HealthyThresholdCount", "5") or 5),
-        "UnhealthyThresholdCount": int(_p(params, "UnhealthyThresholdCount", "2") or 2),
-        "Matcher": {"HttpCode": _p(params, "Matcher.HttpCode", "200")},
+        "HealthCheckPort": _p(params, "HealthCheckPort", "80" if protocol == "GENEVE" else "traffic-port"),
         "LoadBalancerArns": [],
-        "TargetType": _p(params, "TargetType", "instance"),
+        "TargetType": target_type,
+        "IpAddressType": _p(params, "IpAddressType", "ipv4"),
     }
+    if protocol in ("HTTP", "HTTPS") and target_type != "lambda":
+        tg["ProtocolVersion"] = _p(params, "ProtocolVersion", "HTTP1")
+    if _p(params, "TargetControlPort"):
+        tg["TargetControlPort"] = int(_p(params, "TargetControlPort"))
+    _apply_health_check(tg, params, _health_check_defaults(protocol, target_type, tg.get("ProtocolVersion")))
     _tgs[arn] = tg
     _targets[arn] = []
     _tags[arn] = _parse_tags(params)
@@ -976,6 +1085,45 @@ def _create_tg(params):
         {"Key": "stickiness.type", "Value": "lb_cookie"},
     ]
     return _xml(200, "CreateTargetGroup", f"<TargetGroups>{_tg_xml(tg)}</TargetGroups>")
+
+
+def _health_check_defaults(protocol, target_type, protocol_version):
+    """The health check a target group gets for each member not sent (CreateTargetGroup docs)."""
+    if target_type == "lambda":
+        return {"HealthCheckProtocol": "HTTP", "HealthCheckEnabled": False, "HealthCheckIntervalSeconds": 35,
+                "HealthCheckTimeoutSeconds": 30, "HealthyThresholdCount": 5, "UnhealthyThresholdCount": 5}
+    alb = protocol in ("HTTP", "HTTPS")
+    return {
+        "HealthCheckProtocol": "HTTP" if alb else "TCP",
+        "HealthCheckEnabled": True,
+        "HealthCheckIntervalSeconds": 10 if protocol == "GENEVE" else 30,
+        "HealthCheckTimeoutSeconds": {"HTTP": 6, "GENEVE": 5}.get(protocol, 10),
+        "HealthyThresholdCount": 5,
+        "UnhealthyThresholdCount": 2,
+        "HealthCheckPath": "/AWS.ALB/healthcheck" if protocol_version == "GRPC" else "/",
+        "Matcher": ({"GrpcCode": "12"} if protocol_version == "GRPC"
+                    else {"HttpCode": "200" if alb else "200-399"}),
+    }
+
+
+def _apply_health_check(tg, params, defaults=None):
+    """Store the health check members sent, and the defaults for the rest on create."""
+    for field, cast in (("HealthCheckProtocol", str), ("HealthCheckPath", str),
+                        ("HealthCheckEnabled", lambda v: v.lower() == "true"),
+                        ("HealthCheckIntervalSeconds", int), ("HealthCheckTimeoutSeconds", int),
+                        ("HealthyThresholdCount", int), ("UnhealthyThresholdCount", int)):
+        v = _p(params, field)
+        if v:
+            tg[field] = cast(v)
+    if _p(params, "HealthCheckPort"):
+        tg["HealthCheckPort"] = _p(params, "HealthCheckPort")
+    matcher = _query_value(params, "Matcher", _shape("Matcher"))
+    if matcher:
+        tg["Matcher"] = {**(tg.get("Matcher") or {}), **matcher}
+    for field, value in (defaults or {}).items():
+        if field in ("HealthCheckPath", "Matcher") and tg.get("HealthCheckProtocol") not in ("HTTP", "HTTPS"):
+            continue
+        tg.setdefault(field, value)
 
 
 def _describe_tgs(params):
@@ -991,8 +1139,9 @@ def _describe_tgs(params):
         results = [tg for tg in results if tg["TargetGroupName"] in name_filter]
     if lb_arn:
         results = [tg for tg in results if lb_arn in tg.get("LoadBalancerArns", [])]
+    results, next_xml = _page(params, results)
     return _xml(200, "DescribeTargetGroups",
-                f"<TargetGroups>{''.join(_tg_xml(tg) for tg in results)}</TargetGroups>")
+                f"<TargetGroups>{''.join(_tg_xml(tg) for tg in results)}</TargetGroups>{next_xml}")
 
 
 def _modify_tg(params):
@@ -1000,25 +1149,7 @@ def _modify_tg(params):
     tg = _tgs.get(arn)
     if not tg:
         return _error("TargetGroupNotFound", f"Target group '{arn}' not found.")
-    for field, param in [("HealthCheckProtocol", "HealthCheckProtocol"),
-                         ("HealthCheckPort", "HealthCheckPort"),
-                         ("HealthCheckPath", "HealthCheckPath")]:
-        v = _p(params, param)
-        if v:
-            tg[field] = v
-    for field, param, cast in [
-        ("HealthCheckEnabled", "HealthCheckEnabled", lambda v: v.lower() == "true"),
-        ("HealthCheckIntervalSeconds", "HealthCheckIntervalSeconds", int),
-        ("HealthCheckTimeoutSeconds", "HealthCheckTimeoutSeconds", int),
-        ("HealthyThresholdCount", "HealthyThresholdCount", int),
-        ("UnhealthyThresholdCount", "UnhealthyThresholdCount", int),
-    ]:
-        v = _p(params, param)
-        if v:
-            tg[field] = cast(v)
-    http_code = _p(params, "Matcher.HttpCode")
-    if http_code:
-        tg["Matcher"]["HttpCode"] = http_code
+    _apply_health_check(tg, params)
     return _xml(200, "ModifyTargetGroup", f"<TargetGroups>{_tg_xml(tg)}</TargetGroups>")
 
 
@@ -1079,18 +1210,22 @@ def _create_listener(params):
     lb_name = lb["LoadBalancerName"]
     lb_id = _load_balancer_id_from_arn(lb_arn)
     l_arn = (f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}"
-             f":listener/app/{lb_name}/{lb_id}/{lid}")
+             f":listener/{_lb_type_segment(lb_arn)}/{lb_name}/{lb_id}/{lid}")
     actions = _parse_actions(params, "DefaultActions")
+    err = _cognito_action_error(actions, _p(params, "Protocol", "HTTP"))
+    if err:
+        return err
     for action in actions:
-        tg_arn = action.get("TargetGroupArn")
-        if tg_arn and tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
-            _tgs[tg_arn]["LoadBalancerArns"].append(lb_arn)
+        for tg_arn in _action_target_groups(action):
+            if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
+                _tgs[tg_arn]["LoadBalancerArns"].append(lb_arn)
     listener = {
         "ListenerArn": l_arn,
         "LoadBalancerArn": lb_arn,
         "Port": int(_p(params, "Port", "80") or 80),
         "Protocol": _p(params, "Protocol", "HTTP"),
         "DefaultActions": actions,
+        **_listener_members(params),
     }
     _apply_tls_settings(listener, certs, _p(params, "SslPolicy"))
     _listeners[l_arn] = listener
@@ -1101,13 +1236,25 @@ def _create_listener(params):
     # auto-create default rule
     rule_id = _short_id()
     rule_arn = (f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}"
-                f":listener-rule/app/{lb_name}/{lb_id}/{lid}/{rule_id}")
+                f":listener-rule/{_lb_type_segment(lb_arn)}/{lb_name}/{lb_id}/{lid}/{rule_id}")
     _rules[rule_arn] = {
         "RuleArn": rule_arn, "ListenerArn": l_arn,
         "Priority": "default", "Conditions": [],
         "Actions": actions, "IsDefault": True,
     }
     return _xml(200, "CreateListener", f"<Listeners>{_listener_xml(listener)}</Listeners>")
+
+
+def _listener_members(params):
+    shape = _shape("Listener")
+    out = {}
+    for member in ("AlpnPolicy", "MutualAuthentication"):
+        value = _query_value(params, member, shape.members[member])
+        if value is not None:
+            out[member] = value
+    if "MutualAuthentication" in out:
+        out["MutualAuthentication"].setdefault("Mode", "off")
+    return out
 
 
 def _describe_listeners(params):
@@ -1118,8 +1265,9 @@ def _describe_listeners(params):
         results = [l for l in results if l["LoadBalancerArn"] == lb_arn]
     if arn_filter:
         results = [l for l in results if l["ListenerArn"] in arn_filter]
+    results, next_xml = _page(params, results)
     return _xml(200, "DescribeListeners",
-                f"<Listeners>{''.join(_listener_xml(l) for l in results)}</Listeners>")
+                f"<Listeners>{''.join(_listener_xml(l) for l in results)}</Listeners>{next_xml}")
 
 
 def _modify_listener(params):
@@ -1130,16 +1278,28 @@ def _modify_listener(params):
     certs, err = _default_certificate(params)
     if err:
         return err
+    actions = _parse_actions(params, "DefaultActions")
+    protocol = _p(params, "Protocol")
+    err = _cognito_action_error(actions, protocol or listener.get("Protocol"))
+    if (err is None and protocol and not actions and protocol.upper() != "HTTPS"
+            and any((a.get("Type") or "").lower() == "authenticate-cognito" for a in listener.get("DefaultActions", []))):
+        err = _cognito_action_error([{"Type": "authenticate-cognito"}], protocol)
+    if err:
+        return err
     port = _p(params, "Port")
     if port:
         listener["Port"] = int(port)
-    protocol = _p(params, "Protocol")
     if protocol:
         listener["Protocol"] = protocol
     _apply_tls_settings(listener, certs, _p(params, "SslPolicy"))
-    actions = _parse_actions(params, "DefaultActions")
+    listener.update(_listener_members(params))
     if actions:
         listener["DefaultActions"] = actions
+        for action in actions:
+            for tg_arn in _action_target_groups(action):
+                lb_arn = listener["LoadBalancerArn"]
+                if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
+                    _tgs[tg_arn]["LoadBalancerArns"].append(lb_arn)
         # CreateListener snapshots the default actions into an auto-created
         # default rule, and the data plane reads the rule, not the listener.
         # Updating only the listener leaves the old actions serving traffic —
@@ -1199,8 +1359,9 @@ def _describe_listener_certificates(params):
     # Added certificates first, in the order added, then the default one.
     entries = [(cert, False) for cert in listener.get("ExtraCertificates", [])]
     entries += [(cert, True) for cert in listener.get("Certificates", [])]
+    entries, next_xml = _page(params, entries)
     return _xml(200, "DescribeListenerCertificates",
-                f"<Certificates>{_listener_certificate_members(entries)}</Certificates>")
+                f"<Certificates>{_listener_certificate_members(entries)}</Certificates>{next_xml}")
 
 
 def _remove_listener_certificates(params):
@@ -1272,18 +1433,22 @@ def _create_rule(params):
     if l_arn not in _listeners:
         return _error("ListenerNotFound", f"Listener '{l_arn}' not found.")
     listener = _listeners[l_arn]
+    actions = _parse_actions(params, "Actions")
+    err = _cognito_action_error(actions, listener.get("Protocol"))
+    if err:
+        return err
     lb_arn = listener["LoadBalancerArn"]
     lb_name = _lbs[lb_arn]["LoadBalancerName"]
     lb_id = _load_balancer_id_from_arn(lb_arn)
     l_id = _listener_id_from_arn(l_arn)
     rule_id = _short_id()
     rule_arn = (f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}"
-                f":listener-rule/app/{lb_name}/{lb_id}/{l_id}/{rule_id}")
+                f":listener-rule/{_lb_type_segment(lb_arn)}/{lb_name}/{lb_id}/{l_id}/{rule_id}")
     rule = {
         "RuleArn": rule_arn, "ListenerArn": l_arn,
         "Priority": _p(params, "Priority", "1"),
         "Conditions": _parse_conditions(params),
-        "Actions": _parse_actions(params, "Actions"),
+        "Actions": actions,
         "IsDefault": False,
         "Transforms": transforms,
     }
@@ -1300,7 +1465,8 @@ def _describe_rules(params):
         results = [r for r in results if r.get("ListenerArn") == l_arn]
     if arn_filter:
         results = [r for r in results if r["RuleArn"] in arn_filter]
-    return _xml(200, "DescribeRules", f"<Rules>{''.join(_rule_xml(r) for r in results)}</Rules>")
+    results, next_xml = _page(params, results)
+    return _xml(200, "DescribeRules", f"<Rules>{''.join(_rule_xml(r) for r in results)}</Rules>{next_xml}")
 
 
 def _modify_rule(params):
@@ -1327,6 +1493,9 @@ def _modify_rule(params):
         return _error("RuleNotFound", f"Rule '{arn}' not found.")
     if rule.get("IsDefault"):
         return _error("OperationNotPermitted", f"Default rule '{arn}' cannot be modified")
+    err = _cognito_action_error(acts, _listeners.get(rule.get("ListenerArn"), {}).get("Protocol"))
+    if err:
+        return err
     if conds:
         rule["Conditions"] = conds
     if acts:
@@ -1423,8 +1592,7 @@ def _describe_target_health(params):
     default_port = _tgs[tg_arn].get("Port", 80)
     descs = "".join(
         f"<member>"
-        f"<Target><Id>{t['Id']}</Id><Port>{t.get('Port', default_port)}</Port></Target>"
-        f"<HealthStatus>healthy</HealthStatus>"
+        f"<Target><Id>{_esc(str(t['Id']))}</Id><Port>{_esc(str(t.get('Port', default_port)))}</Port></Target>"
         f"<TargetHealth><State>healthy</State></TargetHealth>"
         f"</member>"
         for t in registered
@@ -1473,10 +1641,10 @@ def _describe_tags(params):
         if err:
             return err
         tags_xml = "".join(
-            f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value></member>"
+            f"<member><Key>{_esc(str(t['Key']))}</Key><Value>{_esc(str(t['Value']))}</Value></member>"
             for t in _tags.get(arn, [])
         )
-        descs += f"<member><ResourceArn>{arn}</ResourceArn><Tags>{tags_xml}</Tags></member>"
+        descs += f"<member><ResourceArn>{_esc(str(arn))}</ResourceArn><Tags>{tags_xml}</Tags></member>"
     return _xml(200, "DescribeTags", f"<TagDescriptions>{descs}</TagDescriptions>")
 
 
@@ -1489,31 +1657,20 @@ def _set_subnets(params):
     lb = _lbs.get(arn)
     if not lb:
         return _error("LoadBalancerNotFound", "Load balancer not found", 400)
-    subnets = _parse_member_list(params, "Subnets")
-    if not subnets:
-        # SubnetMappings.member.N.SubnetId form
-        mappings = []
-        idx = 1
-        while True:
-            sid = _p(params, f"SubnetMappings.member.{idx}.SubnetId")
-            if not sid:
-                break
-            mappings.append(sid)
-            idx += 1
-        subnets = mappings
+    subnets = _parse_subnets(params)
     if subnets:
         lb["Subnets"] = subnets
     ip_type = _p(params, "IpAddressType")
     if ip_type:
         lb["IpAddressType"] = ip_type
     azs = "".join(
-        f"<member><ZoneName>{get_region()}a</ZoneName><SubnetId>{s}</SubnetId>"
+        f"<member><ZoneName>{get_region()}a</ZoneName><SubnetId>{_esc(str(s))}</SubnetId>"
         f"<LoadBalancerAddresses/></member>"
         for s in lb.get("Subnets", [])
     )
     return _xml(200, "SetSubnets",
                 f"<AvailabilityZones>{azs}</AvailabilityZones>"
-                f"<IpAddressType>{lb.get('IpAddressType','ipv4')}</IpAddressType>")
+                f"<IpAddressType>{_esc(str(lb.get('IpAddressType','ipv4')))}</IpAddressType>")
 
 
 def _set_ip_address_type(params):
@@ -1527,7 +1684,7 @@ def _set_ip_address_type(params):
                       f"Invalid IpAddressType: {ip_type}", 400)
     lb["IpAddressType"] = ip_type
     return _xml(200, "SetIpAddressType",
-                f"<IpAddressType>{ip_type}</IpAddressType>")
+                f"<IpAddressType>{_esc(str(ip_type))}</IpAddressType>")
 
 
 def _set_security_groups(params):
@@ -1537,7 +1694,7 @@ def _set_security_groups(params):
         return _error("LoadBalancerNotFound", "Load balancer not found", 400)
     sgs = _parse_member_list(params, "SecurityGroups")
     lb["SecurityGroups"] = sgs
-    members = "".join(f"<member>{s}</member>" for s in sgs)
+    members = "".join(f"<member>{_esc(str(s))}</member>" for s in sgs)
     return _xml(200, "SetSecurityGroups",
                 f"<SecurityGroupIds>{members}</SecurityGroupIds>")
 
@@ -1607,12 +1764,7 @@ async def handle_request(method, path, headers, body, query_params):
 # ---------------------------------------------------------------------------
 
 def _lbs_in_every_tenant():
-    """Every load balancer in every account and region, for the unsigned data plane.
-
-    The request's own tenant comes first (for an unsigned request, the default account
-    and MINISTACK_REGION), so a name that exists in several tenants resolves there; the
-    rest follow in the order MiniStack stored them.
-    """
+    """Every load balancer, the request's own account and region first: data-plane requests are unsigned."""
     own = (get_account_id(), get_region())
     items = _lbs.all_items()
     return ([lb for (account, region, _), lb in items if (account, region) == own]
@@ -1634,9 +1786,11 @@ def _alias_target_for_host(hostname):
     from ministack.services import route53
 
     fqdn, best, best_rank = f"{hostname}.", [], -1
+    own = get_account_id()
+    zones, zone_info = sorted(route53._records.to_dict().items(), key=lambda item: item[0][0] != own), route53._zones.to_dict()
     with route53._lock:
-        for zone_id, records in route53._records.items():
-            if (route53._zones.get(zone_id) or {}).get("private"):
+        for (account, zone_id), records in zones:
+            if (zone_info.get((account, zone_id)) or {}).get("private"):
                 continue
             for rs in records:
                 name = rs.get("Name", "").lower().replace("\\052", "*")
@@ -1661,7 +1815,7 @@ def _find_lb_for_alias_record(hostname):
         return None
     target = target.lower().rstrip(".")
     target = target[len("dualstack."):] if target.startswith("dualstack.") else target
-    return next((lb for lb in _lbs.values() if lb["DNSName"].lower() == target), None)
+    return next((lb for lb in _lbs_in_every_tenant() if lb["DNSName"].lower() == target), None)
 
 
 def _find_lb_by_name(name):
@@ -1882,12 +2036,7 @@ def _oidc_get_userinfo(url, access_token, timeout=10.0):
             conn.close()
 
 
-# The key the emulator signs x-amzn-oidc-data with. AWS signs with a regional
-# key served from public-keys.auth.elb.<region>.amazonaws.com/<kid>; there is
-# no such endpoint locally, so the signature is real ES256 but verifiable only
-# in principle. Apps that decode the payload (the common pattern) work; apps
-# that fetch the AWS key endpoint fail loudly, exactly as they would against
-# any non-AWS host.
+# Per-process signing key; app.py serves its public half by kid.
 _OIDC_SIGNING_KEY = None
 _OIDC_KID = None
 
@@ -1904,6 +2053,18 @@ def _oidc_signing_material():
     return _OIDC_SIGNING_KEY, _OIDC_KID
 
 
+def oidc_public_key_pem(kid: str):
+    """The PEM public key for ``kid``, or None if it is not the current signing kid."""
+    if _OIDC_SIGNING_KEY is None or kid != _OIDC_KID:
+        return None
+    from cryptography.hazmat.primitives import serialization
+
+    return _OIDC_SIGNING_KEY.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+
+
 def _oidc_b64url(raw: bytes) -> str:
     # ALB's documented quirk: unlike standard JWTs, the x-amzn-oidc-data
     # segments are base64url WITH the trailing padding characters ("includes
@@ -1913,22 +2074,100 @@ def _oidc_b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode()
 
 
+def _cognito_pool(cfg):
+    """(pool, client) an authenticate-cognito config names, looked up in the pool ARN's own scope."""
+    from ministack.services import cognito
+    try:
+        owner = parse_arn(cfg.get("UserPoolArn") or "")
+    except ArnParseError:
+        return None, None
+    with request_scope(owner.account_id, owner.region):
+        pool = cognito._user_pools.get(owner.resource.split("/", 1)[-1])
+    client = (pool or {}).get("_clients", {}).get(cfg.get("UserPoolClientId") or "")
+    return (pool, client) if client is not None else (None, None)
+
+
+def _cognito_action_error(actions, protocol):
+    """The InvalidLoadBalancerAction AWS answers for an authenticate-cognito action (captured), or None."""
+    for action in actions:
+        if (action.get("Type") or "").lower() != "authenticate-cognito":
+            continue
+        if (protocol or "HTTP").upper() != "HTTPS":
+            return _error("InvalidLoadBalancerAction",
+                          "Actions of type 'authenticate-cognito' are supported only on HTTPS listeners")
+        cfg = action.get("AuthenticateCognitoConfig") or {}
+        pool, _ = _cognito_pool(cfg)
+        if pool is None:
+            return _error("InvalidLoadBalancerAction",
+                          f"The user pool client '{cfg.get('UserPoolClientId', '')}' does not exist in the provided user pool")
+        domain = cfg.get("UserPoolDomain") or ""
+        prefix = pool.get("Domain")
+        region = parse_arn(cfg["UserPoolArn"]).region
+        if not domain or domain not in {prefix, f"{prefix}.auth.{region}.amazoncognito.com" if prefix else None,
+                                        pool.get("CustomDomain")}:
+            return _error("InvalidLoadBalancerAction",
+                          f"The user pool domain '{domain}' is not associated with the provided user pool")
+    return None
+
+
+def _cognito_as_oidc(action):
+    """An authenticate-cognito action as the OIDC config its user pool implies, or None if the pool is gone.
+
+    The browser goes to the pool's domain, as on AWS; the token and user info calls go to the local gateway.
+    """
+    from ministack.services import cognito
+    cfg = action.get("AuthenticateCognitoConfig") or {}
+    pool, client = _cognito_pool(cfg)
+    if pool is None:
+        return None
+    region = parse_arn(cfg["UserPoolArn"]).region
+    gateway = f"http://127.0.0.1:{cognito._MINISTACK_PORT}"
+    return {**action, "AuthenticateOidcConfig": {
+        **{k: v for k, v in cfg.items() if k not in ("UserPoolArn", "UserPoolClientId", "UserPoolDomain")},
+        "Issuer": f"https://cognito-idp.{region}.amazonaws.com/{pool['Id']}",
+        "AuthorizationEndpoint": cognito._pool_domain_base_url(pool) + "/oauth2/authorize",
+        "TokenEndpoint": f"{gateway}/oauth2/token",
+        "UserInfoEndpoint": f"{gateway}/oauth2/userInfo",
+        "ClientId": client["ClientId"],
+        "ClientSecret": client.get("ClientSecret") or "",
+    }}
+
+
+# Captured from authenticate-cognito: x-amzn-oidc-data expires two minutes after it is issued.
+_COGNITO_DATA_TTL = 120
+# Captured from authenticate-cognito with OnUnauthenticatedRequest=deny.
+_ALB_401_BODY = (b"<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body>\r\n"
+                 b"<center><h1>401 Authorization Required</h1></center>\r\n</body>\r\n</html>\r\n")
+
+
+def _cognito_data_jwt(claims, cfg, lb_arn):
+    """x-amzn-oidc-data as authenticate-cognito sends it (captured): the user info claims plus exp and iss."""
+    exp = int(time.time()) + _COGNITO_DATA_TTL
+    header = {"typ": "JWT", "kid": _oidc_signing_material()[1], "alg": "ES256", "iss": cfg.get("Issuer", ""),
+              "client": cfg.get("ClientId", ""), "signer": lb_arn, "exp": exp}
+    return _signed_data_jwt(header, {**claims, "exp": exp, "iss": cfg.get("Issuer", "")})
+
+
 def _oidc_data_jwt(claims, cfg, lb_arn, exp):
     """Build x-amzn-oidc-data the way AWS documents it: the user claims as an
     ES256 JWT whose header carries ``kid``, ``signer`` (the load balancer ARN),
     ``iss``, ``client`` and ``exp``. The payload is the claims from the user
     info endpoint — never the provider's ID token, which AWS does not pass to
     the backend."""
-    key, kid = _oidc_signing_material()
     header = {
         "typ": "JWT",
         "alg": "ES256",
-        "kid": kid,
+        "kid": _oidc_signing_material()[1],
         "signer": lb_arn,
         "iss": cfg.get("Issuer", ""),
         "client": cfg.get("ClientId", ""),
         "exp": exp,
     }
+    return _signed_data_jwt(header, claims)
+
+
+def _signed_data_jwt(header, claims):
+    key, _ = _oidc_signing_material()
     signing_input = (
         _oidc_b64url(json.dumps(header, separators=(",", ":")).encode())
         + "."
@@ -1962,8 +2201,46 @@ def _oidc_claims(id_token):
         return {}
 
 
+# The session cookie lives 7 days whatever the session timeout, which the session itself carries (AWS docs).
+OIDC_COOKIE_MAX_AGE = 604800
+# Internal key: cookies a refreshed session needs, added to the response by _execute_actions.
+_OIDC_REFRESHED_COOKIES = "__ministack_oidc_cookies"
+
+
+def _oidc_access_exp(tokens):
+    """When the access token expires (epoch seconds): ``expires_in``, else a JWT access token's ``exp``; 0 if unknown."""
+    try:
+        return int(time.time()) + int(tokens["expires_in"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        return int(_oidc_claims(tokens.get("access_token", "")).get("exp", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _oidc_session_from_tokens(cfg, tokens, session_exp, refresh_token=""):
+    """The session for a token response: claims from the user info endpoint, the refresh token AWS keeps."""
+    userinfo = cfg.get("UserInfoEndpoint", "")
+    claims = None
+    if userinfo:
+        claims = await run_reentrant(
+            lambda: _oidc_get_userinfo(userinfo, tokens.get("access_token", "")),
+            thread_name="ministack-alb-oidc-userinfo",
+        )
+    if not claims:
+        claims = _oidc_claims(tokens.get("id_token", ""))
+    return {
+        "claims": claims,
+        "access_token": tokens.get("access_token", ""),
+        "refresh_token": tokens.get("refresh_token") or refresh_token,
+        "access_exp": _oidc_access_exp(tokens),
+        "exp": session_exp,
+    }
+
+
 async def _authenticate_oidc(action, method, path, headers, body, query_params, listener_port,
-                             lb_arn=""):
+                             lb_arn="", cognito=False):
     """Run one authenticate-oidc action.
 
     Returns None when the caller is authenticated and the request should carry
@@ -2016,41 +2293,52 @@ async def _authenticate_oidc(action, method, path, headers, body, query_params, 
         # AWS; the ID token only serves as a fallback when the IdP has no
         # usable user info response. AWS never passes the ID token itself to
         # the backend, and neither does this.
-        userinfo = cfg.get("UserInfoEndpoint", "")
-        claims = None
-        if userinfo:
-            claims = await run_reentrant(
-                lambda: _oidc_get_userinfo(userinfo, tokens.get("access_token", "")),
-                thread_name="ministack-alb-oidc-userinfo",
-            )
-        if not claims:
-            claims = _oidc_claims(tokens.get("id_token", ""))
-        session = {
-            "claims": claims,
-            "access_token": tokens.get("access_token", ""),
-            "exp": int(time.time()) + session_timeout,
-        }
+        session = await _oidc_session_from_tokens(cfg, tokens, int(time.time()) + session_timeout)
         return (302, {
             "Location": pending["url"],
-            "Set-Cookie": _oidc_session_cookies(cookie_name, session, session_timeout, secure),
+            "Set-Cookie": _oidc_session_cookies(cookie_name, session, OIDC_COOKIE_MAX_AGE, secure),
             "Content-Type": "text/plain",
         }, b"")
 
     # --- an established session -------------------------------------------
     session = _oidc_read_session(jar, cookie_name)
-    if session and int(session.get("exp", 0)) > time.time():
+    live = bool(session) and int(session.get("exp", 0)) > time.time()
+    if live and session.get("access_exp") and int(session["access_exp"]) <= time.time():
+        # AWS refreshes the claims with the IdP's refresh token each time the access token expires, until the
+        # session times out or the refresh fails; without one, or on failure, the user signs in again.
+        live = False
+        if session.get("refresh_token"):
+            status, tokens = await run_reentrant(
+                lambda: _oidc_post_form(cfg.get("TokenEndpoint", ""), {
+                    "grant_type": "refresh_token",
+                    "refresh_token": session["refresh_token"],
+                    "client_id": cfg.get("ClientId", ""),
+                    "client_secret": cfg.get("ClientSecret", ""),
+                }),
+                thread_name="ministack-alb-oidc-refresh",
+            )
+            if status < 400 and "access_token" in tokens:
+                session = await _oidc_session_from_tokens(cfg, tokens, int(session["exp"]), session["refresh_token"])
+                headers[_OIDC_REFRESHED_COOKIES] = (
+                    _oidc_expiry_cookies(cookie_name, len(jar))
+                    + _oidc_session_cookies(cookie_name, session, OIDC_COOKIE_MAX_AGE, secure))
+                live = True
+    if live:
         claims = session.get("claims") or {}
         headers["x-amzn-oidc-identity"] = str(claims.get("sub", ""))
         headers["x-amzn-oidc-accesstoken"] = session.get("access_token", "")
-        headers["x-amzn-oidc-data"] = _oidc_data_jwt(
-            claims, cfg, lb_arn, int(session.get("exp", 0)))
+        headers["x-amzn-oidc-data"] = (_cognito_data_jwt(claims, cfg, lb_arn) if cognito else
+                                       _oidc_data_jwt(claims, cfg, lb_arn, int(session.get("exp", 0))))
         return None
 
     # --- no usable session -------------------------------------------------
     on_unauth = (cfg.get("OnUnauthenticatedRequest") or "authenticate").lower()
     if on_unauth == "allow":
         return None
-    if on_unauth == "deny":
+    if on_unauth == "deny" and not session:
+        # deny answers 401 to a request with no authentication information; expired information is sent to the IdP.
+        if cognito:
+            return (401, {"Content-Type": "text/html"}, _ALB_401_BODY)
         return (401, {"Content-Type": "text/plain"}, b"Unauthorized")
 
     host = headers.get("host") or f"localhost:{listener_port}"
@@ -2070,13 +2358,20 @@ async def _authenticate_oidc(action, method, path, headers, body, query_params, 
         "redirect_uri": redirect_uri,
         "created": time.time(),
     }
-    location = cfg.get("AuthorizationEndpoint", "") + "?" + urlencode({
+    params = {
         "client_id": cfg.get("ClientId", ""),
         "response_type": "code",
         "scope": cfg.get("Scope") or "openid",
         "redirect_uri": redirect_uri,
         "state": state,
-    })
+    }
+    if cognito:
+        # Captured order: client_id, redirect_uri, response_type, scope, state, then the extra params.
+        params = {k: params[k] for k in ("client_id", "redirect_uri", "response_type", "scope", "state")}
+        params.update({k: v for k, v in (cfg.get("AuthenticationRequestExtraParams") or {}).items() if k not in params})
+    else:
+        params = {**(cfg.get("AuthenticationRequestExtraParams") or {}), **params}
+    location = cfg.get("AuthorizationEndpoint", "") + "?" + urlencode(params)
     expired = _oidc_expiry_cookies(cookie_name, len(jar)) if session else []
     out_headers = {"Location": location, "Content-Type": "text/plain"}
     if expired:
@@ -2109,20 +2404,30 @@ async def _execute_actions(actions, method, path, headers, body, query_params, l
 
     for action in ordered:
         atype = (action.get("Type") or "").lower()
-        if atype == "authenticate-oidc":
-            response = await _authenticate_oidc(action, method, path, forwarded,
+        if atype in ("authenticate-oidc", "authenticate-cognito"):
+            cognito = atype == "authenticate-cognito"
+            oidc_action = _cognito_as_oidc(action) if cognito else action
+            if oidc_action is None:
+                return (561, {"Content-Type": "text/plain"},
+                        b"Authentication failed: the user pool or app client no longer exists")
+            response = await _authenticate_oidc(oidc_action, method, path, forwarded,
                                                 body, query_params, listener_port,
-                                                lb_arn=lb_arn)
+                                                lb_arn=lb_arn, cognito=cognito)
             if response is not None:
                 return response
+            refreshed = forwarded.pop(_OIDC_REFRESHED_COOKIES, None)
+            if refreshed:
+                status, out_headers, out_body = await _execute_actions(
+                    [a for a in ordered if int(a.get("Order", 1) or 1) > int(action.get("Order", 1) or 1)],
+                    method, path, forwarded, body, query_params, listener_port, lb_arn=lb_arn,
+                    target_host=target_host, raw_query_string=raw_query_string, raw_path=raw_path)
+                out_headers = dict(out_headers or {})
+                existing = out_headers.get("Set-Cookie")
+                out_headers["Set-Cookie"] = ([existing] if isinstance(existing, str) else list(existing or [])) + refreshed
+                return status, out_headers, out_body
             continue
-        if atype == "authenticate-cognito":
-            # Cognito authentication is the same protocol with the endpoints
-            # derived from a user pool rather than given explicitly. Not
-            # implemented; failing loudly beats forwarding an unauthenticated
-            # request to a target that assumes the load balancer checked.
-            return (501, {"Content-Type": "application/json"},
-                    json.dumps({"message": "authenticate-cognito is not implemented"}).encode())
+        if atype == "forward":
+            action = {**action, "TargetGroupArn": _forward_target_group(action)}
         tg = _tgs.get(action.get("TargetGroupArn", "")) if atype == "forward" else None
         if target_host and tg and tg.get("TargetType", "instance") in ("instance", "ip"):
             # Authentication used the client's Host; an instance or IP target gets the load balancer's.
@@ -2162,7 +2467,7 @@ async def _execute_action(action, method, path, headers, body, query_params, raw
         return code, {"Location": location, "Content-Type": "text/plain"}, b""
 
     if atype == "forward":
-        tg_arn = action.get("TargetGroupArn", "")
+        tg_arn = _forward_target_group(action)
         return await _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_query_string, raw_path)
 
     return (502, {"Content-Type": "application/json"},
@@ -2183,6 +2488,9 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
     target_type = tg.get("TargetType", "instance")
 
     if target_type == "lambda":
+        chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        if body and (len(body) >= LAMBDA_TARGET_MAX_BODY_BYTES if chunked else len(body) > LAMBDA_TARGET_MAX_BODY_BYTES):
+            return _entity_too_large(headers)
         func_id = registered[0]["Id"]
         return await _invoke_lambda_target(func_id, tg_arn, method, path,
                                            headers, body, query_params, raw_query_string)
@@ -2308,7 +2616,7 @@ async def _await_http_disconnect(receive) -> None:
 
 
 async def _proxy_http_target(target, tg, method, path, headers, body, query_params, raw_query_string=None):
-    """Forward a data-plane request to an instance/ip target over HTTP.
+    """Forward a data-plane request to an instance/ip target over HTTP, or TLS for an HTTPS target group.
 
     The target Id is used as the host to connect to — an IP address for
     ip target groups, or any resolvable hostname for instance target
@@ -2338,7 +2646,16 @@ async def _proxy_http_target(target, tg, method, path, headers, body, query_para
     # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-troubleshooting.html#http-504-issues
     from ministack.core.responses import StreamingResponse
 
-    conn = http.client.HTTPConnection(host, port, timeout=TARGET_CONNECT_TIMEOUT)
+    if str(tg.get("Protocol") or "").upper() == "HTTPS":
+        # "The load balancer does not validate these certificates": self-signed or expired ones serve.
+        import ssl
+
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection(host, port, timeout=TARGET_CONNECT_TIMEOUT, context=context)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=TARGET_CONNECT_TIMEOUT)
 
     def _open():
         try:
@@ -2516,14 +2833,11 @@ def _with_alb_server(response, listener_arn=None):
 
 
 def _lb_scope(lb):
-    """Pins the load balancer's own account and region. A data-plane request may have found it
-    in another tenant; its listeners, rules and target groups live in its own."""
     owner = parse_arn(lb["LoadBalancerArn"])
     return request_scope(owner.account_id, owner.region)
 
 
 def listeners_of(lb):
-    """The load balancer's listeners, read in its own account and region."""
     with _lb_scope(lb):
         return [l for l in _listeners.values() if l["LoadBalancerArn"] == lb["LoadBalancerArn"]]
 

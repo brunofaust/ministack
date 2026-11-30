@@ -17,6 +17,7 @@ import logging
 import os
 import time
 
+from ministack.core import x509_utils
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.responses import (
     AccountRegionScopedDict,
@@ -259,13 +260,13 @@ def _validation_options(domain, method):
 
 
 def _cert_shape(cert):
-    return {
+    shape = {
         "CertificateArn": cert["CertificateArn"],
         "DomainName": cert["DomainName"],
         "SubjectAlternativeNames": cert.get("SubjectAlternativeNames", [cert["DomainName"]]),
         "Status": cert["Status"],
         "Type": cert.get("Type", "AMAZON_ISSUED"),
-        "KeyAlgorithm": "RSA_2048",
+        "KeyAlgorithm": cert.get("KeyAlgorithm", "RSA_2048"),
         "SignatureAlgorithm": "SHA256WITHRSA",
         "InUseBy": cert.get("InUseBy", []) + _signing_profiles_using(cert["CertificateArn"]),
         "CreatedAt": _epoch(cert["CreatedAt"]),
@@ -274,8 +275,12 @@ def _cert_shape(cert):
         "NotAfter": _epoch(cert.get("NotAfter", _future_iso(365 * 24 * 3600))),
         "DomainValidationOptions": cert.get("DomainValidationOptions", []),
         "Options": cert.get("Options", {}),
-        "Tags": cert.get("Tags", []),
     }
+    if cert.get("CertificateAuthorityArn"):
+        shape["CertificateAuthorityArn"] = cert["CertificateAuthorityArn"]
+    if cert.get("ManagedBy"):
+        shape["ManagedBy"] = cert["ManagedBy"]
+    return shape
 
 
 async def handle_request(method, path, headers, body, query_params):
@@ -330,6 +335,7 @@ def _request_certificate(data):
     sans = data.get("SubjectAlternativeNames", [domain])
     if domain not in sans:
         sans = [domain] + sans
+    ca_arn = data.get("CertificateAuthorityArn")
     arn = _cert_arn()
     now = now_iso()
     _certificates[arn] = {
@@ -337,12 +343,12 @@ def _request_certificate(data):
         "DomainName": domain,
         "SubjectAlternativeNames": sans,
         "Status": "ISSUED",
-        "Type": "AMAZON_ISSUED",
+        "Type": "PRIVATE" if ca_arn else "AMAZON_ISSUED",
         "CreatedAt": now,
         "IssuedAt": now,
         "NotBefore": now,
         "NotAfter": _future_iso(365 * 24 * 3600),
-        "DomainValidationOptions": [_validation_options(d, method) for d in sans],
+        "DomainValidationOptions": [] if ca_arn else [_validation_options(d, method) for d in sans],
         "ValidationMethod": method,
         "Tags": data.get("Tags", []),
         "Options": {
@@ -350,6 +356,9 @@ def _request_certificate(data):
                 options.get("CertificateTransparencyLoggingPreference") or "ENABLED",
             "Export": options.get("Export") or "DISABLED",
         },
+        "KeyAlgorithm": data.get("KeyAlgorithm", "RSA_2048"),
+        "CertificateAuthorityArn": ca_arn,
+        "ManagedBy": data.get("ManagedBy"),
         "_pem_body": _synthetic_pem(domain),
         "_pem_chain": "",
         "_private_key": "",
@@ -366,6 +375,19 @@ def _describe_certificate(data):
     return json_response({"Certificate": _cert_shape(cert)})
 
 
+def _page(items, limit, token):
+    try:
+        start = max(int(token), 0) if token else 0
+    except (TypeError, ValueError):
+        start = 0
+    try:
+        limit = int(limit) if limit else 0
+    except (TypeError, ValueError):
+        limit = 0
+    end = start + limit if limit > 0 else len(items)
+    return items[start:end], (str(end) if end < len(items) else None)
+
+
 def _list_certificates(data):
     statuses = data.get("CertificateStatuses", [])
     summaries = []
@@ -379,13 +401,11 @@ def _list_certificates(data):
             "DomainName": cert["DomainName"],
             "Status": cert["Status"],
         })
-    # Real AWS omits NextToken when there's no next page. boto3 strips
-    # null fields client-side so it tolerates `"NextToken": null`, but
-    # other SDKs (Java, Go, raw HTTP) and pagination loops checking
-    # `if "NextToken" in response` see the literal null and loop
-    # forever. ACM emulator currently emits a single page, so always
-    # omit the key.
-    return json_response({"CertificateSummaryList": summaries})
+    page, nxt = _page(summaries, data.get("MaxItems"), data.get("NextToken"))
+    resp = {"CertificateSummaryList": page}
+    if nxt:
+        resp["NextToken"] = nxt
+    return json_response(resp)
 
 
 def _signing_profiles_using(arn):
@@ -444,6 +464,26 @@ def _get_certificate(data):
     })
 
 
+def _imported_certificate_facts(cert_pem):
+    """``(DomainName, SubjectAlternativeNames, NotBefore, NotAfter)`` read from an imported
+    certificate the way ACM reports them, or None when the body cannot be read.
+
+    Observed on AWS: DomainName is the subject CN, and SubjectAlternativeNames is the CN
+    followed by the certificate's DNS SANs, without repeating the CN. A certificate with
+    no CN is left to the synthetic fallback.
+    """
+    if not x509_utils.HAS_CRYPTO or not cert_pem:
+        return None
+    try:
+        cn, dns_names, not_before, not_after = x509_utils.certificate_names_and_validity(cert_pem)
+    except ValueError:
+        return None
+    if not cn:
+        return None
+    iso = "%Y-%m-%dT%H:%M:%SZ"
+    return cn, list(dict.fromkeys([cn, *dns_names])), not_before.strftime(iso), not_after.strftime(iso)
+
+
 def _import_certificate(data):
     if not data.get("PrivateKey"):
         constraint = ("Member must not be null" if data.get("PrivateKey") is None
@@ -458,24 +498,30 @@ def _import_certificate(data):
     cert_body = _decode_pem_field(data.get("Certificate"))
     cert_chain = _decode_pem_field(data.get("CertificateChain"))
     private_key = _decode_pem_field(data.get("PrivateKey"))
-    # Synthetic DomainName: real AWS parses CN/SAN from the cert; we
-    # don't ship X.509 parsing, so we emit a clearly-synthetic value
-    # that doesn't claim coverage of any specific domain. Re-import
-    # preserves the existing DomainName so downstream resources stay
-    # stable.
     existing = _certificates.get(arn) or {}
-    domain = existing.get("DomainName") or f"imported-cert-{arn.rsplit('/', 1)[-1][:8]}.invalid"
+    facts = _imported_certificate_facts(cert_body)
+    if facts:
+        domain, names, not_before, not_after = facts
+        validation_options = [{"DomainName": n} for n in names]
+    else:
+        # A body that does not parse as a certificate (or no `cryptography`): a
+        # synthetic name that claims no domain. Re-import keeps it so downstream
+        # resources stay stable.
+        domain = existing.get("DomainName") or f"imported-cert-{arn.rsplit('/', 1)[-1][:8]}.invalid"
+        names = existing.get("SubjectAlternativeNames", [domain])
+        not_before, not_after = now, _future_iso(365 * 24 * 3600)
+        validation_options = existing.get("DomainValidationOptions", [])
     _certificates[arn] = {
         "CertificateArn": arn,
         "DomainName": domain,
-        "SubjectAlternativeNames": existing.get("SubjectAlternativeNames", [domain]),
+        "SubjectAlternativeNames": names,
         "Status": "ISSUED",
         "Type": "IMPORTED",
         "CreatedAt": existing.get("CreatedAt", now),
         "IssuedAt": now,
-        "NotBefore": now,
-        "NotAfter": _future_iso(365 * 24 * 3600),
-        "DomainValidationOptions": [],
+        "NotBefore": not_before,
+        "NotAfter": not_after,
+        "DomainValidationOptions": validation_options,
         "Tags": data.get("Tags", existing.get("Tags", [])),
         "Options": {"CertificateTransparencyLoggingPreference": "DISABLED", "Export": "DISABLED"},
         "_pem_body": cert_body,

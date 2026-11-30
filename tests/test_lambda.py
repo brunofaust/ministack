@@ -35,7 +35,7 @@ from conftest import (
     routed_request,
 )
 
-from ministack.core.responses import AccountRegionScopedDict, request_scope
+from ministack.core.responses import AccountRegionScopedDict, AccountScopedDict, request_scope
 from ministack.services import lambda_svc as _lambda_mod
 
 _endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
@@ -1539,6 +1539,44 @@ def test_lambda_esm_no_scaling_config_omits_field(lam, sqs):
     assert "ScalingConfig" not in resp
 
     lam.delete_event_source_mapping(UUID=resp["UUID"])
+
+def test_lambda_esm_batch_size_out_of_range_rejected(lam, sqs):
+    """As captured on AWS: BatchSize outside 1 to 10000 is refused on create and update, and the mapping keeps
+    its value; an SQS mapping over 10 records needs a batching window."""
+    raw = boto3.client("lambda", endpoint_url=lam.meta.endpoint_url, region_name=lam.meta.region_name,
+                       aws_access_key_id="test", aws_secret_access_key="test",
+                       config=Config(parameter_validation=False))
+    fname = f"esm-batchsize-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+                        Code={"ZipFile": _make_zip("def handler(event, context):\n    return {}\n")})
+    q_url = sqs.create_queue(QueueName=fname)["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(QueueUrl=q_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    uuid = None
+    try:
+        for size, constraint in ((0, "greater than or equal to 1"), (-1, "greater than or equal to 1"),
+                                 (10001, "less than or equal to 10000")):
+            message = (f"1 validation error detected: Value '{size}' at 'batchSize' failed to satisfy constraint: "
+                       f"Member must have value {constraint}")
+            with pytest.raises(ClientError) as exc:
+                raw.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fname, BatchSize=size)
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "ValidationException", message)
+        with pytest.raises(ClientError) as exc:
+            lam.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fname, BatchSize=11)
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        assert exc.value.response["Error"]["Message"] == (
+            "Maximum batch window in seconds must be greater than 0 if maximum batch size is greater than 10")
+        uuid = lam.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fname, BatchSize=5)["UUID"]
+        with pytest.raises(ClientError) as exc:
+            raw.update_event_source_mapping(UUID=uuid, BatchSize=0)
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert lam.get_event_source_mapping(UUID=uuid)["BatchSize"] == 5
+    finally:
+        if uuid:
+            lam.delete_event_source_mapping(UUID=uuid)
+        lam.delete_function(FunctionName=fname)
+        sqs.delete_queue(QueueUrl=q_url)
+
 
 @pytest.mark.parametrize("bad_value", [1, 1001])
 def test_lambda_esm_scaling_config_out_of_range_rejected(lam, sqs, bad_value):
@@ -4072,8 +4110,23 @@ def test_lambda_event_invoke_config_crud(lam):
 
     lam.delete_function_event_invoke_config(FunctionName="eic-fn")
     from botocore.exceptions import ClientError
-    with pytest.raises(ClientError):
+    with pytest.raises(ClientError) as exc:
         lam.get_function_event_invoke_config(FunctionName="eic-fn")
+    arn = lam.get_function(FunctionName="eic-fn")["Configuration"]["FunctionArn"] + ":$LATEST"
+    assert exc.value.response["Error"]["Message"] == f"The function {arn} doesn't have an EventInvokeConfig"
+
+    # A setting never given is left out, Update merges, and a Put with no setting is refused (AWS capture).
+    put = lam.put_function_event_invoke_config(FunctionName="eic-fn", MaximumRetryAttempts=1)
+    assert (put["FunctionArn"], put["MaximumRetryAttempts"], put["DestinationConfig"]) == (
+        arn, 1, {"OnSuccess": {}, "OnFailure": {}})
+    assert "MaximumEventAgeInSeconds" not in lam.get_function_event_invoke_config(FunctionName="eic-fn")
+    updated = lam.update_function_event_invoke_config(FunctionName="eic-fn", MaximumEventAgeInSeconds=120)
+    assert (updated["MaximumRetryAttempts"], updated["MaximumEventAgeInSeconds"]) == (1, 120)
+    with pytest.raises(ClientError) as exc:
+        lam.put_function_event_invoke_config(FunctionName="eic-fn")
+    assert exc.value.response["Error"] == {
+        "Code": "InvalidParameterValueException",
+        "Message": "You must specify at least one of error handling or destination setting."}
 
     lam.delete_function(FunctionName="eic-fn")
 
@@ -4321,6 +4374,43 @@ def test_lambda_provided_runtime_env_has_function_vars(monkeypatch, tmp_path):
     assert body["memory"] == "512"
     assert body["version"] == "$LATEST"
     assert body["log_stream"]
+
+
+def test_lambda_provided_one_shot_logs_more_than_a_pipe_holds(monkeypatch, tmp_path):
+    """The one-shot executor reads the log only after the reply, so it must not fill a pipe."""
+    from ministack.services import lambda_svc as lmod
+
+    bootstrap_script = (
+        "#!/usr/bin/env python3\n"
+        "import os, urllib.request\n"
+        "api = os.environ['AWS_LAMBDA_RUNTIME_API']\n"
+        "nxt = urllib.request.urlopen(f'http://{api}/2018-06-01/runtime/invocation/next')\n"
+        "rid = nxt.headers['Lambda-Runtime-Aws-Request-Id']\n"
+        "for i in range(50000):\n"
+        "    print('upload', i, flush=True)\n"
+        "urllib.request.urlopen(urllib.request.Request(\n"
+        "    f'http://{api}/2018-06-01/runtime/invocation/{rid}/response',\n"
+        "    data=b'{\"ok\": true}', method='POST'))\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        info = zipfile.ZipInfo("bootstrap")
+        info.external_attr = 0o755 << 16
+        zf.writestr(info, bootstrap_script)
+    func = {
+        "config": {
+            "FunctionName": "provided-log",
+            "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:provided-log",
+            "Timeout": 15,
+            "Handler": "bootstrap",
+        },
+        "code_zip": buf.getvalue(),
+    }
+    monkeypatch.setattr(lmod, "_PROVIDED_CODE_CACHE", str(tmp_path / "provided"))
+    monkeypatch.setattr(lmod, "_provided_code_dirs", {})
+    result = lmod._execute_function_provided(func, {}, request_id="request-1")
+    assert result["body"] == {"ok": True}, result
+    assert "upload 49999" in result["log"]
 
 
 def test_lambda_provided_runtime_parallel_invocations(monkeypatch, tmp_path):
@@ -4722,6 +4812,47 @@ def test_lambda_warm_worker_nodejs_esm_uses_layer(lam):
         assert payload["esm"] is True
     finally:
         lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.parametrize("runtime", ["python3.12", "nodejs20.x"])
+def test_lambda_one_shot_child_process_stdout_is_log(runtime):
+    if runtime.startswith("nodejs"):
+        if not shutil.which("node"):
+            pytest.skip("needs node")
+        code = _make_zip_js(
+            "const { spawnSync } = require('child_process');\n"
+            "exports.handler = async () => {\n"
+            "  spawnSync(process.execPath, ['-e', 'console.log(\\'upload 1\\')'], { stdio: 'inherit' });\n"
+            "  return { ok: true };\n"
+            "};\n")
+    else:
+        code = _make_zip(
+            "import subprocess, sys\n"
+            "def handler(event, context):\n"
+            "    subprocess.run([sys.executable, '-c', 'print(\\'upload 1\\')'], check=True)\n"
+            "    return {'ok': True}\n")
+    config = {"FunctionName": "one-shot", "Runtime": runtime, "Handler": "index.handler",
+              "MemorySize": 128, "Timeout": 30,
+              "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:one-shot"}
+    result = _lambda_mod._execute_function_local({"config": config, "code_zip": code}, {}, "req-1")
+    assert result["body"] == {"ok": True}, result
+    assert "upload 1" in result["log"]
+
+
+def test_lambda_one_shot_crash_with_a_detached_child_is_an_exit():
+    code = _make_zip(
+        "import os, subprocess, sys\n"
+        "def handler(event, context):\n"
+        "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True)\n"
+        "    os._exit(3)\n")
+    config = {"FunctionName": "one-shot", "Runtime": "python3.12", "Handler": "index.handler",
+              "MemorySize": 128, "Timeout": 15,
+              "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:one-shot"}
+    started = time.monotonic()
+    result = _lambda_mod._execute_function_local({"config": config, "code_zip": code}, {}, "req-2")
+    assert time.monotonic() - started < 10
+    assert result["body"]["errorType"] == "Runtime.ExitError", result
+
 
 # ---------------------------------------------------------------------------
 # Terraform compatibility tests
@@ -6545,6 +6676,45 @@ def test_poll_kinesis_returns_false_when_invoke_fails(esm_poll_state, monkeypatc
     assert _lsvc._poll_kinesis() is False
 
 
+def test_ttl_delete_writes_a_service_remove_record(esm_poll_state, monkeypatch):
+    """GetRecords keys userIdentity PrincipalId/Type, the Lambda event principalId/type."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    _ddb._create_table({"TableName": "ttl-t", "BillingMode": "PAY_PER_REQUEST",
+                        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+                        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                        "StreamSpecification": {"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"}})
+    _ddb._update_ttl({"TableName": "ttl-t", "TimeToLiveSpecification": {"Enabled": True, "AttributeName": "exp"}})
+    now = time.time()
+    _ddb._put_item({"TableName": "ttl-t", "Item": {"pk": {"S": "old"}, "exp": {"N": str(int(now) - 5)}}})
+    _ddb._put_item({"TableName": "ttl-t", "Item": {"pk": {"S": "new"}, "exp": {"N": str(int(now) + 3600)}}})
+    _ddb._put_item({"TableName": "ttl-t", "Item": {"pk": {"S": "user"}}})
+    _ddb._delete_item({"TableName": "ttl-t", "Key": {"pk": {"S": "user"}}})
+    _ddb._reap_expired_items(now)
+
+    records = _ddb.stream_live_records("ttl-t")
+    ttl = [r for r in records if r.get("userIdentity")]
+    assert [(r["eventName"], r["dynamodb"]["Keys"]) for r in ttl] == [("REMOVE", {"pk": {"S": "old"}})]
+    assert ttl[0]["userIdentity"] == {"PrincipalId": "dynamodb.amazonaws.com", "Type": "Service"}
+    assert ttl[0]["dynamodb"]["OldImage"]["pk"] == {"S": "old"}
+    assert "Item" in _ddb._get_item({"TableName": "ttl-t", "Key": {"pk": {"S": "new"}}})[2].decode()
+
+    stream_arn = _ddb._tables["ttl-t"]["LatestStreamArn"]
+    _lsvc._functions["ttl-fn"] = {"config": {"FunctionName": "ttl-fn",
+                                             "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:ttl-fn"},
+                                  "versions": {}, "aliases": {}}
+    pattern = {"userIdentity": {"type": ["Service"], "principalId": ["dynamodb.amazonaws.com"]}}
+    _lsvc._esms["ttl-esm"] = {"UUID": "ttl-esm", "EventSourceArn": stream_arn, "FunctionName": "ttl-fn",
+                              "State": "Enabled", "Enabled": True, "BatchSize": 100, "StartingPosition": "TRIM_HORIZON",
+                              "FilterCriteria": {"Filters": [{"Pattern": json.dumps(pattern)}]}}
+    events = []
+    monkeypatch.setattr(_lsvc, "_execute_function", lambda _f, event: events.append(event) or {"error": False, "body": {}})
+    assert _lsvc._poll_dynamodb_streams() is True
+    [event] = events
+    assert [(r["eventName"], r["userIdentity"]) for r in event["Records"]] == [
+        ("REMOVE", {"principalId": "dynamodb.amazonaws.com", "type": "Service"})]
+    assert ttl[0]["userIdentity"] == {"PrincipalId": "dynamodb.amazonaws.com", "Type": "Service"}
+
+
 def test_poll_dynamodb_streams_returns_false_when_invoke_fails(esm_poll_state, monkeypatch):
     """A failed invoke doesn't advance the stream position, so the next pass
     would refetch the same batch — _poll_loop must not skip its idle sleep
@@ -7543,7 +7713,7 @@ def test_route_async_failure_unknown_target_logs_and_returns():
 # ──────────────────── RIE result → function_error classification ────────────
 
 def test_lambda_strict_hard_fails_when_docker_unavailable(monkeypatch):
-    """LAMBDA_STRICT=1 + no Docker → Runtime.DockerUnavailable, NO fallback to warm/local."""
+    """LAMBDA_STRICT=1 + no Docker → ServiceException (the service failed), NO fallback to warm/local."""
     monkeypatch.setattr(lsvc, "LAMBDA_STRICT", True)
     monkeypatch.setattr(lsvc, "_docker_available", False)
     func = {"config": {
@@ -7556,7 +7726,8 @@ def test_lambda_strict_hard_fails_when_docker_unavailable(monkeypatch):
     }, "code_zip": b"\x00"}
     result = lsvc._execute_function_docker(func, {"k": "v"}, request_id="request-1")
     assert result.get("error") is True
-    assert result["body"]["errorType"] == "Runtime.DockerUnavailable"
+    assert result.get("service_error") is True
+    assert result["body"]["__type"] == "ServiceException"
 
 
 def test_lambda_permissive_falls_back_to_warm_without_docker(monkeypatch):
@@ -8167,7 +8338,8 @@ def test_lambda_container_maps_host_docker_internal_to_host_gateway(monkeypatch)
     assert captured["environment"]["AWS_ENDPOINT_URL"] == (
         "http://host.docker.internal:4566"
     )
-    assert captured["extra_hosts"] == {"host.docker.internal": "host-gateway"}
+    assert captured["extra_hosts"] == {"host.docker.internal": "host-gateway",
+                                       "s3.us-east-1.host.docker.internal": "host-gateway"}
 
 
 def test_lambda_container_host_gateway_yields_to_an_explicit_add_host(monkeypatch):
@@ -8178,7 +8350,8 @@ def test_lambda_container_host_gateway_yields_to_an_explicit_add_host(monkeypatc
         docker_flags="--add-host host.docker.internal:10.5.0.1",
     )
 
-    assert captured["extra_hosts"] == {"host.docker.internal": "10.5.0.1"}
+    assert captured["extra_hosts"] == {"host.docker.internal": "10.5.0.1",
+                                       "s3.us-east-1.host.docker.internal": "10.5.0.1"}
 
 
 def test_lambda_container_without_host_docker_internal_gets_no_mapping(monkeypatch):
@@ -8261,6 +8434,7 @@ def test_lambda_docker_flags_applied_to_run_kwargs(monkeypatch):
     # The host-gateway mapping is merged in alongside an explicit --add-host.
     assert captured["extra_hosts"] == {
         "myhost": "10.0.0.1", "host.docker.internal": "host-gateway",
+        "s3.us-east-1.host.docker.internal": "host-gateway",
     }
     assert captured["tmpfs"] == {"/run": "size=100m"}
     assert captured["privileged"] is True
@@ -8625,7 +8799,10 @@ def _run_nodejs_worker(handler_js, event_payload=None, env_extra=None):
         with zipfile.ZipFile(zip_path) as zf:
             zf.extractall(code_dir)
 
-        env = {**os.environ, "AWS_ENDPOINT_URL": _endpoint}
+        from ministack.core.lambda_runtime import RESPONSE_FD_ENV
+
+        resp_r, resp_w = os.pipe()
+        env = {**os.environ, "AWS_ENDPOINT_URL": _endpoint, RESPONSE_FD_ENV: str(resp_w)}
         if env_extra:
             env.update(env_extra)
 
@@ -8634,10 +8811,13 @@ def _run_nodejs_worker(handler_js, event_payload=None, env_extra=None):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            pass_fds=(resp_w,),
             text=True,
             bufsize=1,
             env=env,
         )
+        os.close(resp_w)
+        replies = open(resp_r, encoding="utf-8")
 
         init = json.dumps({
             "code_dir": code_dir,
@@ -8651,17 +8831,18 @@ def _run_nodejs_worker(handler_js, event_payload=None, env_extra=None):
         proc.stdin.write(init + "\n")
         proc.stdin.flush()
 
-        init_resp = json.loads(proc.stdout.readline())
+        init_resp = json.loads(replies.readline())
         assert init_resp.get("status") == "ready", (
             f"Worker init failed: {init_resp}; stderr: {proc.stderr.read(2048)}"
         )
 
-        event = json.dumps({**(event_payload or {}), "_request_id": "test-req-1"})
+        event = json.dumps({"event": event_payload or {}, "ctx": {"request_id": "test-req-1"}})
         proc.stdin.write(event + "\n")
         proc.stdin.flush()
 
-        invoke_resp = json.loads(proc.stdout.readline())
+        invoke_resp = json.loads(replies.readline())
         proc.terminate()
+        replies.close()
         return invoke_resp
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -8758,7 +8939,7 @@ def test_nodejs_worker_aws_sdk_v3_stub_resolves():
     stub backed by Ministack's own service implementations.
     """
     handler_js = """\
-const { Lambda, LambdaClient, InvokeCommand, waitUntilFunctionActiveV2 } = require("@aws-sdk/client-lambda");
+const { Lambda, LambdaClient, InvokeCommand, ListTagsCommand, waitUntilFunctionActiveV2 } = require("@aws-sdk/client-lambda");
 const { OpenSearch, OpenSearchClient, UpdateDomainConfigCommand } = require("@aws-sdk/client-opensearch");
 const { SFN, SFNClient } = require("@aws-sdk/client-sfn");
 const { SSM, SSMClient, PutParameterCommand, GetParameterCommand } = require("@aws-sdk/client-ssm");
@@ -8766,6 +8947,8 @@ exports.handler = async (_event, _ctx) => ({
   hasLambda: typeof Lambda === "function",
   hasLambdaClient: typeof LambdaClient === "function",
   hasInvokeCommand: typeof InvokeCommand === "function",
+  hasListTagsCommand: typeof ListTagsCommand === "function",
+  hasLambdaSend: typeof new Lambda().send === "function",
   hasWaiter: typeof waitUntilFunctionActiveV2 === "function",
   hasOpenSearch: typeof OpenSearch === "function",
   hasOpenSearchClient: typeof OpenSearchClient === "function",
@@ -8784,6 +8967,8 @@ exports.handler = async (_event, _ctx) => ({
     assert r["hasLambda"] is True
     assert r["hasLambdaClient"] is True
     assert r["hasInvokeCommand"] is True
+    assert r["hasListTagsCommand"] is True
+    assert r["hasLambdaSend"] is True
     assert r["hasWaiter"] is True
     assert r["hasOpenSearch"] is True
     assert r["hasOpenSearchClient"] is True
@@ -8794,6 +8979,39 @@ exports.handler = async (_event, _ctx) => ({
     assert r["hasSSMClient"] is True
     assert r["hasPutParameterCommand"] is True
     assert r["hasGetParameterCommand"] is True
+
+
+def test_nodejs_worker_lambda_send_list_tags_command(lam):
+    """Lambda.send(new ListTagsCommand(...)) round-trips real tags.
+
+    This is the call shape Amplify's AmplifyTableManager custom resource uses
+    (new Lambda(), then .send(new ListTagsCommand({ Resource: arn }))), which
+    needs both the ListTagsCommand class and Lambda.send to exist.
+    """
+    name = f"lambda-list-tags-send-{_uuid_mod.uuid4().hex[:8]}"
+    created = lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _region_marker_code("one")},
+    )
+    arn = created["FunctionArn"]
+    try:
+        lam.tag_resource(Resource=arn, Tags={"env": "test", "team": "backend"})
+
+        handler_js = """\
+const { Lambda, ListTagsCommand } = require("@aws-sdk/client-lambda");
+exports.handler = async (event) => {
+  const client = new Lambda();
+  const command = new ListTagsCommand({ Resource: event.arn });
+  const resp = await client.send(command);
+  return { tags: resp.Tags };
+};
+"""
+        result = _run_nodejs_worker(handler_js, event_payload={"arn": arn})
+        assert result.get("status") == "ok", f"Invocation failed: {result}"
+        assert result["result"]["tags"]["env"] == "test"
+        assert result["result"]["tags"]["team"] == "backend"
+    finally:
+        lam.delete_function(FunctionName=name)
 
 
 def test_nodejs_worker_opensearch_sdk_v3_stub_uses_rest_json():
@@ -9292,6 +9510,14 @@ def test_lambda_ruby_4_0_runtime_maps_to_official_image():
     assert _RUNTIME_IMAGE_MAP.get("ruby4.0") == "public.ecr.aws/lambda/ruby:4.0"
 
 
+def test_lambda_nodejs_26_runtime_maps_to_official_image():
+    """nodejs26.x is in botocore's Runtime enum, runs on AWS (capture 2026-11-18) and has public.ecr.aws/lambda/nodejs:26."""
+    from ministack.services.lambda_svc import _RUNTIME_IMAGE_MAP
+
+    assert _RUNTIME_IMAGE_MAP.get("nodejs26.x") == "public.ecr.aws/lambda/nodejs:26"
+
+
+
 # ---------------------------------------------------------------------------
 # Lambda Durable Functions (Durable Execution).
 # Shapes verified against:
@@ -9390,15 +9616,15 @@ def test_lambda_durable_function_config_round_trip(lam):
         "Role": _LAMBDA_ROLE,
         "Handler": "index.handler",
         "Code": {"ZipFile": zip_b64},
-        "DurableConfig": {"Enabled": True},
+        "DurableConfig": {"ExecutionTimeout": 900},
     })
     try:
         assert code in (200, 201), body
-        assert body.get("DurableConfig") == {"Enabled": True}
+        assert body.get("DurableConfig") == {"ExecutionTimeout": 900}
         # Boto3 strips unknown fields, so verify the round-trip via raw HTTP.
         code, gf = _raw_durable("GET", f"/2015-03-31/functions/{fname}")
         assert code == 200
-        assert gf["Configuration"].get("DurableConfig") == {"Enabled": True}
+        assert gf["Configuration"].get("DurableConfig") == {"ExecutionTimeout": 900}
     finally:
         try:
             lam.delete_function(FunctionName=fname)
@@ -10914,14 +11140,14 @@ def test_lambda_durable_create_function_durable_config_round_trip_with_update(la
     code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
         "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
         "Handler": "index.handler", "Code": {"ZipFile": zip_b64},
-        "DurableConfig": {"Enabled": True},
+        "DurableConfig": {"ExecutionTimeout": 900},
     })
     assert code == 201
     try:
         # Touch unrelated config.
         lam.update_function_configuration(FunctionName=fname, Timeout=60, MemorySize=256)
         code, body = _raw_durable("GET", f"/2015-03-31/functions/{fname}")
-        assert body["Configuration"].get("DurableConfig") == {"Enabled": True}, \
+        assert body["Configuration"].get("DurableConfig") == {"ExecutionTimeout": 900}, \
             f"DurableConfig lost after Update: {body['Configuration'].get('DurableConfig')}"
     finally:
         try:
@@ -14254,7 +14480,7 @@ def test_bootstrap_that_exits_immediately_fails_fast(worker_factory):
     worker = worker_factory(INSTANT_EXIT_BOOTSTRAP)
 
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match="exited during init with code 3"):
+    with pytest.raises(RuntimeError, match="^Runtime exited with error: exit status 3$"):
         worker.invoke({}, "req-1")
     elapsed = time.monotonic() - started
 
@@ -14292,6 +14518,7 @@ def test_a_missing_bootstrap_is_runtime_invalid_entrypoint(worker_factory):
     with pytest.raises(lambda_runtime.ProvidedRuntimeError) as excinfo:
         worker.invoke({}, "req-1")
     assert excinfo.value.error_type == "Runtime.InvalidEntrypoint"
+    assert str(excinfo.value) == "Couldn't find valid bootstrap(s): [/var/task/bootstrap /opt/bootstrap]"
 
 
 # ---------------------------------------------------------------------------
@@ -14740,7 +14967,9 @@ def test_provided_failure_is_scoped_and_not_retried(monkeypatch, isolated_pool):
     monkeypatch.setattr(lambda_svc, "_execute_function_provided", fallback)
     result = lambda_svc._execute_function_provided_warm({"config": config, "code_zip": b"zip"}, {}, request_id="request-1")
     assert result["error"] is True
-    assert result["body"]["errorMessage"] == "bootstrap crashed"
+    assert result["service_error"] is True
+    assert result["body"] == {"__type": "ServiceException",
+                              "message": "MiniStack could not run the function's bootstrap: bootstrap crashed"}
     assert fail.call_count == 1
     fallback.assert_not_called()
     remaining = [w for entries in lambda_runtime._workers.values() for w in entries]
@@ -14790,7 +15019,7 @@ def test_provided_dispatch_preserves_other_executors(monkeypatch, mode, target):
         result = lambda_svc._execute_function_dispatch(func, config, {}, "request-1", time.time())
     finally:
         lambda_svc._durable_ctx.reset(token)
-    assert result == {"body": target}
+    assert result["body"] == target
     for name, executor in executors.items():
         assert executor.call_count == (1 if name == target else 0)
     if mode == "local":
@@ -14823,7 +15052,7 @@ def test_python_and_nodejs_dispatch_to_the_warm_pool_durable_or_not(
         result = lambda_svc._execute_function_dispatch(func, config, {}, "request-1", time.time())
     finally:
         lambda_svc._durable_ctx.reset(token)
-    assert result == {"body": "_execute_function_warm"}
+    assert result["body"] == "_execute_function_warm"
     for name, executor in executors.items():
         assert executor.call_count == (1 if name == "_execute_function_warm" else 0)
 
@@ -15497,15 +15726,15 @@ def test_invoke_preserves_log_provenance_and_tail(monkeypatch, log_state, log_so
     assert status == 200
     assert ("X-Amz-Function-Error" in headers) == error
     tail = base64.b64decode(headers["X-Amz-Log-Result"]).decode().splitlines()
-    assert tail == raw.splitlines()
     messages = _messages(func)
-    # User-written platform-looking lines remain user logs without RIE metadata.
-    assert (messages if log_source == "rie" else messages[1:-2]) == tail
+    # The Tail carries the lines CloudWatch gets; user-written platform-looking lines remain user logs.
+    assert tail == messages
+    assert (messages if log_source == "rie" else messages[1:-2]) == raw.splitlines()
     if log_source == "rie":
         _assert_platform_lines(messages, "same-id")
     else:
         _assert_platform_lines([messages[0], *messages[-2:]], "same-id")
-        assert len(messages) == len(tail) + 3
+        assert len(messages) == len(raw.splitlines()) + 3
     forwarded = cwl._fanout_to_subscription_filters.call_args.args[2]
     assert [e["message"] for e in forwarded] == messages
 
@@ -15814,8 +16043,11 @@ exports.handler = async () => {
     assert status == 200
     assert "X-Amz-Function-Error" not in headers
     assert json.loads(payload) == {"ok": True}
-    expected_logs = ["invoke-console-message", "invoke-stderr-message"]
-    assert base64.b64decode(headers["X-Amz-Log-Result"]).decode().splitlines() == expected_logs
+    tail = base64.b64decode(headers["X-Amz-Log-Result"]).decode().splitlines()
+    # The handler output sits between START, and END and REPORT, as on AWS.
+    assert tail[1:-2] == ["invoke-console-message", "invoke-stderr-message"]
+    assert tail[0].startswith("START RequestId: ") and tail[-2].startswith("END RequestId: ")
+    assert tail[-1].startswith("REPORT RequestId: ")
 
 
 def _regional(service, region):
@@ -16476,3 +16708,177 @@ def test_lambda_log_events_carry_an_event_id(lam, logs):
         assert len(set(ids)) == len(ids)
     finally:
         lam.delete_function(FunctionName=name)
+
+
+@pytest.mark.auth_contract
+def test_lambda_create_function_checks_pass_role_and_the_function_arn_contract(auth_enabled):
+    """CreateFunction is checked on the new function's ARN, and the execution role as iam:PassRole with
+    iam:PassedToService lambda.amazonaws.com (AWS captures, #2695, #2698)."""
+    if not auth_enabled:
+        pytest.skip("needs AUTH=true")
+    import uuid as _uuid
+    import zipfile as _zipfile
+
+    import boto3
+    from botocore.exceptions import ClientError
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def client(svc, key="test", secret="test"):
+        return boto3.client(svc, endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=key,
+                            aws_secret_access_key=secret)
+
+    iam, suffix = client("iam"), _uuid.uuid4().hex[:8]
+    role_arn = iam.create_role(RoleName=f"pr-fn-{suffix}", AssumeRolePolicyDocument=json.dumps({
+        "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"},
+                                                "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+    buf = io.BytesIO()
+    with _zipfile.ZipFile(buf, "w") as z:
+        z.writestr("index.py", "def handler(e, c):\n    return 'ok'\n")
+    code = {"ZipFile": buf.getvalue()}
+    base = {"Effect": "Allow", "Action": ["lambda:CreateFunction", "lambda:GetFunction"], "Resource": "*"}
+
+    def caller(tag, statements):
+        name = f"pr-{tag}-{suffix}"
+        iam.create_user(UserName=name)
+        iam.put_user_policy(UserName=name, PolicyName="p", PolicyDocument=json.dumps(
+            {"Version": "2012-10-17", "Statement": statements}))
+        key = iam.create_access_key(UserName=name)["AccessKey"]
+        return client("lambda", key["AccessKeyId"], key["SecretAccessKey"]), f"arn:aws:iam::000000000000:user/{name}"
+
+    def create(lam, name):
+        return lam.create_function(FunctionName=name, Runtime="python3.12", Role=role_arn, Handler="index.handler",
+                                   Code=code)
+
+    def refused(lam, name, action, resource, reason):
+        with pytest.raises(ClientError) as exc:
+            create(lam, name)
+        error = exc.value.response
+        assert (error["ResponseMetadata"]["HTTPStatusCode"], error["Error"]["Code"]) == (403, "AccessDeniedException")
+        assert error["Error"]["Message"].endswith(f"is not authorized to perform: {action} on resource: {resource} "
+                                                  f"{reason}")
+
+    no_pass, _ = caller("none", [base])
+    refused(no_pass, f"pr-f0-{suffix}", "iam:PassRole", role_arn,
+            "because no identity-based policy allows the iam:PassRole action")
+    denied, _ = caller("deny", [base, {"Effect": "Allow", "Action": "iam:PassRole", "Resource": role_arn},
+                                {"Effect": "Deny", "Action": "iam:PassRole", "Resource": "*"}])
+    refused(denied, f"pr-f1-{suffix}", "iam:PassRole", role_arn, "with an explicit deny in an identity-based policy")
+    to_lambda, _ = caller("lam", [base, {"Effect": "Allow", "Action": "iam:PassRole", "Resource": role_arn,
+                                         "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}}])
+    create(to_lambda, f"pr-f2-{suffix}")
+    to_ec2, _ = caller("ec2", [base, {"Effect": "Allow", "Action": "iam:PassRole", "Resource": role_arn,
+                                      "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}}])
+    refused(to_ec2, f"pr-f3-{suffix}", "iam:PassRole", role_arn,
+            "because no identity-based policy allows the iam:PassRole action")
+    own = f"pr-own-{suffix}"
+    scoped, _ = caller("own", [
+        {"Effect": "Allow", "Action": ["lambda:CreateFunction", "lambda:GetFunction"],
+         "Resource": f"arn:aws:lambda:us-east-1:000000000000:function:{own}"},
+        {"Effect": "Allow", "Action": "iam:PassRole", "Resource": role_arn}])
+    create(scoped, own)
+    scoped.get_function(FunctionName=own)
+    other = f"pr-other-{suffix}"
+    refused(scoped, other, "lambda:CreateFunction", f"arn:aws:lambda:us-east-1:000000000000:function:{other}",
+            "because no identity-based policy allows the lambda:CreateFunction action")
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("host", ["localhost", "000000000000.localhost", "data-localhost", "sync-localhost",
+                                  "abc123.appsync-api.us-east-1.localhost"])
+def test_lambda_node_worker_reaches_an_ipv4_gateway_through_prefixed_hosts(tmp_path, scheme, host):
+    """The Node worker sends localhost and the SDK v3 prefixed hosts to 127.0.0.1, also over TLS."""
+    import ssl
+    import subprocess
+
+    from ministack.core import tls
+    from ministack.core.lambda_runtime import GATEWAY_LOOPBACK_ENV, NODE_GATEWAY_LOOPBACK_BOOTSTRAP
+
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers["Host"])
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    env = {**os.environ, GATEWAY_LOOPBACK_ENV: "1"}
+    if scheme == "https":
+        cert, key = tls.resolve_tls_material()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        env["NODE_EXTRA_CA_CERTS"] = cert
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    script = tmp_path / "call.js"
+    script.write_text(NODE_GATEWAY_LOOPBACK_BOOTSTRAP + (
+        "require('%s').get('%s://%s:%d/', (res) => { res.resume(); console.log(res.statusCode); })"
+        ".on('error', (e) => console.log(e.code));\n" % (scheme, scheme, host, port)))
+    try:
+        out = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=20, env=env)
+    finally:
+        server.shutdown()
+    assert out.stdout.strip() == "200", out.stdout + out.stderr
+    assert seen == [f"{host}:{port}"]
+
+
+def test_lambda_container_gets_regional_s3_endpoint_and_bucket_hosts(monkeypatch):
+    from ministack.services import lambda_svc
+    from ministack.services import s3 as s3_svc
+
+    buckets = AccountScopedDict()
+    with request_scope("111111111111", "us-east-2"):
+        buckets["own-bucket"] = {}
+        buckets["Not_DNS"] = {}
+    with request_scope("222222222222", "eu-west-1"):
+        buckets["other.account.bucket"] = {}
+    monkeypatch.setattr(s3_svc, "_buckets", buckets)
+    run_kwargs = {"extra_hosts": {"host.docker.internal": "host-gateway"}}
+    env = {"AWS_REGION": "us-east-2"}
+    with request_scope("111111111111", "us-east-2"):
+        s3_host, names = lambda_svc._plumb_s3_regional_endpoint(run_kwargs, env, {}, "http://host.docker.internal:4566")
+    assert s3_host == "s3.us-east-2.host.docker.internal"
+    assert env["AWS_ENDPOINT_URL_S3"] == "http://s3.us-east-2.host.docker.internal:4566"
+    assert names == ["own-bucket"]
+    assert run_kwargs["extra_hosts"] == {
+        "host.docker.internal": "host-gateway", s3_host: "host-gateway", f"own-bucket.{s3_host}": "host-gateway"}
+
+    assert lambda_svc._plumb_s3_regional_endpoint(
+        {"extra_hosts": {"host.docker.internal": "host-gateway"}}, {"AWS_REGION": "us-east-2"},
+        {"AWS_ENDPOINT_URL_S3": "http://mine:1"}, "http://host.docker.internal:4566") == (None, None)
+    assert lambda_svc._plumb_s3_regional_endpoint(
+        {"extra_hosts": {}}, {"AWS_REGION": "us-east-2"}, {}, "http://10.0.0.5:4566") == (None, None)
+    assert lambda_svc._plumb_s3_regional_endpoint(
+        {}, {"AWS_REGION": "us-east-2"}, {}, "http://ministack:4566") == (None, None)
+
+
+def test_lambda_bucket_hosts_only_grow():
+    from ministack.services import lambda_svc
+
+    class _Exec:
+        def __init__(self, output=b"", exit_code=0):
+            self.output, self.exit_code = output, exit_code
+
+    class _Container:
+        id = "c1"
+
+        def __init__(self, hosts):
+            self.hosts, self.writes = hosts, 0
+
+        def exec_run(self, cmd, environment=None, user=None):
+            if cmd == ["cat", "/etc/hosts"]:
+                return _Exec(self.hosts.encode())
+            self.hosts, self.writes = environment["H"] + "\n", self.writes + 1
+            return _Exec()
+
+    h = "s3.us-east-2.host.docker.internal"
+    c = _Container(f"127.0.0.1\tlocalhost\n192.168.65.254\t{h}\nfdc4::254\t{h}\n192.168.65.254\told.{h}\n")
+    assert lambda_svc._write_s3_bucket_hosts(c, h, ["new"])
+    assert f"192.168.65.254\tnew.{h}" in c.hosts and f"fdc4::254\tnew.{h}" in c.hosts
+    assert f"192.168.65.254\told.{h}" in c.hosts and "127.0.0.1\tlocalhost" in c.hosts
+    assert lambda_svc._write_s3_bucket_hosts(c, h, ["new", "old"]) and c.writes == 1

@@ -61,12 +61,19 @@ from ministack.core.lambda_runtime import (
     INVOKE_DEPTH_BOOTSTRAP,
     INVOKE_DEPTH_ENV,
     INVOKE_DEPTH_HEADER,
+    MISSING_BOOTSTRAP_MESSAGE,
+    RESPONSE_FD_ENV,
+    LambdaServiceError,
+    RuntimeExitError,
     acquire_worker,
     ensure_spawned,
     execution_credentials,
+    host_process_env,
     invalidate_worker,
     reap_idle_workers,
     release_worker,
+    runtime_exit_message,
+    runtime_exit_reason,
 )
 from ministack.core.persistence import STATE_DIR
 from ministack.core.responses import (
@@ -82,6 +89,7 @@ from ministack.core.responses import (
     get_request_client_ip,
     json_response,
     new_uuid,
+    to_output_shape,
 )
 from ministack.core.router import extract_access_key_id
 
@@ -257,7 +265,7 @@ LAMBDA_DOCKER_FLAGS = os.environ.get("LAMBDA_DOCKER_FLAGS", "")
 # LAMBDA_STRICT=1 → AWS-fidelity mode: every invocation must run in Docker via
 # the AWS RIE image (matching fzonneveld's "docker = docker, no fallbacks"
 # rule). When set, the warm-worker / local-subprocess fallbacks are disabled
-# and missing Docker is surfaced as a clean Runtime.DockerUnavailable error
+# and missing Docker is surfaced as a ServiceException (HTTP 500)
 # instead of silently degrading to an in-process execution that diverges from
 # real AWS semantics.
 LAMBDA_STRICT = os.environ.get("LAMBDA_STRICT", "0").lower() in ("1", "true", "yes")
@@ -317,6 +325,27 @@ _cached_docker_client = None
 _is_in_container: bool | None = None
 
 
+_own_network: str | None = None
+
+
+def _lambda_network(client) -> str:
+    """The network Lambda containers join: the configured one, else (MiniStack in a container) a user-defined
+    network MiniStack's own container is on, as RDS finds its network; empty for the default bridge."""
+    global _own_network
+    if LAMBDA_DOCKER_NETWORK:
+        return LAMBDA_DOCKER_NETWORK
+    if _own_network is None:
+        _own_network = ""
+        if _running_in_container() and client is not None:
+            try:
+                me = client.containers.get(os.environ.get("HOSTNAME", ""))
+                names = list((me.attrs.get("NetworkSettings") or {}).get("Networks") or {})
+                _own_network = next((n for n in names if n not in ("bridge", "host", "none")), "")
+            except Exception:
+                _own_network = ""
+    return _own_network
+
+
 def _running_in_container() -> bool:
     """Detect if we're running inside a Docker/Podman container."""
     global _is_in_container
@@ -374,6 +403,7 @@ _RESERVED_RUNTIME_ENV_VARS = {
     "_HANDLER",
     "_LAMBDA_CODE_DIR",
     "_LAMBDA_HANDLER_MODULE",
+    "_LAMBDA_HANDLER_MODNAME",
     "_LAMBDA_HANDLER_FUNC",
     "_LAMBDA_FUNCTION_ARN",
     "_LAMBDA_LAYERS_DIRS",
@@ -859,9 +889,8 @@ import sys, os, json
 
 sys.path.insert(0, os.environ["_LAMBDA_CODE_DIR"])
 
-_REAL_STDOUT = sys.__stdout__
-# Match AWS Lambda semantics: logs go to CloudWatch (stderr here),
-# while the Invoke response payload must be clean JSON on stdout.
+_REAL_STDOUT = os.fdopen(int(os.environ.pop("__RESPONSE_FD_ENV__")), "w", encoding="utf-8")
+# Match AWS Lambda semantics: logs go to CloudWatch (stderr here).
 sys.stdout = sys.stderr
 
 for _ld in filter(None, os.environ.get("_LAMBDA_LAYERS_DIRS", "").split(os.pathsep)):
@@ -901,14 +930,47 @@ class LambdaContext:
 # that one) and before the handler module builds any client.
 _ms_install_invoke_depth()
 
-_mod = __import__(_mod_path)
-for _part in _mod_path.split(".")[1:]:
-    _mod = getattr(_mod, _part)
-_result = getattr(_mod, _fn_name)(event, LambdaContext())
-if _result is not None:
-    _REAL_STDOUT.write(json.dumps(_result))
+import traceback
+_rid = os.environ["_LAMBDA_REQUEST_ID"]
+_modname = os.environ.get("_LAMBDA_HANDLER_MODNAME") or _mod_path
+
+def _fail(doc):
+    # A handler or init error is the runtime's error document, marked so a process exit stays distinct.
+    _REAL_STDOUT.write("\\x1eMINISTACK-ERROR\\x1e" + json.dumps(doc))
     _REAL_STDOUT.flush()
-"""
+    sys.exit(0)
+
+def _doc(msg, etype, trace, rid=_rid):
+    return {"errorMessage": msg, "errorType": etype, "requestId": rid, "stackTrace": trace}
+
+try:
+    _mod = __import__(_mod_path)
+    for _part in _mod_path.split(".")[1:]:
+        _mod = getattr(_mod, _part)
+except ImportError as e:
+    _fail(_doc("Unable to import module '%s': %s" % (_modname, e), "Runtime.ImportModuleError", [], ""))
+except SyntaxError as e:
+    _fail(_doc("Syntax error in module '%s': %s" % (_modname, e), "Runtime.UserCodeSyntaxError",
+               ['  File "%s" Line %s\\n    %s' % (e.filename, e.lineno, e.text)], ""))
+except Exception as e:
+    _fail(_doc(str(e), type(e).__name__, traceback.format_list(traceback.extract_tb(e.__traceback__)[1:]), ""))
+try:
+    _fn = getattr(_mod, _fn_name)
+except AttributeError:
+    _fail(_doc("Handler '%s' missing on module '%s'" % (_fn_name, _modname), "Runtime.HandlerNotFound", [], ""))
+try:
+    _result = _fn(event, LambdaContext())
+except Exception as e:
+    traceback.print_exc()
+    _fail(_doc(str(e), type(e).__name__, traceback.format_list(traceback.extract_tb(e.__traceback__)[1:])))
+if _result is not None:
+    try:
+        _out = json.dumps(_result)
+    except Exception as e:
+        _fail(_doc("Unable to marshal response: %s" % e, "Runtime.MarshalError", []))
+    _REAL_STDOUT.write(_out)
+    _REAL_STDOUT.flush()
+""".replace("__RESPONSE_FD_ENV__", RESPONSE_FD_ENV)
 
 # Docker variant: paths fixed to /var/task (code) and /opt (layers).
 _DOCKER_WRAPPER_SCRIPT = """\
@@ -971,8 +1033,10 @@ const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
-// Reserve stdout for the Invoke payload, including during module initialization.
-const realStdoutWrite = process.stdout.write.bind(process.stdout);
+// The Invoke payload goes to its own descriptor; stdout is the function's log.
+const responseFd = Number(process.env.__RESPONSE_FD_ENV__);
+delete process.env.__RESPONSE_FD_ENV__;
+const realStdoutWrite = (text) => fs.writeFileSync(responseFd, text);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 // Direct fd writes also belong to the log channel (e.g. pino).
 const realWriteSync = fs.writeSync.bind(fs);
@@ -1002,6 +1066,32 @@ const context = {
   getRemainingTimeInMillis: () => parseFloat(process.env._LAMBDA_TIMEOUT || '3') * 1000,
 };
 
+function formatError(error) {
+  try {
+    if (error instanceof Error) {
+      return {
+        errorType: error.name?.replaceAll('\\x7F', '%7F'),
+        errorMessage: error.message?.replaceAll('\\x7F', '%7F'),
+        trace: error.stack?.replaceAll('\\x7F', '%7F').split('\\n') || [],
+      };
+    }
+    return { errorType: typeof error, errorMessage: String(error), trace: [] };
+  } catch {
+    return { errorType: 'handled', errorMessage: 'callback called with Error argument, but there was a problem while retrieving one or more of its message, name, and stack', trace: [] };
+  }
+}
+function runtimeError(name, message, stack) {
+  const e = new Error(message);
+  e.name = name;
+  e.stack = stack || String(e.stack).replace(/^Error/, name);
+  return e;
+}
+function fail(error) {
+  // A handler or init error is the runtime's error document, marked so a process exit stays distinct.
+  realStdoutWrite('\\x1eMINISTACK-ERROR\\x1e' + JSON.stringify(formatError(error)));
+  process.exit(0);
+}
+
 let input = '';
 process.stdin.on('data', d => input += d);
 process.stdin.on('end', async () => {
@@ -1009,6 +1099,7 @@ process.stdin.on('end', async () => {
   const fullPath = path.resolve(codeDir, modPath);
   let mod;
   let resolvedPath;
+  try {
   try {
     resolvedPath = require.resolve(fullPath);
     mod = require(resolvedPath);
@@ -1029,21 +1120,38 @@ process.stdin.on('end', async () => {
       throw reqErr;
     }
   }
+  } catch (e) {
+    if (e instanceof SyntaxError) fail(runtimeError('Runtime.UserCodeSyntaxError', String(e), e.stack));
+    if (e instanceof Error && e.code === 'MODULE_NOT_FOUND') fail(runtimeError('Runtime.ImportModuleError', String(e)));
+    fail(e);
+  }
   const handler = mod[fnName] || (mod.default && mod.default[fnName]) || mod.default;
   if (typeof handler !== 'function') {
-    process.stderr.write(
-      "Handler '" + fnName + "' in module '" + modPath + "' is undefined or not a function"
-    );
-    process.exit(1);
+    const full = modPath + '.' + fnName;
+    fail(runtimeError('Runtime.HandlerNotFound',
+      handler === undefined ? full + ' is undefined or not exported' : full + ' is not a function'));
   }
-  Promise.resolve(handler(event, context)).then(result => {
-    if (result !== undefined) realStdoutWrite(JSON.stringify(result));
+  let pending;
+  try {
+    pending = Promise.resolve(handler(event, context));
+  } catch (err) {
+    process.stderr.write(String((err && err.stack) || err));
+    fail(err);
+  }
+  pending.then(result => {
+    let out;
+    try {
+      out = JSON.stringify(result === undefined ? null : result);
+    } catch (_e) {
+      fail(runtimeError('Runtime.JSONStringifyError', 'Unable to stringify response body'));
+    }
+    if (result !== undefined) realStdoutWrite(out);
   }).catch(err => {
-    process.stderr.write(String(err.stack || err));
-    process.exit(1);
+    process.stderr.write(String((err && err.stack) || err));
+    fail(err);
   });
 });
-"""
+""".replace("__RESPONSE_FD_ENV__", RESPONSE_FD_ENV)
 
 
 # ---------------------------------------------------------------------------
@@ -1800,13 +1908,7 @@ def _build_config(name: str, data: dict, code_zip: bytes | None = None) -> dict:
         "RevisionId": new_uuid(),
         "EphemeralStorage": data.get("EphemeralStorage", {"Size": 512}),
         "SnapStart": _snapstart_response(data.get("SnapStart")),
-        "LoggingConfig": data.get(
-            "LoggingConfig",
-            {
-                "LogFormat": "Text",
-                "LogGroup": f"/aws/lambda/{name}",
-            },
-        ),
+        "LoggingConfig": _logging_config(name, data.get("LoggingConfig")),
         "RuntimeVersionConfig": {
             "RuntimeVersionArn": "",
         },
@@ -2258,6 +2360,8 @@ async def handle_request(method: str, path: str, headers: dict, body: bytes, que
             return _get_event_invoke_config(fname, qualifier)
         if method == "PUT":
             return _put_event_invoke_config(fname, qualifier, data)
+        if method == "POST":
+            return _put_event_invoke_config(fname, qualifier, data, update=True)
         if method == "DELETE":
             return _delete_event_invoke_config(fname, qualifier)
 
@@ -2566,7 +2670,7 @@ def _create_function(data: dict):
     _schedule_state_transition(name, _LAMBDA_STATE_TRANSITION_DELAY)
     runtime_or_image = config.get("Runtime") or ("image=" + image_uri if image_uri else "?")
     logger.info("Lambda function created: %s (%s)", name, runtime_or_image)
-    return json_response(response, 201)
+    return json_response(_fn_config_out(response), 201)
 
 
 def _get_function(name: str, qualifier: str | None = None):
@@ -2608,7 +2712,7 @@ def _get_function(name: str, qualifier: str | None = None):
         if func.get("s3_object_storage_mode") == "REFERENCE" and func.get("s3_object_ref"):
             code_info["ResolvedS3Object"] = func["s3_object_ref"]
     result: dict = {
-        "Configuration": effective_config,
+        "Configuration": _fn_config_out(effective_config),
         "Code": code_info,
         "Tags": func.get("tags", {}),
     }
@@ -2633,7 +2737,7 @@ def _get_function_config(name: str, qualifier: str | None = None):
             f"Function not found: {_func_arn(name)}",
             404,
         )
-    return json_response(effective_config)
+    return json_response(_fn_config_out(effective_config))
 
 
 def _list_function_event_invoke_configs(func_name: str, query_params: dict):
@@ -2650,8 +2754,28 @@ def _list_function_event_invoke_configs(func_name: str, query_params: dict):
     legacy = func.get("event_invoke_config")
     if legacy and "" not in configs:
         configs[""] = legacy
-    items = list(configs.values())
-    return json_response({"FunctionEventInvokeConfigs": items})
+    items, next_marker = _offset_marker_page(list(configs.values()), query_params)
+    result = {"FunctionEventInvokeConfigs": items}
+    if next_marker:
+        result["NextMarker"] = next_marker
+    return json_response(result)
+
+
+def _offset_marker_page(items: list, query_params: dict, cap: int | None = None):
+    """MaxItems / Marker over a list. Returns ``(page, next_marker)``."""
+    try:
+        start = max(int(base64.urlsafe_b64decode(_qp_first(query_params, "Marker").encode()).decode()), 0)
+    except (ValueError, UnicodeDecodeError, AttributeError):
+        start = 0
+    try:
+        limit = max(int(_qp_first(query_params, "MaxItems")), 1)
+    except (TypeError, ValueError):
+        limit = cap or len(items)
+    if cap:
+        limit = min(limit, cap)
+    end = start + limit
+    next_marker = base64.urlsafe_b64encode(str(end).encode()).decode() if end < len(items) else None
+    return items[start:end], next_marker
 
 
 def _presigned_code_url(func_name: str) -> str:
@@ -2851,7 +2975,7 @@ def _list_functions(query_params: dict):
                 break
 
     page = all_names[start : start + max_items]
-    configs = [_functions[n]["config"] for n in page]
+    configs = [_fn_config_out(_functions[n]["config"]) for n in page]
     result: dict = {"Functions": configs}
     if start + max_items < len(all_names):
         result["NextMarker"] = page[-1] if page else ""
@@ -3028,9 +3152,9 @@ def _update_code(name: str, data: dict):
         func["versions"][str(ver_num)] = ver_record
         if _stamp_snapstart_published_version(ver_config):
             _snapstart_provision_version_async(name, ver_record)
-        return json_response({**func["config"], "Version": str(ver_num)})
+        return json_response(_fn_config_out({**func["config"], "Version": str(ver_num)}))
 
-    return json_response(func["config"])
+    return json_response(_fn_config_out(func["config"]))
 
 
 @_serialized_revision_update()
@@ -3119,6 +3243,8 @@ def _update_config(name: str, data: dict):
                 config["SnapStart"] = _snapstart_response(data["SnapStart"])
             elif key == "VpcConfig":
                 config[key] = _vpc_config_with_id(data[key])
+            elif key == "LoggingConfig":
+                config[key] = _logging_config(name, data[key])
             else:
                 config[key] = data[key]
     if "Architectures" in data:
@@ -3157,7 +3283,7 @@ def _update_config(name: str, data: dict):
     _schedule_state_transition(name, _LAMBDA_STATE_TRANSITION_DELAY)
     if "Layers" in data:
         _sweep_extract_cache()
-    return json_response(config)
+    return json_response(_fn_config_out(config))
 
 
 # ---------------------------------------------------------------------------
@@ -3287,7 +3413,7 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     _emit_lambda_metrics(
         name,
         duration_ms=_duration_ms,
-        error=bool(result.get("error")),
+        error=bool(result.get("error")) and not result.get("service_error"),
         throttle=bool(result.get("throttle")),
     )
 
@@ -3342,11 +3468,10 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     log_output = result.get("log", "")
     if log_output:
         logger.info("Lambda %s output:\n%s", name, log_output)
-        log_type = headers.get("x-amz-log-type") or headers.get("X-Amz-Log-Type") or "None"
-        if log_type.lower() == "tail":
-            resp_headers["X-Amz-Log-Result"] = base64.b64encode(
-                log_output.encode("utf-8")[-4096:],
-            ).decode()
+    tail = result.get("tail_log") or log_output
+    log_type = headers.get("x-amz-log-type") or headers.get("X-Amz-Log-Type") or "None"
+    if tail and log_type.lower() == "tail":
+        resp_headers["X-Amz-Log-Result"] = base64.b64encode(tail.encode("utf-8")[-4096:]).decode()
 
     # Throttling takes a separate status path: HTTP 429 with the error body
     # shaped as a service-level exception, NOT the 200+X-Amz-Function-Error
@@ -3358,6 +3483,10 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
         if retry_after:
             throttle_headers["Retry-After"] = str(retry_after)
         return 429, throttle_headers, json.dumps(body).encode()
+
+    if result.get("service_error"):
+        return error_response_json("ServiceException", (result.get("body") or {}).get("message", ""), 500,
+                                   content_type="application/json")
 
     if result.get("error"):
         # AWS distinguishes Handled (user returned error-shaped payload) from
@@ -3394,6 +3523,7 @@ _RUNTIME_IMAGE_MAP: dict[str, str] = {
     "nodejs20.x": "public.ecr.aws/lambda/nodejs:20",
     "nodejs22.x": "public.ecr.aws/lambda/nodejs:22",
     "nodejs24.x": "public.ecr.aws/lambda/nodejs:24",
+    "nodejs26.x": "public.ecr.aws/lambda/nodejs:26",
     "java25": "public.ecr.aws/lambda/java:25",
     "java21": "public.ecr.aws/lambda/java:21",
     "java17": "public.ecr.aws/lambda/java:17",
@@ -3831,22 +3961,32 @@ def invoke_async_with_retry(func: dict, event: dict) -> None:
         )
         started = time.time()
         last_result = None
-        for attempt in range(int(max_retries) + 1):
-            if attempt > 0:
+        attempt = 0
+        throttles = 0
+        while True:
+            last_result = _execute_function(func, event)
+            if last_result.get("throttle"):
+                # A throttled event goes back on the queue and is retried until it ages out, with a backoff that
+                # grows from the base; throttles do not count against MaximumRetryAttempts (Lambda async docs).
+                delay = min(_LAMBDA_ASYNC_RETRY_BASE_SECONDS * (2 ** throttles), _LAMBDA_ASYNC_RETRY_MAX_SECONDS)
+                throttles += 1
+            else:
+                log_output = last_result.get("log", "")
+                if log_output:
+                    logger.info("Lambda %s async output (attempt %d):\n%s", fn_name, attempt + 1, log_output)
+                if not last_result.get("error"):
+                    return
+                attempt += 1
+                if attempt > int(max_retries):
+                    break
                 # Exponential backoff: base, base*2, base*4, …, capped.
                 delay = min(_LAMBDA_ASYNC_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
                             _LAMBDA_ASYNC_RETRY_MAX_SECONDS)
-                # Age-gate: if retrying would push us past MaximumEventAgeInSeconds,
-                # give up now and route to DLQ (matches AWS's event-age expiry).
-                if (time.time() - started) + delay > max_event_age:
-                    break
-                time.sleep(delay)
-            last_result = _execute_function(func, event)
-            log_output = last_result.get("log", "")
-            if log_output:
-                logger.info("Lambda %s async output (attempt %d):\n%s", fn_name, attempt + 1, log_output)
-            if not last_result.get("error"):
-                return
+            # Age-gate: if retrying would push us past MaximumEventAgeInSeconds,
+            # give up now and route to DLQ (matches AWS's event-age expiry).
+            if (time.time() - started) + delay > max_event_age:
+                break
+            time.sleep(delay)
         if on_failure_arn and last_result is not None:
             _route_async_failure(on_failure_arn, fn_name, event, last_result)
 
@@ -4046,6 +4186,16 @@ def _route_async_failure(target_arn: str, func_name: str, event: dict, result: d
         logger.error("Lambda %s DLQ/OnFailure dispatch failed: %s", func_name, exc)
 
 
+def _service_error_response(message: str) -> dict:
+    """MiniStack's own machinery failed: Invoke answers 500 ServiceException, not a function error."""
+    return {
+        "service_error": True,
+        "body": {"__type": "ServiceException", "message": message},
+        "error": True,
+        "log": "",
+    }
+
+
 def _throttle_response(reason_code: str, msg: str, retry_after: int = 1) -> dict:
     """Shape a throttle result for the Invoke handler to translate into HTTP 429.
 
@@ -4159,6 +4309,11 @@ def _classify_function_error(parsed, err_header: str) -> str | None:
 # by urlopen(timeout=timeout).
 _RIE_CONNECT_RETRY_SECONDS = 30.0
 
+# RIE logs the error it answers a failed invoke with ("Invoke failed error=<err> InvokeID=<id>", or
+# "Init failed ... error=<err>") and its type ("First fatal error stored in appctx: <type>").
+_RIE_FAILED_RE = re.compile(r"\b(Invoke|Init) failed\b.*?\berror=(.+?)(?= InvokeID=|[\"\n]|$)", re.M)
+_RIE_FATAL_TYPE_RE = re.compile(r"First fatal error stored in appctx: ([\w.]+)")
+
 
 def _rie_failure_is_retryable(exc: BaseException) -> bool:
     """Is a failed RIE request worth retrying while the container comes up?
@@ -4180,7 +4335,7 @@ def _rie_failure_is_retryable(exc: BaseException) -> bool:
     return not isinstance(exc, TimeoutError)
 
 
-def _rie_terminal_result(exc: BaseException, timeout: int, logs: str) -> dict:
+def _rie_terminal_result(exc: BaseException, timeout: int, logs: str, request_id: str = "") -> dict:
     """Shape a terminal RIE failure as AWS shapes it: a function error.
 
     AWS answers `Invoke` with HTTP 200, `X-Amz-Function-Error: Unhandled` and
@@ -4201,8 +4356,15 @@ def _rie_terminal_result(exc: BaseException, timeout: int, logs: str) -> dict:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
             parsed = None
+        failures = {m.group(1): m.group(2) for m in _RIE_FAILED_RE.finditer(logs or "")}
+        failed = failures.get("Invoke") or failures.get("Init")
+        fatal = _RIE_FATAL_TYPE_RE.search(logs or "")
         if isinstance(parsed, dict) and parsed.get("errorMessage"):
             body = parsed
+        elif failed:
+            # RIE answers a failed init or invoke with 502 and no body: AWS reports the error RIE logged.
+            body = {"errorMessage": runtime_exit_message(request_id, failed),
+                    "errorType": fatal.group(1) if fatal else "Runtime.Unknown"}
         else:
             err_type = exc.headers.get("Lambda-Runtime-Function-Error-Type") if exc.headers else None
             body = {
@@ -4235,6 +4397,7 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
     if isinstance(event, dict) and event.get("ResponseURL"):
         event = {**event, "ResponseURL": _rewrite_host_for_container(event["ResponseURL"])}
     max_attempts = int(timeout * 10) + 20
+    dialed = None
     connect_deadline = time.time() + min(timeout + 2.0, _RIE_CONNECT_RETRY_SECONDS)
     for _attempt in range(max_attempts):
         if time.time() > connect_deadline:
@@ -4247,8 +4410,9 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
             networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
             # Try Docker network first (container-to-container)
             container_ip = None
-            if LAMBDA_DOCKER_NETWORK:
-                container_ip = networks.get(LAMBDA_DOCKER_NETWORK, {}).get("IPAddress", "")
+            network = _lambda_network(_get_docker_client())
+            if network:
+                container_ip = networks.get(network, {}).get("IPAddress", "")
             if not container_ip and _running_in_container():
                 # DinD: host-mapped ports aren't reachable from inside this container.
                 # Use the Lambda container's IP on any available Docker network.
@@ -4259,6 +4423,7 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
                         break
             if container_ip:
                 rie_url = f"http://{container_ip}:8080/2015-03-31/functions/function/invocations"
+                dialed = (container_ip, next((n for n, i in networks.items() if i.get("IPAddress") == container_ip), ""))
             else:
                 ports = container.ports.get("8080/tcp") or []
                 if not ports:
@@ -4276,7 +4441,12 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
                 parsed = json.loads(body)
             except json.JSONDecodeError:
                 parsed, raw_payload = body, True
-            logs = container.logs(stdout=True, stderr=True, since=invoke_time).decode("utf-8", errors="replace").strip()
+            # The REPORT line can reach the container log after RIE has answered.
+            deadline = time.monotonic() + 0.25
+            while (f"REPORT RequestId: {request_id}" not in (logs := container.logs(
+                    stdout=True, stderr=True, since=invoke_time).decode("utf-8", errors="replace").strip())
+                   and time.monotonic() < deadline):
+                time.sleep(0.05)
             err_header = (resp.headers.get("X-Amz-Function-Error")
                           or resp.headers.get("Lambda-Runtime-Function-Error-Type") or "")
             # RIE owns the platform lines, including handler errors returned as HTTP 200.
@@ -4298,13 +4468,18 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
                 logs = container.logs(
                     stdout=True, stderr=True, since=attempt_start
                 ).decode("utf-8", errors="replace").strip()
-                result = _rie_terminal_result(exc, timeout, logs)
+                result = _rie_terminal_result(exc, timeout, logs, request_id)
                 result["log_source"] = "rie"
                 return result
             time.sleep(0.1)
             continue
     # Never became reachable
     stdout = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace").strip()
+    if dialed and container.status == "running":
+        # The runtime is up but MiniStack cannot reach it: say where, not what the runtime last logged.
+        return _service_error_response(
+            f"Lambda container at {dialed[0]}:8080 (network {dialed[1] or 'unknown'}) is not reachable "
+            "from MiniStack; set DOCKER_NETWORK (or LAMBDA_DOCKER_NETWORK) to a network MiniStack is on")
     return {
         "body": {"errorMessage": f"Lambda RIE failed: {stdout[:500]}", "errorType": "Runtime.ExitError"},
         "error": True, "log": stdout,
@@ -4680,6 +4855,94 @@ def _write_context_arn_shim(code_dir: str, runtime: str, handler: str) -> str | 
     return shim_handler
 
 
+_S3_VHOST_BUCKET_RE = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_s3_hosts_containers: dict = {}
+_s3_hosts_lock = threading.Lock()
+
+
+def _s3_vhost_buckets(account_id: str) -> list[str]:
+    from ministack.services import s3 as s3_svc
+    names = {k[-1] for k in list(s3_svc._buckets._data) if isinstance(k, tuple) and k[0] == account_id}
+    return sorted(n for n in names if _S3_VHOST_BUCKET_RE.fullmatch(n) and ".." not in n)
+
+
+def _is_ip_literal(host: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _plumb_s3_regional_endpoint(run_kwargs, container_env, env_vars, endpoint):
+    from urllib.parse import urlparse
+
+    if "AWS_ENDPOINT_URL_S3" in env_vars:
+        return None, None
+    host = urlparse(endpoint).hostname or ""
+    target = (run_kwargs.get("extra_hosts") or {}).get(host)
+    if not host or not target or _is_ip_literal(host):
+        return None, None
+    s3_host = f"s3.{container_env['AWS_REGION']}.{host}"
+    buckets = _s3_vhost_buckets(get_account_id())
+    hosts = run_kwargs["extra_hosts"]
+    hosts.setdefault(s3_host, target)
+    for name in buckets:
+        hosts.setdefault(f"{name}.{s3_host}", target)
+    container_env["AWS_ENDPOINT_URL_S3"] = endpoint.replace(f"//{host}", f"//{s3_host}", 1)
+    return s3_host, buckets
+
+
+def _write_s3_bucket_hosts(container, s3_host: str, buckets: list[str]) -> bool:
+    current = container.exec_run(["cat", "/etc/hosts"]).output.decode("utf-8", "replace")
+    suffix = "." + s3_host
+    listed, ips = set(), []
+    for line in current.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1].endswith(suffix):
+            listed.add(fields[1][:-len(suffix)])
+        elif len(fields) >= 2 and fields[1] == s3_host:
+            ips.append(fields[0])
+    missing = [name for name in buckets if name not in listed]
+    if not ips or not missing:
+        return True
+    lines = current.splitlines() + [f"{ip}\t{name}{suffix}" for name in missing for ip in ips]
+    result = container.exec_run(["sh", "-c", 'printf "%s\\n" "$H" > /etc/hosts'],
+                                environment={"H": "\n".join(lines)}, user="root")
+    return result.exit_code == 0
+
+
+def _register_s3_hosts_container(container, s3_host: str, buckets: list[str]) -> None:
+    account_id = get_account_id()
+    with _s3_hosts_lock:
+        _s3_hosts_containers[container.id] = (container, s3_host, account_id)
+        current = _s3_vhost_buckets(account_id)
+        if set(current) - set(buckets):
+            try:
+                _write_s3_bucket_hosts(container, s3_host, current)
+            except Exception as exc:
+                logger.debug("Lambda container %s: S3 bucket hosts not updated: %s", container.id, exc)
+
+
+def refresh_s3_bucket_hosts() -> None:
+    with _s3_hosts_lock:
+        if not _s3_hosts_containers:
+            return
+        by_account: dict = {}
+        for cid, (container, s3_host, account_id) in list(_s3_hosts_containers.items()):
+            if account_id not in by_account:
+                by_account[account_id] = _s3_vhost_buckets(account_id)
+            try:
+                _write_s3_bucket_hosts(container, s3_host, by_account[account_id])
+            except Exception as exc:
+                if "No such container" in str(exc) or "is not running" in str(exc):
+                    _s3_hosts_containers.pop(cid, None)
+                else:
+                    logger.debug("Lambda container %s: S3 bucket hosts not updated: %s", cid, exc)
+
+
 def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                                  _pin_platform: bool):
     """Create and start a Lambda container for the given config.
@@ -4873,8 +5136,9 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
 
     if mounts:
         run_kwargs["mounts"] = mounts
-    if LAMBDA_DOCKER_NETWORK:
-        run_kwargs["network"] = LAMBDA_DOCKER_NETWORK
+    network = _lambda_network(client)
+    if network:
+        run_kwargs["network"] = network
     else:
         # The runtime is reached on its network address when there is one; otherwise on loopback only.
         run_kwargs["ports"] = {"8080/tcp": ("127.0.0.1", None)}
@@ -4945,6 +5209,19 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         run_kwargs.setdefault("extra_hosts", {}).setdefault(
             "host.docker.internal", "host-gateway"
         )
+    s3_host, s3_buckets = _plumb_s3_regional_endpoint(run_kwargs, container_env, env_vars, endpoint)
+
+    from ministack.services import ecr
+    if package_type == "Image" and ecr._held_image(image) is not None:
+        # An image in this MiniStack's ECR is loaded from it, never pulled from the real registry.
+        architecture = docker_arch or _host_docker_arch(client)
+        held = ecr.load_held_image(client, image, architecture)
+        if held is None:
+            reason = f"{image}: not found in this MiniStack's ECR for linux/{architecture}"
+            if docker_platform:
+                return _platform_fallback(reason)
+            raise RuntimeError(f"Failed to pull image {reason}")
+        image = run_kwargs["image"] = held
 
     # Pull the image on first use (both Zip RIE images and user Image types)
     try:
@@ -5004,6 +5281,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             for target, source in trust_copies or ():
                 _docker_cp_file(container, source, target)
         container.start()
+        if s3_host:
+            _register_s3_hosts_container(container, s3_host, s3_buckets)
     except Exception as exc:
         try:
             container.remove(force=True, v=True)
@@ -5059,8 +5338,8 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
     # permissive mode falls back to the in-process executors.
     if not _docker_available:
         if package_type == "Image" or LAMBDA_STRICT:
-            return {"body": {"errorMessage": "Docker is required to invoke Lambda functions",
-                             "errorType": "Runtime.DockerUnavailable"}, "error": True}
+            return _service_error_response(
+                "MiniStack could not run the function: Docker is required and the docker SDK is not installed")
         if runtime.startswith(("python", "nodejs")):
             logger.warning("docker SDK unavailable - falling back to warm executor")
             return _execute_function_warm(func, event, request_id)
@@ -5069,8 +5348,8 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
 
     if _get_docker_client() is None:
         if package_type == "Image" or LAMBDA_STRICT:
-            return {"body": {"errorMessage": "Cannot connect to Docker",
-                             "errorType": "Runtime.DockerError"}, "error": True}
+            return _service_error_response(
+                "MiniStack could not run the function: cannot connect to the Docker daemon")
         logger.warning("Docker daemon unreachable – falling back")
         if runtime.startswith(("python", "nodejs")):
             return _execute_function_warm(func, event, request_id)
@@ -5081,10 +5360,8 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
     if package_type == "Zip" and not code_zip:
         return {"body": {"statusCode": 200, "body": "Mock response - no code deployed"}}
 
-    # Early validation of runtime → image mapping to return a clean mock
     if package_type != "Image" and _docker_image_for_runtime(runtime) is None:
-        return {"body": {"statusCode": 200,
-                         "body": f"Mock response - {runtime} not supported for docker execution"}}
+        return _service_error_response(f"MiniStack has no container image for runtime {runtime}")
 
     fn_name = config["FunctionName"]
     timeout = int(config.get("Timeout", 30 if package_type == "Image" else 3))
@@ -5111,12 +5388,9 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
         if reason == "spawn":
             try:
                 container, tmpdir = _spawn_lambda_container(config, code_zip)
-            except ValueError as exc:
-                return {"body": {"statusCode": 200, "body": f"Mock response - {exc}"}}
             except Exception as exc:
                 logger.error("Lambda %s spawn error: %s", fn_name, exc)
-                return {"body": {"errorMessage": str(exc),
-                                 "errorType": type(exc).__name__}, "error": True, "log": ""}
+                return _service_error_response(f"MiniStack could not start the function's container: {exc}")
             entry = _pool_register(key, container, tmpdir)
             logger.info("Lambda %s: cold-start container added to pool", fn_name)
             break
@@ -5157,15 +5431,13 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
         return result
     except Exception as exc:
         msg = str(exc).lower()
-        if "timed out" in msg or "read timed out" in msg:
-            err_body = {"errorMessage": f"Task timed out after {timeout}.00 seconds",
-                        "errorType": "Sandbox.Timedout"}
-        else:
-            err_body = {"errorMessage": str(exc), "errorType": type(exc).__name__}
         logger.error("Lambda %s invocation error: %s", fn_name, exc)
         _pool_remove(entry)
         entry = None
-        return {"body": err_body, "error": True, "log": ""}
+        if "timed out" in msg or "read timed out" in msg:
+            return {"body": {"errorMessage": f"Task timed out after {timeout}.00 seconds",
+                             "errorType": "Sandbox.Timedout"}, "error": True, "log": ""}
+        return _service_error_response(f"MiniStack could not invoke the function's container: {exc}")
     finally:
         if entry is not None:
             _pool_release(entry)
@@ -5220,8 +5492,34 @@ def _probe_peak_memory_mb(func: dict) -> int:
         return 0
 
 
+def _platform_log_lines(func: dict, request_id: str, log_text: str, duration_ms: int,
+                        log_source: str | None) -> list[str]:
+    """The invocation's log as AWS writes it: the handler output between START, and END and REPORT."""
+    config = func.get("config") or func
+    start = f"START RequestId: {request_id} Version: {config.get('Version', '$LATEST')}"
+    end = f"END RequestId: {request_id}"
+
+    def _report():
+        return (f"REPORT RequestId: {request_id}\tDuration: {duration_ms} ms\t"
+                f"Billed Duration: {duration_ms} ms\tMemory Size: "
+                f"{config.get('MemorySize', 128)} MB\tMax Memory Used: {_probe_peak_memory_mb(func)} MB")
+
+    if log_source == "rie" and log_text:
+        lines = log_text.splitlines()
+        # RIE prints START on every invoke but no END/REPORT when init or the invoke fails (502).
+        if not any(line.startswith(f"START RequestId: {request_id}") for line in lines):
+            lines.insert(0, start)
+        if not any(line.startswith(end) for line in lines):
+            lines.append(end)
+        if not any(line.startswith(f"REPORT RequestId: {request_id}") for line in lines):
+            lines.append(_report())
+        return lines
+    return [start, *(log_text.splitlines() if log_text else []), end, _report()]
+
+
 def _emit_lambda_logs(func: dict, request_id: str, log_text: str,
-                      error: bool, duration_ms: int, *, log_source: str | None = None) -> None:
+                      error: bool, duration_ms: int, *, log_source: str | None = None,
+                      lines: list[str] | None = None) -> None:
     """Write handler output to CloudWatch Logs under /aws/lambda/{name}, matching AWS.
 
     - Log group `/aws/lambda/{FunctionName}` is auto-created on first write.
@@ -5264,26 +5562,7 @@ def _emit_lambda_logs(func: dict, request_id: str, log_text: str,
                 "lastIngestionTime": None,
             }
         stream = group["streams"][stream_name]
-
-        start = f"START RequestId: {request_id} Version: {qualifier}"
-        end = f"END RequestId: {request_id}"
-
-        def _report():
-            return (f"REPORT RequestId: {request_id}\tDuration: {duration_ms} ms\t"
-                    f"Billed Duration: {duration_ms} ms\tMemory Size: "
-                    f"{config.get('MemorySize', 128)} MB\tMax Memory Used: {_probe_peak_memory_mb(func)} MB")
-
-        if log_source == "rie" and log_text:
-            lines = log_text.splitlines()
-            # RIE prints START on every invoke but no END/REPORT when init or the invoke fails (502).
-            if not any(line.startswith(f"START RequestId: {request_id}") for line in lines):
-                lines.insert(0, start)
-            if not any(line.startswith(end) for line in lines):
-                lines.append(end)
-            if not any(line.startswith(f"REPORT RequestId: {request_id}") for line in lines):
-                lines.append(_report())
-        else:
-            lines = [start, *(log_text.splitlines() if log_text else []), end, _report()]
+        lines = lines or _platform_log_lines(func, request_id, log_text, duration_ms, log_source)
         _cwl._append_log_events(stream, [
             {"timestamp": now_ms, "message": line, "ingestionTime": now_ms}
             for line in lines
@@ -5465,13 +5744,16 @@ def _execute_function_dispatch(func: dict, config: dict, event: dict,
             result = _execute_function_docker(func, event, request_id)
 
     duration_ms = int((time.time() - started) * 1000)
-    _emit_lambda_logs(
-        func, request_id,
-        result.get("log", "") if isinstance(result, dict) else "",
-        bool(result.get("error")) if isinstance(result, dict) else False,
-        duration_ms,
-        log_source=result.get("log_source") if isinstance(result, dict) else None,
-    )
+    if isinstance(result, dict) and result.get("service_error"):
+        return result  # the function never ran: no platform log lines
+    if not isinstance(result, dict):
+        _emit_lambda_logs(func, request_id, "", False, duration_ms)
+        return result
+    lines = _platform_log_lines(func, request_id, result.get("log", ""), duration_ms, result.get("log_source"))
+    _emit_lambda_logs(func, request_id, result.get("log", ""), bool(result.get("error")), duration_ms,
+                      log_source=result.get("log_source"), lines=lines)
+    # LogType=Tail returns the same lines CloudWatch gets, START to REPORT (AWS capture).
+    result["tail_log"] = "\n".join(lines) + "\n"
     return result
 
 
@@ -5640,9 +5922,15 @@ def _execute_function_warm(func: dict, event: dict, request_id: str) -> dict:
         )
         if result.get("status") == "ok":
             return {"body": result.get("result"), "log": result.get("log", "")}
+        if result.get("service_error"):
+            return _service_error_response(f"MiniStack's worker for the function failed: {result.get('error')}")
+        if isinstance(result.get("payload"), dict):
+            # The runtime's own error document, as AWS's runtime client posts it.
+            return {"body": result["payload"], "error": True,
+                    "log": "\n".join(filter(None, [result.get("log", ""), result.get("trace", "")]))}
         else:
             error_msg = result.get("error", "Unknown error")
-            error_type = "Runtime.HandlerError"
+            error_type = result.get("error_type") or "Runtime.HandlerError"
             if _RIE_TIMEOUT_TEXT_RE.fullmatch(error_msg):
                 error_type = "Sandbox.Timedout"
             return {
@@ -5657,11 +5945,14 @@ def _execute_function_warm(func: dict, event: dict, request_id: str) -> dict:
         logger.error("Warm worker execution error for %s: %s", func_name, e)
         invalidate_worker(func_name, qualifier=qualifier, account=get_account_id(), region=get_region())
         worker = None  # invalidate_worker already dropped it from the pool
-        return {
-            "body": {"errorMessage": str(e), "errorType": getattr(e, "error_type", "") or type(e).__name__},
-            "error": True,
-            "log": "",
-        }
+        if isinstance(e, RuntimeExitError):
+            return {"body": {"errorMessage": runtime_exit_message(request_id, e.reason), "errorType": e.error_type},
+                    "error": True, "log": e.log}
+        if isinstance(getattr(e, "payload", None), dict):
+            return {"body": e.payload, "error": True, "log": ""}
+        if getattr(e, "error_type", "") and not isinstance(e, LambdaServiceError):
+            return {"body": {"errorMessage": str(e), "errorType": e.error_type}, "error": True, "log": ""}
+        return _service_error_response(f"MiniStack's worker for the function failed: {e}")
     finally:
         release_worker(worker)
 
@@ -5678,7 +5969,7 @@ def _provided_worker_env(config: dict, code_dir: str, port: int) -> dict:
     retains its legacy spawn-time depth overlay instead of freezing it here.
     """
     env_vars = _runtime_env_vars(config)
-    proc_env = dict(os.environ)
+    proc_env = host_process_env()
     proc_env.update({
         "AWS_LAMBDA_RUNTIME_API": f"127.0.0.1:{port}",
         "AWS_DEFAULT_REGION": get_region(),
@@ -5749,12 +6040,17 @@ def _execute_function_provided_warm(func: dict, event: dict,
         account, region = _account_region_from_function_config(config)
         invalidate_worker(func_name, qualifier=qualifier, account=account, region=region)
         worker = None  # invalidation already removed and reaped the worker
-        # A Python class name is not an AWS error type: a bootstrap that is
-        # missing or cannot be executed is `Runtime.InvalidEntrypoint`, and the
-        # environment failures AWS names Runtime.* carry their own type.
-        error_type = getattr(e, "error_type", "") or "Runtime.Unknown"
+        # A missing or unexecutable bootstrap is `Runtime.InvalidEntrypoint`;
+        # the runtime failures AWS names carry their own type. Anything
+        # untyped is MiniStack's own machinery failing.
+        error_type = getattr(e, "error_type", "")
+        if not error_type:
+            return _service_error_response(f"MiniStack could not run the function's bootstrap: {e}")
         # Do not transparently invoke again: the handler may already have
         # performed side effects before its environment failed.
+        if isinstance(e, RuntimeExitError):
+            return {"body": {"errorMessage": runtime_exit_message(request_id, e.reason), "errorType": error_type},
+                    "error": True, "log": e.log}
         return {
             "body": {"errorMessage": str(e), "errorType": error_type},
             "error": True,
@@ -5779,7 +6075,8 @@ def _execute_function_provided(func: dict, event: dict, request_id: str) -> dict
         code_dir = _provided_runtime_code_dir(resolve_code_zip(code_zip, config.get("FunctionName")))
         bootstrap_path = os.path.join(code_dir, "bootstrap")
         if not os.path.exists(bootstrap_path):
-            return {"body": {"statusCode": 200, "body": "Mock response - no bootstrap binary found"}}
+            return {"body": {"errorMessage": MISSING_BOOTSTRAP_MESSAGE, "errorType": "Runtime.InvalidEntrypoint"},
+                    "error": True, "log": ""}
 
         # Shared state for the Runtime API
         result_holder = {"response": None, "error": None}
@@ -5874,6 +6171,11 @@ def _execute_function_provided(func: dict, event: dict, request_id: str) -> dict
         server_thread = threading.Thread(target=_serve, daemon=True)
         server_thread.start()
         server_ready.wait(timeout=5)
+        log_file = tempfile.TemporaryFile()
+
+        def _log():
+            log_file.seek(0)
+            return log_file.read().decode("utf-8", errors="replace").strip()
 
         try:
             proc_env = _provided_worker_env(config, code_dir, port)
@@ -5889,40 +6191,51 @@ def _execute_function_provided(func: dict, event: dict, request_id: str) -> dict
             # write elsewhere, or the child inherits the open write fd and
             # execve fails with ETXTBSY (#1051).
             with _provided_code_lock:
-                proc = subprocess.Popen(
-                    [bootstrap_path],
-                    cwd=code_dir,
-                    env=proc_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
+                try:
+                    proc = subprocess.Popen(
+                        [bootstrap_path],
+                        cwd=code_dir,
+                        env=proc_env,
+                        # A file, not a pipe: nothing reads the log before the reply.
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                    )
+                except OSError as exc:
+                    return {"body": {"errorMessage": f"Couldn't execute the bootstrap binary: {exc}",
+                                     "errorType": "Runtime.InvalidEntrypoint"}, "error": True, "log": ""}
 
-            if response_received.wait(timeout=timeout):
+            deadline = time.monotonic() + timeout
+            while not response_received.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
+                if time.monotonic() >= deadline:
+                    break
+                if proc.poll() is not None and not response_received.wait(0.05):
+                    # The bootstrap died before answering: AWS reports how it exited, not a timeout.
+                    return {"body": {"errorMessage": runtime_exit_message(request_id, runtime_exit_reason(proc.returncode)),
+                                     "errorType": "Runtime.ExitError"}, "error": True, "log": _log()}
+            if response_received.is_set():
                 proc.terminate()
                 try:
-                    _, stderr_out = proc.communicate(timeout=5)
-                    if stderr_out:
-                        logger.info("Lambda %s stderr: %s", config.get("FunctionName", "?"), stderr_out.decode("utf-8", errors="replace")[:500])
-                except Exception:
-                    pass
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
                 if result_holder["error"]:
                     err = result_holder["error"]
                     if isinstance(err, dict):
-                        return {"body": err, "error": True}
-                    return {"body": {"errorMessage": str(err), "errorType": "Runtime.HandlerError"}, "error": True}
+                        return {"body": err, "error": True, "log": _log()}
+                    return {"body": {"errorMessage": str(err), "errorType": "Runtime.HandlerError"}, "error": True, "log": _log()}
                 return {"body": result_holder["response"],
-                        "raw_payload": result_holder.get("raw_payload", False)}
+                        "raw_payload": result_holder.get("raw_payload", False), "log": _log()}
             else:
                 proc.kill()
-                stdout, stderr = proc.communicate(timeout=5)
-                logs = (stdout.decode("utf-8", errors="replace") + stderr.decode("utf-8", errors="replace")).strip()
-                return {"body": {"errorMessage": f"Task timed out after {timeout}.00 seconds", "errorType": "Sandbox.Timedout"}, "error": True, "log": logs}
+                proc.wait(timeout=5)
+                return {"body": {"errorMessage": f"Task timed out after {timeout}.00 seconds", "errorType": "Sandbox.Timedout"}, "error": True, "log": _log()}
         finally:
             server.shutdown()
+            log_file.close()
 
     except Exception as e:
         logger.error("provided runtime execution error: %s", e)
-        return {"body": {"errorMessage": str(e), "errorType": type(e).__name__}, "error": True}
+        return _service_error_response(f"MiniStack could not run the function's bootstrap: {e}")
 
 
 def _execute_function_local(func: dict, event: dict, request_id: str) -> dict:
@@ -5939,12 +6252,7 @@ def _execute_function_local(func: dict, event: dict, request_id: str) -> dict:
 
     is_node = runtime.startswith("nodejs")
     if not runtime.startswith("python") and not is_node:
-        return {
-            "body": {
-                "statusCode": 200,
-                "body": f"Mock response - {runtime} not supported for local execution",
-            },
-        }
+        return _service_error_response(f"MiniStack cannot run runtime {runtime} without Docker")
 
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -6002,7 +6310,7 @@ def _execute_function_local(func: dict, event: dict, request_id: str) -> dict:
                 with open(wrapper_path, "w") as wf:
                     wf.write(_WRAPPER_SCRIPT)
 
-            env = dict(os.environ)
+            env = host_process_env()
             env.update(
                 {
                     "AWS_DEFAULT_REGION": get_region(),
@@ -6013,6 +6321,7 @@ def _execute_function_local(func: dict, event: dict, request_id: str) -> dict:
                     "AWS_LAMBDA_LOG_STREAM_NAME": new_uuid(),
                     "_LAMBDA_CODE_DIR": code_dir,
                     "_LAMBDA_HANDLER_MODULE": module_name,
+                    "_LAMBDA_HANDLER_MODNAME": handler.rsplit(".", 1)[0],
                     "_LAMBDA_HANDLER_FUNC": func_name,
                     "_LAMBDA_FUNCTION_ARN": config["FunctionArn"],
                     "_LAMBDA_TIMEOUT": str(timeout),
@@ -6049,35 +6358,48 @@ def _execute_function_local(func: dict, event: dict, request_id: str) -> dict:
             env["_LAMBDA_REQUEST_ID"] = request_id
 
             cmd = ["node", wrapper_path] if is_node else ["python3", wrapper_path]
-            proc = subprocess.run(
-                cmd,
-                input=json.dumps(event),
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=env,
-                cwd=code_dir,
-            )
-
-            log_tail = proc.stderr.strip()
-
-            if proc.returncode == 0:
-                stdout = proc.stdout.strip()
-                if not stdout:
-                    return {"body": None, "log": log_tail}
+            # Files, not pipes: a process the handler starts can keep them open after it exits.
+            with tempfile.TemporaryFile(dir=tmpdir) as reply, tempfile.TemporaryFile(dir=tmpdir) as log:
+                env[RESPONSE_FD_ENV] = str(reply.fileno())
                 try:
-                    return {"body": json.loads(stdout), "log": log_tail}
-                except json.JSONDecodeError:
-                    return {"body": stdout, "log": log_tail, "raw_payload": True}
-            else:
+                    proc = subprocess.run(
+                        cmd,
+                        input=json.dumps(event),
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        pass_fds=(reply.fileno(),),
+                        text=True,
+                        timeout=timeout,
+                        env=env,
+                        cwd=code_dir,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    log.seek(0)
+                    exc.stdout = log.read()
+                    raise
+                reply.seek(0)
+                log.seek(0)
+                payload = reply.read().decode("utf-8")
+                log_tail = log.read().decode("utf-8", errors="replace").strip()
+
+            marker = "\x1eMINISTACK-ERROR\x1e"
+            if proc.returncode == 0 and payload.startswith(marker):
+                return {"body": json.loads(payload[len(marker):]), "error": True, "log": log_tail}
+            if proc.returncode != 0:
+                # The wrapper reports handler errors itself, so any other exit is the runtime dying.
                 return {
-                    "body": {
-                        "errorMessage": log_tail or "Unknown error",
-                        "errorType": "Runtime.HandlerError",
-                    },
+                    "body": {"errorMessage": runtime_exit_message(request_id, runtime_exit_reason(proc.returncode)),
+                             "errorType": "Runtime.ExitError"},
                     "error": True,
                     "log": log_tail,
                 }
+            payload = payload.strip()
+            if not payload:
+                return {"body": None, "log": log_tail}
+            try:
+                return {"body": json.loads(payload), "log": log_tail}
+            except json.JSONDecodeError:
+                return {"body": payload, "log": log_tail, "raw_payload": True}
 
     except subprocess.TimeoutExpired as exc:
         try:
@@ -6107,11 +6429,7 @@ def _execute_function_local(func: dict, event: dict, request_id: str) -> dict:
         }
     except Exception as e:
         logger.error("Lambda execution error: %s", e)
-        return {
-            "body": {"errorMessage": str(e), "errorType": type(e).__name__},
-            "error": True,
-            "log": "",
-        }
+        return _service_error_response(f"MiniStack could not run the function: {e}")
 
 
 def _resolve_layer_zip(attachment: str | dict) -> bytes | None:
@@ -6163,7 +6481,7 @@ def _publish_version(name: str, data: dict):
     # haven't changed since the last version": the latest version comes back.
     latest = max(func["versions"], key=int, default=None)
     if latest and func["versions"][latest].get("function_revision") == func["config"].get("RevisionId"):
-        return json_response(func["versions"][latest]["config"], 201)
+        return json_response(_fn_config_out(func["versions"][latest]["config"]), 201)
     ver_num = func["next_version"]
     func["next_version"] = ver_num + 1
 
@@ -6185,7 +6503,7 @@ def _publish_version(name: str, data: dict):
         func["versions"][str(ver_num)] = ver_record
     if _stamp_snapstart_published_version(ver_config):
         _snapstart_provision_version_async(name, ver_record)
-    return json_response(ver_config, 201)
+    return json_response(_fn_config_out(ver_config), 201)
 
 
 def _list_versions(name: str, query_params: dict):
@@ -6210,7 +6528,7 @@ def _list_versions(name: str, query_params: dict):
                 break
 
     page = versions[start : start + max_items]
-    result: dict = {"Versions": page}
+    result: dict = {"Versions": [_fn_config_out(v) for v in page]}
     if start + max_items < len(versions):
         result["NextMarker"] = page[-1]["Version"] if page else ""
     return json_response(result)
@@ -6724,7 +7042,7 @@ def _list_layer_versions(layer_name: str, query_params: dict):
                 break
 
     page = all_versions[start : start + max_items]
-    result: dict = {"LayerVersions": page}
+    result: dict = {"LayerVersions": [to_output_shape("lambda", "LayerVersionsListItem", v) for v in page]}
     if start + max_items < len(all_versions):
         result["NextMarker"] = str(page[-1]["Version"]) if page else ""
     return json_response(result)
@@ -6835,7 +7153,7 @@ def _list_layers(query_params: dict):
                 {
                     "LayerName": name,
                     "LayerArn": _layer_arn(name),
-                    "LatestMatchingVersion": {k: v for k, v in latest.items() if not k.startswith("_")},
+                    "LatestMatchingVersion": to_output_shape("lambda", "LayerVersionsListItem", latest),
                 }
             )
 
@@ -7123,6 +7441,18 @@ def _event_invoke_config(func: dict, qualifier: str | None) -> dict | None:
     return None
 
 
+def _event_invoke_config_arn(func_name: str, qualifier: str | None) -> str:
+    return f"{_func_arn(func_name)}:{qualifier or '$LATEST'}"
+
+
+def _no_event_invoke_config(func_name: str, qualifier: str | None):
+    return error_response_json(
+        "ResourceNotFoundException",
+        f"The function {_event_invoke_config_arn(func_name, qualifier)} doesn't have an EventInvokeConfig",
+        404,
+    )
+
+
 def _get_event_invoke_config(func_name: str, qualifier: str | None = None):
     if func_name not in _functions:
         return error_response_json(
@@ -7134,16 +7464,14 @@ def _get_event_invoke_config(func_name: str, qualifier: str | None = None):
         return _function_qualifier_not_found(func_name, qualifier)
     eic = _event_invoke_config(_functions[func_name], qualifier)
     if not eic:
-        suffix = f":{qualifier}" if qualifier else ""
-        return error_response_json(
-            "ResourceNotFoundException",
-            f"The function {func_name}{suffix} doesn't have an EventInvokeConfig",
-            404,
-        )
+        return _no_event_invoke_config(func_name, qualifier)
     return json_response(eic)
 
 
-def _put_event_invoke_config(func_name: str, qualifier: str | None, data: dict):
+_EVENT_INVOKE_SETTINGS = ("MaximumRetryAttempts", "MaximumEventAgeInSeconds", "DestinationConfig")
+
+
+def _put_event_invoke_config(func_name: str, qualifier: str | None, data: dict, *, update: bool = False):
     if func_name not in _functions:
         return error_response_json(
             "ResourceNotFoundException",
@@ -7152,27 +7480,24 @@ def _put_event_invoke_config(func_name: str, qualifier: str | None, data: dict):
         )
     if not _function_qualifier_exists(_functions[func_name], qualifier):
         return _function_qualifier_not_found(func_name, qualifier)
-    destination_config = data.get(
-        "DestinationConfig",
-        {
-            "OnSuccess": {},
-            "OnFailure": {},
-        },
-    )
-    err = _validate_destination_config(destination_config)
+    if not any(data.get(k) is not None for k in _EVENT_INVOKE_SETTINGS):
+        return _invalid_parameter_value("You must specify at least one of error handling or destination setting.")
+    err = _validate_destination_config(data.get("DestinationConfig"))
     if err:
         return err
-    function_arn = _func_arn(func_name)
-    if qualifier:
-        function_arn = f"{function_arn}:{qualifier}"
-    eic = {
-        "FunctionArn": function_arn,
-        "MaximumRetryAttempts": data.get("MaximumRetryAttempts", 2),
-        "MaximumEventAgeInSeconds": data.get("MaximumEventAgeInSeconds", 21600),
-        "LastModified": int(time.time()),
-        "DestinationConfig": destination_config,
-    }
     func = _functions[func_name]
+    current = _event_invoke_config(func, qualifier)
+    if update and not current:
+        return _no_event_invoke_config(func_name, qualifier)
+    # Put replaces the configuration and Update merges into it; a setting never given is left out (AWS capture).
+    base = {k: v for k, v in (current or {}).items() if k in _EVENT_INVOKE_SETTINGS} if update else {}
+    base.update({k: data[k] for k in _EVENT_INVOKE_SETTINGS if data.get(k) is not None})
+    eic = {
+        "LastModified": int(time.time()),
+        "FunctionArn": _event_invoke_config_arn(func_name, qualifier),
+        **{k: base[k] for k in ("MaximumRetryAttempts", "MaximumEventAgeInSeconds") if k in base},
+        "DestinationConfig": base.get("DestinationConfig") or {"OnSuccess": {}, "OnFailure": {}},
+    }
     func.setdefault("event_invoke_configs", {})[qualifier or ""] = eic
     if not qualifier:
         func["event_invoke_config"] = eic
@@ -7192,12 +7517,7 @@ def _delete_event_invoke_config(func_name: str, qualifier: str | None = None):
     configs = func.setdefault("event_invoke_configs", {})
     key = qualifier or ""
     if key not in configs and not (not qualifier and func.get("event_invoke_config")):
-        suffix = f":{qualifier}" if qualifier else ""
-        return error_response_json(
-            "ResourceNotFoundException",
-            f"The function {func_name}{suffix} doesn't have an EventInvokeConfig",
-            404,
-        )
+        return _no_event_invoke_config(func_name, qualifier)
     configs.pop(key, None)
     if not qualifier:
         func["event_invoke_config"] = None
@@ -7367,6 +7687,18 @@ def esm_source_defaults(is_sqs: bool) -> dict:
     }
 
 
+def _logging_config(name: str, sent) -> dict:
+    """LoggingConfig as sent, over the default Text format and /aws/lambda/<name> group."""
+    out = {"LogFormat": "Text", "LogGroup": f"/aws/lambda/{name}"}
+    if isinstance(sent, dict):
+        out.update({k: v for k, v in sent.items() if v})
+    return out
+
+
+def _fn_config_out(config: dict) -> dict:
+    return to_output_shape("lambda", "FunctionConfiguration", config)
+
+
 def _esm_response(esm: dict, state: str | None = None, modified_now: bool = False) -> dict:
     """Return ESM dict without internal-only fields.
 
@@ -7380,7 +7712,7 @@ def _esm_response(esm: dict, state: str | None = None, modified_now: bool = Fals
     it too. Callers cannot construct this ARN themselves, and ListTags is keyed
     on it, so omitting it leaves tags unreadable.
     """
-    out = {k: v for k, v in esm.items() if k not in ("FunctionName", "Enabled")}
+    out = {k: v for k, v in esm.items() if k not in ("FunctionName", "Enabled", "Qualifier", "Tags")}
     if state:
         out["State"] = state
     if (not modified_now and isinstance(out.get("LastModified"), float)
@@ -7469,10 +7801,37 @@ def _cross_account_stream_read_error(stream_arn: str, func_name: str, qualifier:
     return None
 
 
+def _validate_esm_batch_size(data: dict):
+    """As captured on AWS: BatchSize outside the model's 1 to 10000, on create and update."""
+    size = data.get("BatchSize")
+    if isinstance(size, bool) or not isinstance(size, int):
+        return None
+    if size < 1:
+        constraint = "greater than or equal to 1"
+    elif size > 10000:
+        constraint = "less than or equal to 10000"
+    else:
+        return None
+    return error_response_json(
+        "ValidationException",
+        f"1 validation error detected: Value '{size}' at 'batchSize' failed to satisfy constraint: "
+        f"Member must have value {constraint}",
+        400,
+    )
+
+
 def _create_esm(data: dict):
-    err = _validate_scaling_config(data, data.get("EventSourceArn", ""))
+    err = _validate_esm_batch_size(data) or _validate_scaling_config(data, data.get("EventSourceArn", ""))
     if err:
         return err
+    # As captured on AWS: an SQS mapping over 10 records needs a batching window.
+    if (":sqs:" in (data.get("EventSourceArn") or "") and isinstance(data.get("BatchSize"), int)
+            and data["BatchSize"] > 10 and not data.get("MaximumBatchingWindowInSeconds")):
+        return error_response_json(
+            "InvalidParameterValueException",
+            "Maximum batch window in seconds must be greater than 0 if maximum batch size is greater than 10",
+            400,
+        )
     esm_id = new_uuid()
     # Preserve the alias/version qualifier if the caller supplied one so
     # poller invocations route to the correct target (#407).
@@ -7525,7 +7884,12 @@ def _create_esm(data: dict):
     # the poller can honor MaximumRecordAgeInSeconds + the OnFailure destination.
     for _opt in ("MaximumRetryAttempts", "MaximumRecordAgeInSeconds",
                  "BisectBatchOnFunctionError", "ParallelizationFactor",
-                 "DestinationConfig", "TumblingWindowInSeconds"):
+                 "DestinationConfig", "TumblingWindowInSeconds", "KMSKeyArn",
+                 "MetricsConfig", "LoggingConfig", "ProvisionedPollerConfig",
+                 "StartingPositionTimestamp", "Topics", "Queues",
+                 "SourceAccessConfigurations", "SelfManagedEventSource",
+                 "AmazonManagedKafkaEventSourceConfig", "SelfManagedKafkaEventSourceConfig",
+                 "DocumentDBEventSourceConfig"):
         if _opt in data:
             esm[_opt] = data[_opt]
     if event_source_spec.service != "sqs":
@@ -7584,6 +7948,9 @@ def _list_esms(query_params: dict):
 
 
 def _update_esm(esm_id: str, data: dict):
+    err = _validate_esm_batch_size(data)
+    if err:
+        return err
     esm = _esms.get(esm_id)
     if not esm:
         return error_response_json(
@@ -7605,6 +7972,15 @@ def _update_esm(esm_id: str, data: dict):
         "DestinationConfig",
         "FilterCriteria",
         "ScalingConfig",
+        "TumblingWindowInSeconds",
+        "KMSKeyArn",
+        "MetricsConfig",
+        "LoggingConfig",
+        "ProvisionedPollerConfig",
+        "SourceAccessConfigurations",
+        "AmazonManagedKafkaEventSourceConfig",
+        "SelfManagedKafkaEventSourceConfig",
+        "DocumentDBEventSourceConfig",
     ):
         if key in data:
             esm[key] = data[key]
@@ -8254,6 +8630,9 @@ def _poll_dynamodb_streams():
             batch = _ddb.stream_records_since(table_name, pos, batch_size)
             if not batch:
                 continue
+            # GetRecords keys userIdentity PrincipalId/Type; the Lambda event keys it principalId/type.
+            batch = [{**r, "userIdentity": {k[0].lower() + k[1:]: v for k, v in r["userIdentity"].items()}}
+                     if r.get("userIdentity") else r for r in batch]
 
             raw_len = len(batch)
             batch = _apply_filter_criteria(batch, esm)
@@ -8362,7 +8741,7 @@ def _create_function_url_config(func_name: str, data: dict, qualifier: str | Non
     if data.get("Cors"):
         cfg["Cors"] = data["Cors"]
     _function_urls[key] = cfg
-    return json_response(cfg, status=201)
+    return json_response({k: v for k, v in cfg.items() if k != "LastModifiedTime"}, status=201)
 
 
 def _get_function_url_config(func_name: str, qualifier: str | None):
@@ -8407,7 +8786,11 @@ def _delete_function_url_config(func_name: str, qualifier: str | None):
 
 def _list_function_url_configs(func_name: str, query_params: dict):
     configs = [v for k, v in _function_urls.items() if k == func_name or k.startswith(f"{func_name}:")]
-    return json_response({"FunctionUrlConfigs": configs})
+    configs, next_marker = _offset_marker_page(configs, query_params, cap=50)
+    result = {"FunctionUrlConfigs": configs}
+    if next_marker:
+        result["NextMarker"] = next_marker
+    return json_response(result)
 
 
 # ---------------------------------------------------------------------------

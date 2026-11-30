@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import gzip
 import http.client
 import http.server
 import io
@@ -1145,7 +1146,7 @@ def test_kvs_create_and_describe(cloudfront):
     assert kvs["Comment"] == "test comment"
     assert kvs["Status"] == "READY"
     assert "Id" in kvs
-    assert kvs["ARN"].endswith(":key-value-store/test-kvs-1")
+    assert kvs["ARN"].endswith(f":key-value-store/{kvs['Id']}")
     assert "LastModifiedTime" in kvs
     etag = resp["ETag"]
     assert etag
@@ -3368,7 +3369,7 @@ def test_cloudfront_vpc_origin_create_answers_deploying(cloudfront):
         assert vo["Status"] == "Deploying"
         assert vo["CreatedTime"] == vo["LastModifiedTime"]
         assert vo["VpcOriginEndpointConfig"] == {**cfg, "OriginSslProtocols": {
-            "Quantity": 3, "Items": ["TLSv1", "TLSv1.1", "TLSv1.2"]}}
+            "Quantity": 3, "Items": ["TLSv1", "TLSv1.1", "TLSv1.2"]}, "IpAddressType": "ipv4"}
     finally:
         _vo_delete(cloudfront, vo["Id"])
 
@@ -3883,7 +3884,8 @@ def test_cloudfront_vpc_origin_list_summary(cloudfront, vpc_origin):
     summary = next(s for s in cloudfront.list_vpc_origins()["VpcOriginList"]["Items"] if s["Id"] == vo["Id"])
     assert summary == {"Id": vo["Id"], "Name": vo["VpcOriginEndpointConfig"]["Name"], "Status": "Deployed",
                        "CreatedTime": vo["CreatedTime"], "LastModifiedTime": vo["LastModifiedTime"], "Arn": vo["Arn"],
-                       "AccountId": _VO_ACCOUNT, "OriginEndpointArn": vo["VpcOriginEndpointConfig"]["Arn"]}
+                       "AccountId": _VO_ACCOUNT, "OriginEndpointArn": vo["VpcOriginEndpointConfig"]["Arn"],
+                       "IpAddressType": "ipv4"}
 
 
 @pytest.mark.parametrize("max_items,expected", [
@@ -5202,6 +5204,38 @@ def test_routes_by_alternate_domain_name(cloudfront, cf_backend):
     assert json.loads(body)["path"] == "/exact/hello"
 
 
+
+def test_web_acl_inspects_viewer_requests(cloudfront, cf_backend):
+    wafv2 = make_client("wafv2")
+    vis = {"SampledRequestsEnabled": False, "CloudWatchMetricsEnabled": False, "MetricName": "m"}
+
+    def byte_rule(name, priority, field, search, action):
+        return {"Name": name, "Priority": priority, "Action": action, "VisibilityConfig": vis,
+                "Statement": {"ByteMatchStatement": {"FieldToMatch": field, "SearchString": search,
+                              "PositionalConstraint": "STARTS_WITH",
+                              "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}}
+
+    acl_arn = wafv2.create_web_acl(
+        Name=f"cf-waf-{_uuid_mod.uuid4().hex[:8]}", Scope="CLOUDFRONT", DefaultAction={"Allow": {}},
+        VisibilityConfig=vis, Rules=[
+            byte_rule("tag", 0, {"SingleHeader": {"Name": "x-tag"}}, b"tag", {"Count": {"CustomRequestHandling": {
+                "InsertHeaders": [{"Name": "tagged", "Value": "yes"}]}}}),
+            byte_rule("block", 1, {"UriPath": {}}, b"/blocked", {"Block": {}}),
+        ])["Summary"]["ARN"]
+    _alias_distribution(cloudfront, cf_backend["origin_domain"], ["waf.example.test"], "/p")
+    cfg = cloudfront.get_distribution_config(Id=_ALIAS_DISTRIBUTIONS[-1])
+    config = cfg["DistributionConfig"]
+    config["DefaultCacheBehavior"]["OriginRequestPolicyId"] = _ALL_VIEWER_EXCEPT_HOST
+    cloudfront.update_distribution(Id=_ALIAS_DISTRIBUTIONS[-1], IfMatch=cfg["ETag"],
+                                   DistributionConfig={**config, "WebACLId": acl_arn})
+
+    status, _, body = _get("waf.example.test", "/blocked/x")
+    assert status == 403 and b"Request blocked." in body
+    status, _, body = _get("waf.example.test", "/ok", extra_headers={"X-Tag": "tag"})
+    assert status == 200
+    assert json.loads(body)["headers"]["x-amzn-waf-tagged"] == "yes"
+
+
 def _served_by(host):
     return json.loads(_get(host, "/hello")[2])["path"]
 
@@ -5245,6 +5279,19 @@ def test_signed_api_call_is_not_alias_viewer_traffic(cloudfront, cf_backend):
     signed = {"Authorization": "AWS4-HMAC-SHA256 Credential=test/20261030/us-east-1/s3/aws4_request, "
                                "SignedHeaders=host, Signature=00"}
     assert "X-Cache" not in _get("api.sig.example.test", "/hello", extra_headers=signed)[1]
+
+
+def test_alias_under_the_ministack_host_is_not_an_s3_bucket(cloudfront, s3, cf_backend):
+    # docs.<x>.localhost has the shape of an S3 virtual-hosted bucket; the alias serves it unless that bucket exists.
+    label = f"cfa{_uuid_mod.uuid4().hex[:8]}"
+    host = f"{label}.stage.localhost"
+    _alias_distribution(cloudfront, cf_backend["origin_domain"], [host], "/under-host")
+    assert _served_by(host) == "/under-host/hello"
+    s3.create_bucket(Bucket=label)
+    try:
+        assert b"NoSuchKey" in _get(host, "/hello")[2]
+    finally:
+        s3.delete_bucket(Bucket=label)
 
 
 def test_function_event_host_is_lower_cased_without_port():
@@ -5597,7 +5644,7 @@ def test_multiple_set_cookie_headers_all_carried_through(cf_stack):
 
 def test_aws_owned_origin_host_refused_before_any_socket():
     origin = {
-        "domain_name": "abcd1234.execute-api.us-east-1.amazonaws.com.",  # trailing dot
+        "domain_name": "unknown.us-east-1.amazonaws.com.",  # trailing dot; no MiniStack service
         "origin_path": "", "custom_headers": [], "s3_bucket": None,
         "http_port": 80, "https_port": 443, "protocol_policy": "https-only",
     }
@@ -5702,7 +5749,7 @@ def test_forward_to_origin_timeout_raises_origin_timeout():
         "http_port": 1, "https_port": 443, "protocol_policy": "http-only", "read_timeout": 30,
     }
     with mock.patch("http.client.HTTPConnection") as mock_conn_cls:
-        mock_conn_cls.return_value.request.side_effect = TimeoutError("timed out")
+        mock_conn_cls.return_value.endheaders.side_effect = TimeoutError("timed out")
         with pytest.raises(cloudfront_svc.OriginTimeout):
             cloudfront_svc._forward_to_origin(
                 origin, "GET", "/anything", "", {}, b"", viewer_is_https=False,
@@ -5794,6 +5841,37 @@ def test_s3_origin_without_a_bucket_policy_grant_is_denied(cloudfront, s3):
     status, _headers, body = _get(dist["DomainName"], "/hello.txt")
     assert status == 403
     assert b"<Code>AccessDenied</Code>" in body
+
+
+def test_s3_origin_policy_on_source_account_allows_the_fetch(cloudfront, s3):
+    """An OAC fetch carries aws:SourceAccount, the distribution's account."""
+    suffix = _uuid_mod.uuid4().hex[:10]
+    bucket = f"cf-dp-s3-acct-{suffix}"
+    s3.create_bucket(Bucket=bucket)
+    s3.put_object(Bucket=bucket, Key="hello.txt", Body=b"hi")
+    dist = cloudfront.create_distribution(DistributionConfig={
+        "CallerReference": f"cf-dp-s3-acct-{suffix}", "Comment": "", "Enabled": True,
+        "Origins": {"Quantity": 1, "Items": [{
+            "Id": "s3-origin", "DomainName": f"{bucket}.s3.amazonaws.com",
+            "S3OriginConfig": {"OriginAccessIdentity": ""}, "OriginAccessControlId": "test-oac-id",
+        }]},
+        "DefaultCacheBehavior": {"TargetOriginId": "s3-origin", "ViewerProtocolPolicy": "allow-all",
+                                 "CachePolicyId": _CACHING_DISABLED},
+    })["Distribution"]
+    account = dist["ARN"].split(":")[4]
+
+    def policy(value):
+        s3.put_bucket_policy(Bucket=bucket, Policy=json.dumps({"Statement": [{
+            "Effect": "Allow", "Principal": {"Service": "cloudfront.amazonaws.com"},
+            "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::{bucket}/*",
+            "Condition": {"StringEquals": {"AWS:SourceAccount": value},
+                          "StringLike": {"AWS:SourceArn": f"arn:aws:cloudfront::{account}:distribution/*"}},
+        }]}))
+
+    policy(account)
+    assert _get(dist["DomainName"], "/hello.txt")[0] == 200
+    policy("999999999999")
+    assert _get(dist["DomainName"], "/hello.txt")[0] == 403
 
 
 def test_s3_origin_serves_bucket_object(cf_s3_stack):
@@ -6702,3 +6780,344 @@ def test_viewer_response_function_adds_cloudfront_server_when_the_origin_sends_n
     status, headers, _body = _get(dist_host, "/hello")
     assert status == 200
     assert {k.lower(): v for k, v in headers.items()}["server"] == "CloudFront"
+
+
+class _CompressOriginHandler(http.server.BaseHTTPRequestHandler):
+    """GET /<size>/<content-type with ~ for />/<status>[/<etag>|/encoded|/nolength] answers that object."""
+
+    def do_GET(self):
+        parts = self.path.strip("/").split("/")
+        size, ctype, status = int(parts[0]), parts[1].replace("~", "/"), int(parts[2])
+        extra = parts[3] if len(parts) > 3 else ""
+        body = b"a" * size
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("X-Seen-Accept-Encoding", self.headers.get("Accept-Encoding", "-"))
+        if extra == "encoded":
+            self.send_header("Content-Encoding", "identity")
+        elif extra.startswith("etag-"):
+            self.send_header("ETag", {"strong": '"abc"', "weak": 'W/"abc"', "invalid": "abc"}[extra[5:]])
+        if extra != "nolength":
+            self.send_header("Content-Length", str(size))
+        self.end_headers()
+        self.wfile.write(body)
+        if extra == "nolength":
+            self.close_connection = True
+
+    def log_message(self, format, *args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def cf_compress_stack(cloudfront):
+    server = http.server.HTTPServer(("127.0.0.1", 0), _CompressOriginHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    suffix = _uuid_mod.uuid4().hex[:10]
+    policy_id = cloudfront.create_cache_policy(CachePolicyConfig={
+        "Name": f"cf-compress-{suffix}", "MinTTL": 0, "DefaultTTL": 0, "MaxTTL": 0,
+        "ParametersInCacheKeyAndForwardedToOrigin": {
+            "EnableAcceptEncodingGzip": True, "EnableAcceptEncodingBrotli": True,
+            "HeadersConfig": {"HeaderBehavior": "none"}, "CookiesConfig": {"CookieBehavior": "none"},
+            "QueryStringsConfig": {"QueryStringBehavior": "none"},
+        },
+    })["CachePolicy"]["Id"]
+    hosts = {}
+    for name, behavior in (
+        ("policy", {"Compress": True, "CachePolicyId": policy_id}),
+        ("off", {"Compress": False, "CachePolicyId": policy_id}),
+        ("legacy", {"Compress": True, "MinTTL": 0, "ForwardedValues": {
+            "QueryString": False, "Cookies": {"Forward": "none"}}}),
+    ):
+        dist = cloudfront.create_distribution(DistributionConfig={
+            "CallerReference": f"cf-compress-{name}-{suffix}", "Comment": "", "Enabled": True,
+            "Origins": {"Quantity": 1, "Items": [{
+                "Id": "o", "DomainName": "127.0.0.1",
+                "CustomOriginConfig": {
+                    "HTTPPort": server.server_address[1], "HTTPSPort": 443, "OriginProtocolPolicy": "http-only",
+                    "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
+                    "OriginReadTimeout": 30, "OriginKeepaliveTimeout": 5,
+                },
+            }]},
+            "DefaultCacheBehavior": {"TargetOriginId": "o", "ViewerProtocolPolicy": "allow-all", **behavior},
+        })["Distribution"]
+        hosts[name] = dist["DomainName"]
+    try:
+        yield hosts
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def _compress_get(dist_host: str, path: str, accept_encoding: str | None = "gzip"):
+    conn = http.client.HTTPConnection("127.0.0.1", int(GATEWAY_PORT), timeout=10)
+    try:
+        conn.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", f"{dist_host}:{GATEWAY_PORT}")
+        if accept_encoding is not None:
+            conn.putheader("Accept-Encoding", accept_encoding)
+        conn.endheaders()
+        resp = conn.getresponse()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+    finally:
+        conn.close()
+
+
+def test_dataplane_compresses_with_gzip(cf_compress_stack):
+    """Compress: true gzips an eligible origin response and forwards only gzip/br to the origin."""
+    status, headers, body = _compress_get(cf_compress_stack["policy"], "/1000/application~json/200",
+                                          "deflate, gzip;q=1.0")
+    assert status == 200
+    assert headers["content-encoding"] == "gzip"
+    assert gzip.decompress(body) == b"a" * 1000
+    assert headers["x-seen-accept-encoding"] == "gzip"
+
+
+@pytest.mark.parametrize("dist,accept,seen", [
+    ("policy", "gzip, deflate, br", "br,gzip"),
+    ("policy", "deflate", "identity"),
+    ("policy", "gzip;q=0", "identity"),
+    ("policy", None, "-"),
+    ("off", "gzip, deflate, br", "br,gzip"),  # the cache policy normalizes it even without Compress
+    ("legacy", "gzip, br", "gzip"),
+])
+def test_dataplane_normalizes_accept_encoding_to_origin(cf_compress_stack, dist, accept, seen):
+    _, headers, _ = _compress_get(cf_compress_stack[dist], "/10/text~plain/200", accept)
+    assert headers["x-seen-accept-encoding"] == seen
+
+
+@pytest.mark.parametrize("path,accept", [
+    ("/999/application~json/200", "gzip"),                 # under 1,000 bytes
+    ("/1000/image~png/200", "gzip"),                       # not a listed Content-Type
+    ("/1000/application~json/500", "gzip"),                # status other than 200/403/404
+    ("/1000/application~json/200/encoded", "gzip"),        # origin already set Content-Encoding
+    ("/1000/application~json/200/nolength", "gzip"),       # no Content-Length
+    ("/1000/application~json/200", "deflate"),             # viewer takes neither gzip nor br
+    ("/1000/application~json/200", "gzip;q=0"),            # q=0 refuses gzip (observed on AWS)
+    ("/1000/application~json/200", None),
+])
+def test_dataplane_skips_compression(cf_compress_stack, path, accept):
+    _, headers, body = _compress_get(cf_compress_stack["policy"], path, accept)
+    assert headers.get("content-encoding") in (None, "identity")
+    assert len(body) == int(path.split("/")[1])
+
+
+def test_dataplane_compresses_403_and_404(cf_compress_stack):
+    for code in (403, 404):
+        status, headers, _ = _compress_get(cf_compress_stack["policy"], f"/1000/text~html/{code}")
+        assert status == code and headers["content-encoding"] == "gzip"
+
+
+def test_dataplane_no_compression_when_compress_false(cf_compress_stack):
+    _, headers, body = _compress_get(cf_compress_stack["off"], "/1000/application~json/200")
+    assert "content-encoding" not in headers and body == b"a" * 1000
+
+
+def test_dataplane_legacy_cache_settings_compress_gzip_only(cf_compress_stack):
+    _, headers, _ = _compress_get(cf_compress_stack["legacy"], "/1000/application~json/200", "br")
+    assert "content-encoding" not in headers
+    _, headers, _ = _compress_get(cf_compress_stack["legacy"], "/1000/application~json/200", "gzip, br")
+    assert headers["content-encoding"] == "gzip"
+
+
+@pytest.mark.parametrize("etag,expected", [("strong", 'W/"abc"'), ("weak", 'W/"abc"'), ("invalid", None)])
+def test_dataplane_compression_etag(cf_compress_stack, etag, expected):
+    _, headers, _ = _compress_get(cf_compress_stack["policy"], f"/1000/text~plain/200/etag-{etag}")
+    assert headers["content-encoding"] == "gzip"
+    assert headers.get("etag") == expected
+
+
+_KVS_FUNCTION = b"""import cf from 'cloudfront';
+const kvs = cf.kvs();
+async function handler(event) {
+  let missing = 'none';
+  try { await kvs.get('nope'); } catch (e) { missing = String(e); }
+  const meta = await kvs.meta();
+  const out = {
+    str: await kvs.get('route'),
+    json: (await kvs.get('cfg', { format: 'json' })).on,
+    bytes: (await kvs.get('route', { format: 'bytes' })).length,
+    has: await kvs.exists('route'),
+    hasNot: await kvs.exists('nope'),
+    missing: missing,
+    keyCount: meta.keyCount,
+    times: meta.creationDateTime instanceof Date && meta.lastUpdatedDateTime instanceof Date,
+  };
+  return { statusCode: 200, statusDescription: 'OK', headers: {}, body: JSON.stringify(out) };
+}
+"""
+
+
+def _kvs_function_distribution(cloudfront, cloudfront_kvs, runtime):
+    suffix = _uuid_mod.uuid4().hex[:10]
+    kvs_arn = cloudfront.create_key_value_store(Name=f"cfkvs-{suffix}")["KeyValueStore"]["ARN"]
+    etag = cloudfront_kvs.describe_key_value_store(KvsARN=kvs_arn)["ResponseMetadata"]["HTTPHeaders"]["etag"]
+    cloudfront_kvs.update_keys(KvsARN=kvs_arn, IfMatch=etag,
+                               Puts=[{"Key": "route", "Value": "/index.html"}, {"Key": "cfg", "Value": '{"on": true}'}])
+    name = f"cfkvs-fn-{suffix}"
+    created = cloudfront.create_function(
+        Name=name, FunctionCode=_KVS_FUNCTION,
+        FunctionConfig={"Comment": "", "Runtime": runtime,
+                        "KeyValueStoreAssociations": {"Quantity": 1, "Items": [{"KeyValueStoreARN": kvs_arn}]}})
+    fn_arn = cloudfront.publish_function(Name=name, IfMatch=created["ETag"])["FunctionSummary"][
+        "FunctionMetadata"]["FunctionARN"]
+    dist = cloudfront.create_distribution(DistributionConfig={
+        "CallerReference": f"cfkvs-{suffix}", "Comment": "", "Enabled": True,
+        "Origins": {"Quantity": 1, "Items": [{
+            "Id": "o", "DomainName": "127.0.0.1",
+            "CustomOriginConfig": {"HTTPPort": 9, "HTTPSPort": 443, "OriginProtocolPolicy": "http-only"},
+        }]},
+        "DefaultCacheBehavior": {
+            "TargetOriginId": "o", "ViewerProtocolPolicy": "allow-all", "CachePolicyId": _CACHING_DISABLED,
+            "FunctionAssociations": {"Quantity": 1, "Items": [{"FunctionARN": fn_arn, "EventType": "viewer-request"}]},
+        },
+    })["Distribution"]
+    return dist["DomainName"]
+
+
+def test_function_reads_its_key_value_store(cloudfront, cloudfront_kvs):
+    """cf.kvs() get/exists/meta read the associated key value store (runtime 2.0)."""
+    _skip_without_node()
+    status, _headers, body = _get(_kvs_function_distribution(cloudfront, cloudfront_kvs, "cloudfront-js-2.0"), "/")
+    assert status == 200
+    assert json.loads(body) == {"str": "/index.html", "json": True, "bytes": 11, "has": True, "hasNot": False,
+                                "missing": "Error: KeyNotFound", "keyCount": 2, "times": True}
+
+
+def test_function_without_key_value_store_cannot_open_one(cloudfront):
+    """Observed on AWS: cf.kvs() in a function with no associated store throws InternalError."""
+    _skip_without_node()
+    suffix = _uuid_mod.uuid4().hex[:10]
+    fn_arn = _create_function(cloudfront, f"cfnokvs-{suffix}", b"""import cf from 'cloudfront';
+async function handler(event) {
+  let out;
+  try { cf.kvs(); out = 'no error'; } catch (e) { out = String(e); }
+  return { statusCode: 200, statusDescription: 'OK', headers: {}, body: out };
+}
+""")
+    dist = cloudfront.create_distribution(DistributionConfig={
+        "CallerReference": f"cfnokvs-{suffix}", "Comment": "", "Enabled": True,
+        "Origins": {"Quantity": 1, "Items": [{
+            "Id": "o", "DomainName": "127.0.0.1",
+            "CustomOriginConfig": {"HTTPPort": 9, "HTTPSPort": 443, "OriginProtocolPolicy": "http-only"},
+        }]},
+        "DefaultCacheBehavior": {
+            "TargetOriginId": "o", "ViewerProtocolPolicy": "allow-all", "CachePolicyId": _CACHING_DISABLED,
+            "FunctionAssociations": {"Quantity": 1, "Items": [{"FunctionARN": fn_arn, "EventType": "viewer-request"}]},
+        },
+    })["Distribution"]
+    status, _headers, body = _get(dist["DomainName"], "/")
+    assert status == 200
+    assert body == b'InternalError: "cloudfront.kvs" module is not configured'
+
+
+def test_function_runtime_1_has_no_cloudfront_module(cloudfront, cloudfront_kvs):
+    _skip_without_node()
+    status, _headers, _body = _get(_kvs_function_distribution(cloudfront, cloudfront_kvs, "cloudfront-js-1.0"), "/")
+    assert status == 503
+
+
+def test_dataplane_http_1_0_drops_accept_encoding(cf_compress_stack):
+    """An HTTP/1.0 request loses its Accept-Encoding and is not compressed (Developer Guide, observed on AWS)."""
+    import socket
+    with socket.create_connection(("127.0.0.1", int(GATEWAY_PORT)), timeout=10) as sock:
+        sock.sendall((f"GET /1000/text~plain/200 HTTP/1.0\r\nHost: {cf_compress_stack['policy']}:{GATEWAY_PORT}\r\n"
+                      "Accept-Encoding: gzip\r\n\r\n").encode())
+        raw = b""
+        while chunk := sock.recv(65536):
+            raw += chunk
+    head, _, body = raw.partition(b"\r\n\r\n")
+    headers = {k.lower(): v for k, _, v in (line.decode().partition(": ") for line in head.split(b"\r\n")[1:])}
+    assert "content-encoding" not in headers
+    assert headers["x-seen-accept-encoding"] == "-"
+    assert body == b"a" * 1000
+
+
+def _error_page_dist(cloudfront):
+    config = _custom_origin_distribution_config(f"cf-err-{_uuid_mod.uuid4().hex[:10]}")
+    config["DefaultCacheBehavior"]["ViewerProtocolPolicy"] = "allow-all"
+    config["DefaultCacheBehavior"]["AllowedMethods"] = {
+        "Quantity": 2, "Items": ["GET", "HEAD"], "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}}
+    return cloudfront.create_distribution(DistributionConfig=config)["Distribution"]["DomainName"]
+
+
+@pytest.mark.parametrize("path", ["/%", "/api/%", "/a%2"])
+def test_bare_percent_in_the_path_answers_cloudfront_400(cloudfront, path):
+    """A real distribution answers a "%" without two hex digits with its own 400 page, 915 bytes."""
+    status, headers, body = _get(_error_page_dist(cloudfront), path)
+    assert (status, headers["X-Cache"], headers["Content-Type"]) == (400, "Error from cloudfront", "text/html")
+    assert b"<H1>400 ERROR</H1>" in body and b"\nBad request.\n" in body
+    assert len(body) == 915
+
+
+def test_method_error_page_is_the_real_page(cloudfront):
+    """The 403 page for a method the behavior does not allow is the 1053-byte page of a real distribution."""
+    status, headers, body = _get(_error_page_dist(cloudfront), "/", method="PROPFIND")
+    assert (status, headers["X-Cache"]) == (403, "Error from cloudfront")
+    assert len(body) == 1053
+    assert body.endswith(b"</PRE>\n<ADDRESS>\n</ADDRESS>\n</BODY></HTML>")
+
+
+# ---------------------------------------------------------------------------
+# Origin modification helpers (Developer Guide, "Helper methods for origin modification").
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def origin_helper_host(cloudfront, cf_backend):
+    """A distribution whose default origin is unreachable and whose viewer-request function picks the
+    origin by the first path segment, which it then removes."""
+    suffix = _uuid_mod.uuid4().hex[:10]
+    api_host = cf_backend["origin_domain"].replace(".localhost", ".us-east-1.amazonaws.com")
+    fn_arn = _create_function(cloudfront, f"cf-origin-helpers-{suffix}", f"""import cf from 'cloudfront';
+function handler(event) {{
+  const helper = event.request.uri.split('/')[1];
+  event.request.uri = event.request.uri.slice(helper.length + 1);
+  if (helper === 'update') cf.updateRequestOrigin({{ domainName: '{api_host}', originPath: '/up',
+    customHeaders: {{ 'x-picked': 'update' }}, customOriginConfig: {{ port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] }} }});
+  if (helper === 'unserved') cf.updateRequestOrigin({{ domainName: 'unknown.us-east-1.amazonaws.com' }});
+  if (helper === 'select') cf.selectRequestOriginById('api');
+  if (helper === 'missing') cf.selectRequestOriginById('no-such-origin');
+  if (helper === 'group') cf.createRequestOriginGroup({{ originIds: [{{ originId: 'api' }}, {{ originId: 'api-b' }}],
+    failoverCriteria: {{ statusCodes: [500] }} }});
+  return event.request;
+}}
+""".encode())
+    api = {"CustomOriginConfig": {"HTTPPort": int(GATEWAY_PORT), "HTTPSPort": 443, "OriginProtocolPolicy": "http-only"},
+           "DomainName": cf_backend["origin_domain"]}
+    origins = [{"Id": "dead", "DomainName": "127.0.0.1",
+                "CustomOriginConfig": {"HTTPPort": 9, "HTTPSPort": 443, "OriginProtocolPolicy": "http-only"}},
+               {"Id": "api", **api}, {"Id": "api-b", "OriginPath": "/b", **api}]
+    return cloudfront.create_distribution(DistributionConfig={
+        "CallerReference": f"cf-origin-helpers-{suffix}", "Comment": "", "Enabled": True,
+        "Origins": {"Quantity": len(origins), "Items": origins},
+        "DefaultCacheBehavior": {
+            "TargetOriginId": "dead", "ViewerProtocolPolicy": "allow-all", "CachePolicyId": _CACHING_DISABLED,
+            "FunctionAssociations": {"Quantity": 1, "Items": [{"FunctionARN": fn_arn, "EventType": "viewer-request"}]},
+        },
+    })["Distribution"]["DomainName"]
+
+
+def test_update_request_origin_reaches_an_execute_api_host_this_ministack_serves(origin_helper_host, cf_backend):
+    _skip_without_node()
+    status, _headers, body = _get(origin_helper_host, "/update/x")
+    assert status == 200, body
+    echoed = json.loads(body)
+    assert echoed["path"] == "/up/x"
+    assert echoed["headers"]["x-picked"] == "update"
+    assert echoed["headers"]["host"] == cf_backend["origin_domain"].replace(".localhost", ".us-east-1.amazonaws.com")
+    assert _get(origin_helper_host, "/unserved/x")[0] == 502
+
+
+def test_select_request_origin_by_id_and_origin_group_failover(origin_helper_host):
+    _skip_without_node()
+    status, _headers, body = _get(origin_helper_host, "/select/x")
+    assert (status, json.loads(body)["path"]) == (200, "/x")
+    assert _get(origin_helper_host, "/missing/x")[0] == 502
+    status, _headers, body = _get(origin_helper_host, "/group/status/500")
+    assert (status, json.loads(body)["path"]) == (200, "/b/status/500")
+    status, _headers, body = _get(origin_helper_host, "/group/x")
+    assert (status, json.loads(body)["path"]) == (200, "/x")
+    # Origin failover applies to GET, HEAD and OPTIONS only.
+    assert _get(origin_helper_host, "/group/status/500", method="POST")[0] == 500

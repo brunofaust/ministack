@@ -21,6 +21,7 @@ import os
 import re
 import time
 import unicodedata
+import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 from urllib.parse import parse_qs
@@ -46,6 +47,8 @@ _alarms = AccountRegionScopedDict()
 _composite_alarms = AccountRegionScopedDict()
 # Composite alarm name -> names of its children that changed state since its last transition, newest first.
 _composite_triggers = AccountRegionScopedDict()
+# Metric alarm name -> the metric id its EventBridge events carry; a new one on every PutMetricAlarm.
+_event_metric_ids = AccountRegionScopedDict()
 # Alarm state-change history, per-account+region. Stored under a single key
 # "entries" so the standard list manipulation still applies to the caller's scope.
 _alarm_history = AccountRegionScopedDict()
@@ -118,6 +121,7 @@ def get_state():
         "alarms": copy.deepcopy(_alarms),
         "composite_alarms": copy.deepcopy(_composite_alarms),
         "composite_triggers": copy.deepcopy(_composite_triggers),
+        "event_metric_ids": copy.deepcopy(_event_metric_ids),
         "alarm_history": copy.deepcopy(_alarm_history),
         "dashboards": copy.deepcopy(_dashboards),
         "resource_tags": copy.deepcopy(_resource_tags),
@@ -134,6 +138,7 @@ def _restore_state(data):
         _alarms.update(data.get("alarms", {}))
         _composite_alarms.update(data.get("composite_alarms", {}))
         _composite_triggers.update(data.get("composite_triggers", {}))
+        _event_metric_ids.update(data.get("event_metric_ids", {}))
         _alarm_history.update(data.get("alarm_history", {}))
         _dashboards.update(data.get("dashboards", {}))
         _resource_tags.update(data.get("resource_tags", {}))
@@ -338,11 +343,14 @@ def _evaluate_alarm(alarm):
     new_state = "ALARM" if breaching else "OK"
     if old_state != new_state:
         reason = f"Threshold Crossed: {stat_name} {val} {op} {threshold}"
+        previous = _event_state(alarm)
         alarm["StateValue"] = new_state
         alarm["StateReason"] = reason
+        alarm.pop("StateReasonData", None)
         alarm["StateUpdatedTimestamp"] = int(time.time())
         _record_history(alarm["AlarmName"], old_state, new_state, reason)
         _dispatch_alarm_actions(alarm, old_state, new_state, reason)
+        _alarm_state_changed(alarm, previous)
         _evaluate_parent_alarms(alarm)
 
 
@@ -494,6 +502,105 @@ def _dispatch_alarm_actions(alarm, old_state, new_state, reason):
             _sns._fanout(topic_arn, new_uuid(), message, subject)
         except Exception:
             logger.exception("alarm actions: SNS fanout failed for %s", topic_arn)
+
+
+# EventBridge service events (source aws.cloudwatch), in the shapes captured on AWS (2026-11-26).
+def _event_ts(epoch):
+    at = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    return at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}+0000"
+
+
+def _event_state(alarm, reason=True):
+    state = {"value": alarm["StateValue"]}
+    if reason and alarm.get("StateReason"):
+        state["reason"] = alarm["StateReason"]
+    if reason and alarm.get("StateReasonData"):
+        state["reasonData"] = alarm["StateReasonData"]
+    state["timestamp"] = _event_ts(alarm.get("StateUpdatedTimestamp") or time.time())
+    return state
+
+
+def _event_metrics(alarm):
+    if alarm.get("Metrics"):
+        metrics = []
+        for query in alarm["Metrics"]:
+            item = {"id": query.get("Id")}
+            stat = query.get("MetricStat")
+            if stat:
+                metric = stat.get("Metric") or {}
+                item["metricStat"] = {
+                    "metric": {"namespace": metric.get("Namespace"), "name": metric.get("MetricName"),
+                               "dimensions": {d["Name"]: d["Value"] for d in metric.get("Dimensions") or []}},
+                    "period": stat.get("Period"), "stat": stat.get("Stat")}
+                if stat.get("Unit"):
+                    item["metricStat"]["unit"] = stat["Unit"]
+            if query.get("Expression"):
+                item["expression"] = query["Expression"]
+            if query.get("Label"):
+                item["label"] = query["Label"]
+            item["returnData"] = query.get("ReturnData", True)
+            metrics.append(item)
+        return metrics
+    stat = {"metric": {"namespace": alarm.get("Namespace"), "name": alarm.get("MetricName"),
+                       "dimensions": {d["Name"]: d["Value"] for d in alarm.get("Dimensions") or []}},
+            "period": alarm.get("Period"), "stat": alarm.get("ExtendedStatistic") or alarm.get("Statistic")}
+    if alarm.get("Unit"):
+        stat["unit"] = alarm["Unit"]
+    metric_id = _event_metric_ids.setdefault(alarm["AlarmName"], str(uuid.uuid4()))
+    return [{"id": metric_id, "metricStat": stat, "returnData": True}]
+
+
+def _event_configuration(alarm, full=True):
+    composite = "AlarmRule" in alarm
+    config = {"alarmRule": alarm["AlarmRule"]} if composite else {}
+    if not composite and full:
+        config["evaluationPeriods"] = alarm.get("EvaluationPeriods")
+        if alarm.get("DatapointsToAlarm") is not None:
+            config["datapointsToAlarm"] = alarm["DatapointsToAlarm"]
+        if alarm.get("Threshold") is not None:
+            config["threshold"] = float(alarm["Threshold"])
+        config["comparisonOperator"] = alarm.get("ComparisonOperator")
+        if alarm.get("TreatMissingData") not in (None, "missing"):
+            config["treatMissingData"] = alarm["TreatMissingData"]
+    if not composite:
+        config["metrics"] = _event_metrics(alarm)
+    if full:
+        config["alarmName"] = alarm["AlarmName"]
+    if alarm.get("AlarmDescription"):
+        config["description"] = alarm["AlarmDescription"]
+    if full:
+        config["actionsEnabled"] = alarm.get("ActionsEnabled", True)
+        config["timestamp"] = _event_ts(alarm.get("AlarmConfigurationUpdatedTimestamp") or time.time())
+        for key, field in (("okActions", "OKActions"), ("alarmActions", "AlarmActions"),
+                           ("insufficientDataActions", "InsufficientDataActions")):
+            config[key] = list(alarm.get(field) or [])
+    return config
+
+
+def _emit_alarm_event(alarm, detail_type, detail):
+    try:
+        from ministack.services import eventbridge
+        eventbridge._put_events({"Entries": [{
+            "Source": "aws.cloudwatch", "DetailType": detail_type, "Detail": json.dumps(detail),
+            "Resources": [alarm["AlarmArn"]]}]}, allow_aws_source=True)
+    except Exception:
+        logger.warning("alarm event for %s failed", alarm.get("AlarmName"), exc_info=True)
+
+
+def _alarm_state_changed(alarm, previous):
+    _emit_alarm_event(alarm, "CloudWatch Alarm State Change", {
+        "alarmName": alarm["AlarmName"], "state": _event_state(alarm), "previousState": previous,
+        "configuration": _event_configuration(alarm, full=False)})
+
+
+def _alarm_configuration_changed(alarm, operation, previous=None):
+    # A delete reports a metric alarm's state with its reason; create, update and a composite's delete do not.
+    detail = {"alarmName": alarm["AlarmName"], "operation": operation,
+              "state": _event_state(alarm, reason=operation == "delete" and "AlarmRule" not in alarm),
+              "configuration": _event_configuration(alarm)}
+    if previous is not None:
+        detail["previousConfiguration"] = _event_configuration(previous)
+    _emit_alarm_event(alarm, "CloudWatch Alarm Configuration Change", detail)
 
 
 # ---------------------------------------------------------------------------
@@ -695,10 +802,13 @@ def _list_metrics(params, cbor_data, is_cbor, is_json=False):
 
         result.append({"Namespace": ns, "MetricName": mn, "Dimensions": dims})
 
-    if is_cbor:
-        return _cbor_ok({"Metrics": result})
-    if is_json:
-        return _json_ok({"Metrics": result})
+    token = cbor_data.get("NextToken") if (is_cbor or is_json) else _p(params, "NextToken")
+    result, next_token = _cw_page(result, token, 500)
+    if is_cbor or is_json:
+        out = {"Metrics": result}
+        if next_token:
+            out["NextToken"] = next_token
+        return _cbor_ok(out) if is_cbor else _json_ok(out)
 
     members = ""
     for item in result:
@@ -714,7 +824,8 @@ def _list_metrics(params, cbor_data, is_cbor, is_json=False):
     return _xml(
         200,
         "ListMetricsResponse",
-        f"<ListMetricsResult><Metrics>{members}</Metrics></ListMetricsResult>",
+        f"<ListMetricsResult><Metrics>{members}</Metrics>"
+        f"{f'<NextToken>{next_token}</NextToken>' if next_token else ''}</ListMetricsResult>",
     )
 
 
@@ -990,9 +1101,15 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
         alarm = {
             "AlarmName": name,
             "AlarmArn": f"arn:aws:cloudwatch:{get_region()}:{get_account_id()}:alarm:{name}",
-            "AlarmDescription": cbor_data.get("AlarmDescription", ""),
+            "AlarmDescription": cbor_data.get("AlarmDescription"),
+            "MetricName": cbor_data.get("MetricName"),
+            "Namespace": cbor_data.get("Namespace"),
+            "Statistic": cbor_data.get("Statistic", "Average"),
+            "ExtendedStatistic": cbor_data.get("ExtendedStatistic"),
+            "Period": int(cbor_data.get("Period", 60)),
             "EvaluationPeriods": int(cbor_data.get("EvaluationPeriods", 1)),
             "DatapointsToAlarm": _optional_int(cbor_data.get("DatapointsToAlarm")),
+            "Threshold": float(cbor_data.get("Threshold", 0)),
             "ComparisonOperator": cbor_data.get("ComparisonOperator"),
             "TreatMissingData": cbor_data.get("TreatMissingData", "missing"),
             "StateValue": _alarms[name]["StateValue"]
@@ -1008,25 +1125,14 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
             "AlarmActions": cbor_data.get("AlarmActions", []),
             "OKActions": cbor_data.get("OKActions", []),
             "InsufficientDataActions": cbor_data.get("InsufficientDataActions", []),
+            "Dimensions": cbor_data.get("Dimensions", []),
+            "Unit": cbor_data.get("Unit"),
             "AlarmConfigurationUpdatedTimestamp": int(time.time()),
+            "EvaluateLowSampleCountPercentile": cbor_data.get("EvaluateLowSampleCountPercentile"),
+            "Metrics": cbor_data.get("Metrics"),
+            "ThresholdMetricId": cbor_data.get("ThresholdMetricId"),
         }
-        if "Statistic" in cbor_data:
-            alarm["Statistic"] = cbor_data["Statistic"]
-        if "Period" in cbor_data:
-            alarm["Period"] = int(cbor_data["Period"])
-        if "Threshold" in cbor_data:
-            alarm["Threshold"] = float(cbor_data["Threshold"])
-        for field in (
-            "MetricName",
-            "Namespace",
-            "Metrics",
-            "ExtendedStatistic",
-            "Dimensions",
-            "Unit",
-            "ThresholdMetricId",
-        ):
-            if field in cbor_data:
-                alarm[field] = cbor_data[field]
+        sent = {k for k in ("Statistic", "Period", "Threshold") if cbor_data.get(k) is not None}
     else:
         name = _p(params, "AlarmName")
         dims = []
@@ -1052,9 +1158,15 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
         alarm = {
             "AlarmName": name,
             "AlarmArn": f"arn:aws:cloudwatch:{get_region()}:{get_account_id()}:alarm:{name}",
-            "AlarmDescription": _p(params, "AlarmDescription"),
+            "AlarmDescription": _p(params, "AlarmDescription") or None,
+            "MetricName": _p(params, "MetricName") or None,
+            "Namespace": _p(params, "Namespace") or None,
+            "Statistic": _p(params, "Statistic") or "Average",
+            "ExtendedStatistic": _p(params, "ExtendedStatistic") or None,
+            "Period": int(_p(params, "Period") or "60"),
             "EvaluationPeriods": int(_p(params, "EvaluationPeriods") or "1"),
             "DatapointsToAlarm": _optional_int(_p(params, "DatapointsToAlarm") or None),
+            "Threshold": float(_p(params, "Threshold") or "0"),
             "ComparisonOperator": _p(params, "ComparisonOperator"),
             "TreatMissingData": _p(params, "TreatMissingData") or "missing",
             "StateValue": _alarms[name]["StateValue"]
@@ -1069,29 +1181,26 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
             "ActionsEnabled": _p(params, "ActionsEnabled") != "false",
             "AlarmActions": alarm_actions,
             "OKActions": ok_actions,
-            "InsufficientDataActions": [],
+            "InsufficientDataActions": _query_list(params, "InsufficientDataActions"),
+            "Dimensions": dims,
+            "Unit": _p(params, "Unit") or None,
             "AlarmConfigurationUpdatedTimestamp": int(time.time()),
+            "EvaluateLowSampleCountPercentile": _p(params, "EvaluateLowSampleCountPercentile") or None,
+            "Metrics": _query_metric_data_queries(params, "Metrics") or None,
+            "ThresholdMetricId": _p(params, "ThresholdMetricId") or None,
         }
-        if statistic := _p(params, "Statistic"):
-            alarm["Statistic"] = statistic
-        if period := _p(params, "Period"):
-            alarm["Period"] = int(period)
-        if threshold := _p(params, "Threshold"):
-            alarm["Threshold"] = float(threshold)
-        if threshold_metric_id := _p(params, "ThresholdMetricId"):
-            alarm["ThresholdMetricId"] = threshold_metric_id
-        if metric_name := _p(params, "MetricName"):
-            alarm["MetricName"] = metric_name
-        if namespace := _p(params, "Namespace"):
-            alarm["Namespace"] = namespace
-        if extended_statistic := _p(params, "ExtendedStatistic"):
-            alarm["ExtendedStatistic"] = extended_statistic
-        if dims:
-            alarm["Dimensions"] = dims
-        if unit := _p(params, "Unit"):
-            alarm["Unit"] = unit
-        if metrics := _query_metric_data_queries(params, "Metrics"):
-            alarm["Metrics"] = metrics
+        sent = {k for k in ("Statistic", "Period", "Threshold") if _p(params, k)}
+
+    # Statistic and Period describe a single-metric alarm; a percentile or metric-math alarm has none.
+    if "Statistic" not in sent and (alarm["ExtendedStatistic"] or alarm["Metrics"]):
+        del alarm["Statistic"]
+    if "Period" not in sent and alarm["Metrics"]:
+        del alarm["Period"]
+    if "Threshold" not in sent and alarm["Metrics"]:
+        del alarm["Threshold"]
+    for key in ("ExtendedStatistic", "EvaluateLowSampleCountPercentile", "Metrics", "ThresholdMetricId"):
+        if alarm[key] is None:
+            del alarm[key]
 
     is_new = name not in _alarms
     tags = _alarm_request_tags(params, cbor_data, is_cbor, is_json)
@@ -1103,7 +1212,9 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
     if alarm["DatapointsToAlarm"] is None:
         del alarm["DatapointsToAlarm"]
 
+    existing = _alarms.get(name)
     _alarms[name] = alarm
+    _event_metric_ids[name] = str(uuid.uuid4())
     # Tags apply on create only; a key sent twice keeps its last value.
     if is_new and tags:
         _resource_tags[alarm["AlarmArn"]] = {t["Key"]: t["Value"] for t in tags}
@@ -1115,6 +1226,7 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
             "INSUFFICIENT_DATA",
             "Unchecked: Initial alarm creation",
         )
+    _alarm_configuration_changed(alarm, "create" if is_new else "update", existing)
 
     _evaluate_alarm(alarm)
 
@@ -1499,6 +1611,7 @@ def _transition_composite(alarm, new_state, reason, triggers, seen=frozenset()):
             })
     reason_data = {"triggeringAlarms": triggering}
     old_state = alarm["StateValue"]
+    previous = _event_state(alarm)
     now = int(time.time())
     alarm["StateValue"] = new_state
     alarm["StateReason"] = reason
@@ -1508,6 +1621,7 @@ def _transition_composite(alarm, new_state, reason, triggers, seen=frozenset()):
     _composite_triggers.pop(alarm["AlarmName"], None)
     _record_history(alarm["AlarmName"], old_state, new_state, reason, "CompositeAlarm", reason_data)
     _dispatch_alarm_actions(alarm, old_state, new_state, reason)
+    _alarm_state_changed(alarm, previous)
     _evaluate_parent_alarms(alarm, seen)
 
 
@@ -1532,19 +1646,66 @@ def _evaluate_parent_alarms(child, seen=frozenset()):
             _transition_composite(parent, new_state, reason, [n for n in pending if n in agree], seen)
 
 
+_SUPPRESSOR_KEYS = ("ActionsSuppressor", "ActionsSuppressorWaitPeriod", "ActionsSuppressorExtensionPeriod")
+
+
+def _query_list(params, prefix):
+    out = []
+    while _p(params, f"{prefix}.member.{len(out) + 1}"):
+        out.append(_p(params, f"{prefix}.member.{len(out) + 1}"))
+    return out
+
+
+def _query_metric_data_queries(params, prefix):
+    """MetricDataQuery list from Query-protocol params."""
+    queries = []
+    while _p(params, f"{prefix}.member.{len(queries) + 1}.Id"):
+        base = f"{prefix}.member.{len(queries) + 1}"
+        q = {"Id": _p(params, f"{base}.Id")}
+        if _p(params, f"{base}.MetricStat.Metric.MetricName") or _p(params, f"{base}.MetricStat.Stat"):
+            metric = {}
+            for key in ("Namespace", "MetricName"):
+                if _p(params, f"{base}.MetricStat.Metric.{key}"):
+                    metric[key] = _p(params, f"{base}.MetricStat.Metric.{key}")
+            dims = []
+            while _p(params, f"{base}.MetricStat.Metric.Dimensions.member.{len(dims) + 1}.Name"):
+                dbase = f"{base}.MetricStat.Metric.Dimensions.member.{len(dims) + 1}"
+                dims.append({"Name": _p(params, f"{dbase}.Name"), "Value": _p(params, f"{dbase}.Value")})
+            if dims:
+                metric["Dimensions"] = dims
+            stat = {"Metric": metric}
+            if _p(params, f"{base}.MetricStat.Period"):
+                stat["Period"] = int(_p(params, f"{base}.MetricStat.Period"))
+            if _p(params, f"{base}.MetricStat.Stat"):
+                stat["Stat"] = _p(params, f"{base}.MetricStat.Stat")
+            if _p(params, f"{base}.MetricStat.Unit"):
+                stat["Unit"] = _p(params, f"{base}.MetricStat.Unit")
+            q["MetricStat"] = stat
+        for key in ("Expression", "Label", "AccountId"):
+            if _p(params, f"{base}.{key}"):
+                q[key] = _p(params, f"{base}.{key}")
+        if _p(params, f"{base}.ReturnData"):
+            q["ReturnData"] = _p(params, f"{base}.ReturnData") == "true"
+        if _p(params, f"{base}.Period"):
+            q["Period"] = int(_p(params, f"{base}.Period"))
+        queries.append(q)
+    return queries
+
+
 def _put_composite_alarm(params, cbor_data, is_cbor, is_json=False):
     if is_cbor or is_json:
         name = cbor_data.get("AlarmName", "")
         alarm_rule = cbor_data.get("AlarmRule", "")
-        desc = cbor_data.get("AlarmDescription", "")
+        desc = cbor_data.get("AlarmDescription")
         actions_enabled = cbor_data.get("ActionsEnabled", True)
         alarm_actions = cbor_data.get("AlarmActions", [])
         ok_actions = cbor_data.get("OKActions", [])
         insuff_actions = cbor_data.get("InsufficientDataActions", [])
+        suppressor = {k: cbor_data.get(k) for k in _SUPPRESSOR_KEYS}
     else:
         name = _p(params, "AlarmName")
         alarm_rule = _p(params, "AlarmRule")
-        desc = _p(params, "AlarmDescription")
+        desc = _p(params, "AlarmDescription") or None
         actions_enabled = _p(params, "ActionsEnabled") != "false"
         alarm_actions = []
         ai = 1
@@ -1561,6 +1722,10 @@ def _put_composite_alarm(params, cbor_data, is_cbor, is_json=False):
         while _p(params, f"InsufficientDataActions.member.{ii}"):
             insuff_actions.append(_p(params, f"InsufficientDataActions.member.{ii}"))
             ii += 1
+        suppressor = {k: _p(params, k) or None for k in _SUPPRESSOR_KEYS}
+        for k in ("ActionsSuppressorWaitPeriod", "ActionsSuppressorExtensionPeriod"):
+            if suppressor[k] is not None:
+                suppressor[k] = int(suppressor[k])
 
     # Tags are checked before the rule and stored on create only.
     is_new = name not in _composite_alarms
@@ -1601,6 +1766,7 @@ def _put_composite_alarm(params, cbor_data, is_cbor, is_json=False):
         "InsufficientDataActions": insuff_actions,
         "AlarmConfigurationUpdatedTimestamp": int(time.time()),
     }
+    alarm.update({k: v for k, v in suppressor.items() if v is not None})
     # An update keeps the state; the new rule is evaluated at once and moves it only when the result differs.
     if existing:
         for key in ("StateValue", "StateReason", "StateReasonData", "StateUpdatedTimestamp",
@@ -1610,6 +1776,7 @@ def _put_composite_alarm(params, cbor_data, is_cbor, is_json=False):
     _composite_alarms[name] = alarm
     if is_new and tags:
         _resource_tags[alarm["AlarmArn"]] = {t["Key"]: t["Value"] for t in tags}
+    _alarm_configuration_changed(alarm, "update" if existing else "create", existing)
     new_state = _composite_rule_state(alarm)
     if not existing or new_state != alarm["StateValue"]:
         verb = "was updated and its new alarm rule evaluates to" if existing else \
@@ -1730,60 +1897,14 @@ def _describe_alarms(params, cbor_data, is_cbor, is_json=False):
             result["NextToken"] = token
         return _cbor_ok(result)
     if is_json:
-        result = {"MetricAlarms": metric_alarms, "CompositeAlarms": composite_results}
+        result = {"MetricAlarms": [_cbor_strip_none(a) for a in metric_alarms],
+                  "CompositeAlarms": [_cbor_strip_none(a) for a in composite_results]}
         if token:
             result["NextToken"] = token
         return _json_ok(result)
 
-    metric_members = ""
-    for alarm in metric_alarms:
-        optional_fields = "".join(
-            f"<{field}>{alarm[field]}</{field}>"
-            for field in (
-                "MetricName",
-                "Namespace",
-                "Statistic",
-                "ExtendedStatistic",
-                "Period",
-                "Unit",
-                "Threshold",
-                "ThresholdMetricId",
-            )
-            if field in alarm
-        )
-        if "Dimensions" in alarm:
-            dimensions = "".join(
-                f"<member><Name>{dimension['Name']}</Name>"
-                f"<Value>{dimension.get('Value', '')}</Value></member>"
-                for dimension in alarm["Dimensions"]
-            )
-            optional_fields += f"<Dimensions>{dimensions}</Dimensions>"
-        metrics = "".join(
-            _metric_data_query_xml(query) for query in alarm.get("Metrics", [])
-        )
-        if metrics:
-            optional_fields += f"<Metrics>{metrics}</Metrics>"
-        metric_members += (
-            f"<member><AlarmName>{alarm['AlarmName']}</AlarmName>"
-            f"<AlarmArn>{alarm['AlarmArn']}</AlarmArn>"
-            f"<StateValue>{alarm['StateValue']}</StateValue>{optional_fields}"
-            f"<ComparisonOperator>{alarm.get('ComparisonOperator','')}</ComparisonOperator>"
-            f"<EvaluationPeriods>{alarm.get('EvaluationPeriods','')}</EvaluationPeriods>"
-            + (
-                f"<DatapointsToAlarm>{alarm['DatapointsToAlarm']}</DatapointsToAlarm>"
-                if "DatapointsToAlarm" in alarm
-                else ""
-            )
-            + f"<StateReason>{alarm.get('StateReason','')}</StateReason></member>"
-        )
-    comp_members = "".join(
-        f"<member><AlarmName>{a['AlarmName']}</AlarmName><AlarmArn>{a['AlarmArn']}</AlarmArn>"
-        f"<AlarmRule>{a.get('AlarmRule','')}</AlarmRule>"
-        f"<StateValue>{a.get('StateValue','')}</StateValue>"
-        f"<StateReason>{a.get('StateReason','')}</StateReason>"
-        f"</member>"
-        for a in composite_results
-    )
+    metric_members = "".join(_xml_alarm(a, _METRIC_ALARM_MEMBERS) for a in metric_alarms)
+    comp_members = "".join(_xml_alarm(a, _COMPOSITE_ALARM_MEMBERS) for a in composite_results)
     return _xml(
         200,
         "DescribeAlarmsResponse",
@@ -1793,6 +1914,41 @@ def _describe_alarms(params, cbor_data, is_cbor, is_json=False):
         f"{f'<NextToken>{token}</NextToken>' if token else ''}"
         f"</DescribeAlarmsResult>",
     )
+
+
+_METRIC_ALARM_MEMBERS = (
+    "AlarmName", "AlarmArn", "AlarmDescription", "AlarmConfigurationUpdatedTimestamp", "ActionsEnabled",
+    "OKActions", "AlarmActions", "InsufficientDataActions", "StateValue", "StateReason", "StateReasonData",
+    "StateUpdatedTimestamp", "MetricName", "Namespace", "Statistic", "ExtendedStatistic", "Dimensions",
+    "Period", "Unit", "EvaluationPeriods", "DatapointsToAlarm", "Threshold", "ComparisonOperator",
+    "TreatMissingData", "EvaluateLowSampleCountPercentile", "Metrics", "ThresholdMetricId", "EvaluationState",
+    "StateTransitionedTimestamp",
+)
+_COMPOSITE_ALARM_MEMBERS = (
+    "ActionsEnabled", "AlarmActions", "AlarmArn", "AlarmConfigurationUpdatedTimestamp", "AlarmDescription",
+    "AlarmName", "AlarmRule", "InsufficientDataActions", "OKActions", "StateReason", "StateReasonData",
+    "StateUpdatedTimestamp", "StateValue", "StateTransitionedTimestamp", "ActionsSuppressedBy",
+    "ActionsSuppressedReason", "ActionsSuppressor", "ActionsSuppressorWaitPeriod",
+    "ActionsSuppressorExtensionPeriod",
+)
+
+
+def _xml_value(key, value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if key.endswith("Timestamp") and isinstance(value, (int, float)):
+        return _ts_iso(value)
+    if isinstance(value, dict):
+        return "".join(f"<{k}>{_xml_value(k, v)}</{k}>" for k, v in value.items() if v is not None)
+    if isinstance(value, list):
+        return "".join(f"<member>{_xml_value(key, v)}</member>" for v in value)
+    return _xml_escape(str(value))
+
+
+def _xml_alarm(alarm, members):
+    return "<member>" + "".join(
+        f"<{k}>{_xml_value(k, alarm[k])}</{k}>" for k in members if alarm.get(k) is not None
+    ) + "</member>"
 
 
 # ---------------------------------------------------------------------------
@@ -1817,13 +1973,9 @@ def _describe_alarms_for_metric(params, cbor_data, is_cbor, is_json=False):
     if is_cbor:
         return _cbor_ok({"MetricAlarms": [_cbor_alarm(a) for a in result]})
     if is_json:
-        return _json_ok({"MetricAlarms": result})
+        return _json_ok({"MetricAlarms": [_cbor_strip_none(a) for a in result]})
 
-    members = "".join(
-        f"<member><AlarmName>{a['AlarmName']}</AlarmName><AlarmArn>{a['AlarmArn']}</AlarmArn>"
-        f"<StateValue>{a['StateValue']}</StateValue></member>"
-        for a in result
-    )
+    members = "".join(_xml_alarm(a, _METRIC_ALARM_MEMBERS) for a in result)
     return _xml(
         200,
         "DescribeAlarmsForMetricResponse",
@@ -1954,8 +2106,10 @@ def _delete_alarms(params, cbor_data, is_cbor, is_json=False):
             )
 
     for n in names:
-        _alarms.pop(n, None)
-        _composite_alarms.pop(n, None)
+        gone = _alarms.pop(n, None) or _composite_alarms.pop(n, None)
+        if gone:
+            _alarm_configuration_changed(gone, "delete")
+            _event_metric_ids.pop(n, None)
         _composite_triggers.pop(n, None)
         _resource_tags.pop(f"arn:aws:cloudwatch:{get_region()}:{get_account_id()}:alarm:{n}", None)
 
@@ -1964,6 +2118,15 @@ def _delete_alarms(params, cbor_data, is_cbor, is_json=False):
     if is_json:
         return _json_ok({})
     return _xml(200, "DeleteAlarmsResponse", "")
+
+
+def _set_actions_enabled(alarm, enabled):
+    if alarm is None:
+        return
+    previous = dict(alarm)
+    alarm["ActionsEnabled"] = enabled
+    alarm["AlarmConfigurationUpdatedTimestamp"] = int(time.time())
+    _alarm_configuration_changed(alarm, "update", previous)
 
 
 def _enable_alarm_actions(params, cbor_data, is_cbor, is_json=False):
@@ -1976,10 +2139,7 @@ def _enable_alarm_actions(params, cbor_data, is_cbor, is_json=False):
             if _p(params, f"AlarmNames.member.{i}")
         ]
     for n in names:
-        if n in _alarms:
-            _alarms[n]["ActionsEnabled"] = True
-        if n in _composite_alarms:
-            _composite_alarms[n]["ActionsEnabled"] = True
+        _set_actions_enabled(_alarms.get(n) or _composite_alarms.get(n), True)
     if is_cbor:
         return _cbor_ok({})
     if is_json:
@@ -1997,10 +2157,7 @@ def _disable_alarm_actions(params, cbor_data, is_cbor, is_json=False):
             if _p(params, f"AlarmNames.member.{i}")
         ]
     for n in names:
-        if n in _alarms:
-            _alarms[n]["ActionsEnabled"] = False
-        if n in _composite_alarms:
-            _composite_alarms[n]["ActionsEnabled"] = False
+        _set_actions_enabled(_alarms.get(n) or _composite_alarms.get(n), False)
     if is_cbor:
         return _cbor_ok({})
     if is_json:
@@ -2033,13 +2190,16 @@ def _set_alarm_state(params, cbor_data, is_cbor, is_json=False):
 
     is_composite = name not in _alarms
     old_state = alarm["StateValue"]
-    alarm["StateValue"] = new_state
-    alarm["StateReason"] = reason
-    if reason_data:
-        alarm["StateReasonData"] = reason_data
-    elif is_composite:
-        alarm.pop("StateReasonData", None)
-    alarm["StateUpdatedTimestamp"] = int(time.time())
+    previous = _event_state(alarm)
+    # A metric alarm already in that state keeps its reason, reason data and timestamp.
+    if is_composite or old_state != new_state:
+        alarm["StateValue"] = new_state
+        alarm["StateReason"] = reason
+        if reason_data:
+            alarm["StateReasonData"] = reason_data
+        else:
+            alarm.pop("StateReasonData", None)
+        alarm["StateUpdatedTimestamp"] = int(time.time())
 
     if old_state != new_state:
         if is_composite:
@@ -2048,6 +2208,7 @@ def _set_alarm_state(params, cbor_data, is_cbor, is_json=False):
             _composite_triggers.pop(name, None)
         _record_history(name, old_state, new_state, reason, "CompositeAlarm" if is_composite else "MetricAlarm")
         _dispatch_alarm_actions(alarm, old_state, new_state, reason)
+        _alarm_state_changed(alarm, previous)
         _evaluate_parent_alarms(alarm)
 
     if is_cbor:
@@ -2238,7 +2399,7 @@ def _delete_dashboards(params, cbor_data, is_cbor, is_json=False):
 
     missing = [n for n in names if n not in _dashboards]
     if missing:
-        return _error("DashboardNotFoundError",
+        return _error("ResourceNotFound",
                        f"Dashboard {', '.join(missing)} does not exist",
                        404, use_json=is_json, use_cbor=is_cbor)
 
@@ -2268,14 +2429,21 @@ def _list_dashboards(params, cbor_data, is_cbor, is_json=False):
                 "DashboardName": dash["DashboardName"],
                 "DashboardArn": dash["DashboardArn"],
                 "Size": dash["Size"],
-                "LastModified": _ts_iso(dash["LastModified"]),
+                "LastModified": dash["LastModified"],
             }
         )
 
+    token = cbor_data.get("NextToken") if (is_cbor or is_json) else _p(params, "NextToken")
+    entries, next_token = _cw_page(entries, token, 1000)
+    tail = {"NextToken": next_token} if next_token else {}
     if is_cbor:
-        return _cbor_ok({"DashboardEntries": entries})
+        return _cbor_ok({"DashboardEntries": [
+            {**e, "LastModified": _cbor_timestamp(e["LastModified"])} for e in entries], **tail})
     if is_json:
-        return _json_ok({"DashboardEntries": entries})
+        return _json_ok({"DashboardEntries": [
+            {**e, "LastModified": int(e["LastModified"])} for e in entries], **tail})
+    for e in entries:
+        e["LastModified"] = _ts_iso(e["LastModified"])
 
     members = ""
     for e in entries:
@@ -2290,7 +2458,8 @@ def _list_dashboards(params, cbor_data, is_cbor, is_json=False):
     return _xml(
         200,
         "ListDashboardsResponse",
-        f"<ListDashboardsResult><DashboardEntries>{members}</DashboardEntries></ListDashboardsResult>",
+        f"<ListDashboardsResult><DashboardEntries>{members}</DashboardEntries>"
+        f"{f'<NextToken>{next_token}</NextToken>' if next_token else ''}</ListDashboardsResult>",
     )
 
 
@@ -2311,92 +2480,19 @@ def _dims_from_list(dimensions: list[dict]) -> dict:
     }
 
 
+def _cw_page(items, token, size):
+    try:
+        start = max(int(base64.b64decode(token or "", validate=True).decode() or 0), 0)
+    except ValueError:
+        start = 0
+    end = start + size
+    nxt = base64.b64encode(str(end).encode()).decode() if end < len(items) else None
+    return items[start:end], nxt
+
+
 def _p(params, key, default=""):
     val = params.get(key, [default])
     return val[0] if isinstance(val, list) else val
-
-
-def _query_metric_data_queries(params, field_name):
-    """Decode Query-protocol MetricDataQuery members without inventing optional fields."""
-    queries = []
-    qi = 1
-    while _p(params, f"{field_name}.member.{qi}.Id"):
-        base = f"{field_name}.member.{qi}"
-        query = {"Id": _p(params, f"{base}.Id")}
-        for field in ("Expression", "Label", "AccountId"):
-            if value := _p(params, f"{base}.{field}"):
-                query[field] = value
-        if return_data := _p(params, f"{base}.ReturnData"):
-            query["ReturnData"] = return_data.lower() == "true"
-        if period := _p(params, f"{base}.Period"):
-            query["Period"] = int(period)
-
-        metric_stat_base = f"{base}.MetricStat"
-        metric_base = f"{metric_stat_base}.Metric"
-        metric = {}
-        for field in ("Namespace", "MetricName"):
-            if value := _p(params, f"{metric_base}.{field}"):
-                metric[field] = value
-        dimensions = []
-        di = 1
-        while _p(params, f"{metric_base}.Dimensions.member.{di}.Name"):
-            dimensions.append(
-                {
-                    "Name": _p(params, f"{metric_base}.Dimensions.member.{di}.Name"),
-                    "Value": _p(params, f"{metric_base}.Dimensions.member.{di}.Value"),
-                }
-            )
-            di += 1
-        if dimensions:
-            metric["Dimensions"] = dimensions
-
-        metric_stat = {}
-        if metric:
-            metric_stat["Metric"] = metric
-        if stat_period := _p(params, f"{metric_stat_base}.Period"):
-            metric_stat["Period"] = int(stat_period)
-        for field in ("Stat", "Unit"):
-            if value := _p(params, f"{metric_stat_base}.{field}"):
-                metric_stat[field] = value
-        if metric_stat:
-            query["MetricStat"] = metric_stat
-
-        queries.append(query)
-        qi += 1
-    return queries
-
-
-def _metric_data_query_xml(query):
-    """Serialize one MetricDataQuery for the legacy Query response protocol."""
-    fields = [f"<Id>{query['Id']}</Id>"]
-    for field in ("Expression", "Label", "AccountId"):
-        if field in query:
-            fields.append(f"<{field}>{query[field]}</{field}>")
-    if "ReturnData" in query:
-        fields.append(f"<ReturnData>{str(query['ReturnData']).lower()}</ReturnData>")
-    if "Period" in query:
-        fields.append(f"<Period>{query['Period']}</Period>")
-    if metric_stat := query.get("MetricStat"):
-        metric_fields = []
-        if metric := metric_stat.get("Metric"):
-            direct_fields = "".join(
-                f"<{field}>{metric[field]}</{field}>"
-                for field in ("Namespace", "MetricName")
-                if field in metric
-            )
-            if "Dimensions" in metric:
-                dimensions = "".join(
-                    f"<member><Name>{dimension['Name']}</Name>"
-                    f"<Value>{dimension.get('Value', '')}</Value></member>"
-                    for dimension in metric["Dimensions"]
-                )
-                direct_fields += f"<Dimensions>{dimensions}</Dimensions>"
-            metric_fields.append(f"<Metric>{direct_fields}</Metric>")
-        for field in ("Period", "Stat", "Unit"):
-            if field in metric_stat:
-                metric_fields.append(f"<{field}>{metric_stat[field]}</{field}>")
-        fields.append(f"<MetricStat>{''.join(metric_fields)}</MetricStat>")
-    return f"<member>{''.join(fields)}</member>"
 
 
 def _optional_int(value):
@@ -2596,15 +2692,17 @@ def _error(code, message, status, use_json=False, use_cbor=False):
 def cloudformation_put_metric_alarm(alarm: dict) -> None:
     """Store a PutMetricAlarm-shaped alarm dict (CloudFormation create/update)."""
     name = alarm["AlarmName"]
-    is_new = name not in _alarms
+    existing = _alarms.get(name)
     _alarms[name] = alarm
-    if is_new:
+    _event_metric_ids[name] = str(uuid.uuid4())
+    if existing is None:
         _record_history(
             name,
             "INSUFFICIENT_DATA",
             "INSUFFICIENT_DATA",
             "Unchecked: Initial alarm creation",
         )
+    _alarm_configuration_changed(alarm, "create" if existing is None else "update", existing)
     _evaluate_alarm(alarm)
 
 
@@ -2625,7 +2723,10 @@ def cloudformation_delete_metric_alarm(name: str, refuse_dependents: bool = Fals
     if refuse_dependents and name in _alarms and any(
             name in _composite_children(parent) for parent in _composite_alarms.values()):
         raise ValueError(f"Cannot delete {name} as there are composite alarm(s) depending on it.")
-    _alarms.pop(name, None)
+    gone = _alarms.pop(name, None)
+    if gone:
+        _alarm_configuration_changed(gone, "delete")
+        _event_metric_ids.pop(name, None)
     _resource_tags.pop(
         f"arn:aws:cloudwatch:{get_region()}:{get_account_id()}:alarm:{name}", None
     )
@@ -2656,6 +2757,7 @@ def reset():
     _alarms.clear()
     _composite_alarms.clear()
     _composite_triggers.clear()
+    _event_metric_ids.clear()
     _alarm_history.clear()
     _metrics.clear()
     _resource_tags.clear()

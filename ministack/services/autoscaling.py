@@ -27,13 +27,18 @@ from decimal import Decimal
 from xml.sax.saxutils import escape
 
 from ministack.core.responses import (
+    DECIMAL,
+    INTEGER,
     AccountRegionScopedDict,
     AccountScopedDict,
     get_account_id,
     get_region,
+    member_index,
+    member_numbering_error,
     new_uuid,
     now_iso,
 )
+from ministack.core.responses import query_value as _query_value
 
 logger = logging.getLogger("autoscaling")
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
@@ -77,6 +82,11 @@ def _restore_state(data):
     _clear_state()
     _asgs.update(data.get("asgs", {}))
     _launch_configs.update(data.get("launch_configs", {}))
+    # v1.5.38 saved DesiredCapacityType "units" on every group. A group without a MixedInstancesPolicy never
+    # has a type on AWS (captured, us-east-2, 2026-11-05), so restored state drops it there.
+    for asg in _asgs.all_values():
+        if not asg.get("MixedInstancesPolicy"):
+            asg["DesiredCapacityType"] = None
 
     asg_regions = {
         (account_id, asg_name): region
@@ -136,6 +146,61 @@ def _parse_member_list(params, prefix):
     return items
 
 
+def _parse_filters(params):
+    """Filters.member.N.Name / .Values.member.M as [(name, [values])]."""
+    filters = []
+    i = 1
+    while _p(params, f"Filters.member.{i}.Name"):
+        filters.append((_p(params, f"Filters.member.{i}.Name"),
+                        _parse_member_list(params, f"Filters.member.{i}.Values")))
+        i += 1
+    return filters
+
+
+def _group_matches_filters(asg, filters):
+    """DescribeAutoScalingGroups tag filters: tag-key, tag-value, tag:<key>; values OR'd, filters AND'd."""
+    tags = asg.get("Tags", [])
+    for name, values in filters:
+        if name == "tag-key":
+            ok = any(t["Key"] in values for t in tags)
+        elif name == "tag-value":
+            ok = any(t["Value"] in values for t in tags)
+        elif name.startswith("tag:"):
+            ok = any(t["Key"] == name[4:] and t["Value"] in values for t in tags)
+        else:
+            ok = True
+        if not ok:
+            return False
+    return True
+
+
+_TAG_FILTER_FIELDS = {"auto-scaling-group": "ResourceId", "key": "Key", "value": "Value"}
+
+
+def _tag_matches_filters(tag, filters):
+    """DescribeTags filters: auto-scaling-group, key, value, propagate-at-launch."""
+    for name, values in filters:
+        if name in _TAG_FILTER_FIELDS:
+            ok = tag[_TAG_FILTER_FIELDS[name]] in values
+        elif name == "propagate-at-launch":
+            ok = ("true" if tag.get("PropagateAtLaunch") else "false") in [v.lower() for v in values]
+        else:
+            ok = True
+        if not ok:
+            return False
+    return True
+
+
+def _page(p, items, default=50, high=100):
+    """MaxRecords/NextToken offset paging; returns (page, NextToken XML or "")."""
+    raw = _p(p, "MaxRecords")
+    size = int(raw) if re.fullmatch(r"-?[0-9]+", raw or "") else default
+    token = _p(p, "NextToken")
+    start = int(token) if token.isdigit() else 0
+    end = start + min(max(size, 1), high)
+    return items[start:end], (f"<NextToken>{end}</NextToken>" if end < len(items) else "")
+
+
 def _xml(status, root_tag, inner):
     body = (f'<?xml version="1.0" encoding="UTF-8"?>'
             f'<{root_tag} xmlns="http://autoscaling.amazonaws.com/doc/2011-01-01/">'
@@ -148,8 +213,10 @@ def _xml(status, root_tag, inner):
 def _error(code, message, status=400):
     # Query error envelope: <Type> in <Error>, no <?xml?> (AWS captures).
     fault_type = "Sender" if status < 500 else "Receiver"
+    # An empty message has no <Message> element (AWS MalformedInput for a non-numeric value).
+    message_xml = f"<Message>{escape(message)}</Message>" if message else ""
     body = (f'<ErrorResponse xmlns="http://autoscaling.amazonaws.com/doc/2011-01-01/">'
-            f'<Error><Type>{fault_type}</Type><Code>{code}</Code><Message>{message}</Message></Error>'
+            f'<Error><Type>{fault_type}</Type><Code>{code}</Code>{message_xml}</Error>'
             f'<RequestId>{new_uuid()}</RequestId>'
             f'</ErrorResponse>').encode("utf-8")
     return status, {"Content-Type": "application/xml"}, body
@@ -252,6 +319,9 @@ def _launch_template_spec(p):
 
 _SOURCE_ERROR = ("Valid requests must contain either LaunchTemplate, LaunchConfigurationName, InstanceId or "
                  "MixedInstancesPolicy parameter.")
+# UpdateAutoScalingGroup words it without InstanceId (captured, us-east-2, 2026-11-05).
+_UPDATE_SOURCE_ERROR = ("Valid requests must contain either LaunchTemplate, LaunchConfigurationName or "
+                        "MixedInstancesPolicy parameter.")
 _INSTANCES_DISTRIBUTION_DEFAULTS = {
     "OnDemandAllocationStrategy": "prioritized", "OnDemandBaseCapacity": 0,
     "OnDemandPercentageAboveBaseCapacity": 100, "SpotAllocationStrategy": "lowest-price",
@@ -267,36 +337,6 @@ def _model_shape(name):
     return _MODEL.shape_for(name)
 
 
-def _query_value(params, prefix, shape):
-    """A Query-protocol member under *prefix*, typed by its botocore shape, or None when absent."""
-    if shape.type_name == "structure":
-        out = {}
-        for member, member_shape in shape.members.items():
-            value = _query_value(params, f"{prefix}.{member}", member_shape)
-            if value is not None:
-                out[member] = value
-        return out or None
-    if shape.type_name == "list":
-        items, i = [], 1
-        while True:
-            value = _query_value(params, f"{prefix}.member.{i}", shape.member)
-            if value is None:
-                break
-            items.append(value)
-            i += 1
-        return items or None
-    if prefix not in params:
-        return None
-    raw = _p(params, prefix)
-    if shape.type_name == "integer":
-        return int(raw)
-    if shape.type_name in ("double", "float"):
-        return float(raw)
-    if shape.type_name == "boolean":
-        return raw.lower() == "true"
-    return raw
-
-
 def _shape_xml(value, shape):
     if shape.type_name == "structure":
         return "".join(f"<{k}>{_shape_xml(value[k], shape.members[k])}</{k}>" for k in shape.members if k in value)
@@ -305,6 +345,9 @@ def _shape_xml(value, shape):
     if shape.type_name == "boolean":
         return "true" if value else "false"
     return escape(str(value))
+
+
+_SPOT_STRATEGIES = ("lowest-price", "capacity-optimized", "capacity-optimized-prioritized", "price-capacity-optimized")
 
 
 def resolve_mixed_instances_policy(policy, stored=None):
@@ -334,6 +377,9 @@ def resolve_mixed_instances_policy(policy, stored=None):
             overrides.append(override)
         lt["Overrides"] = overrides
     sent = policy.get("InstancesDistribution") or {}
+    strategy = sent.get("SpotAllocationStrategy")
+    if strategy is not None and strategy not in _SPOT_STRATEGIES:
+        return None, f"SpotAllocationStrategy is not valid. Valid options are: [{', '.join(_SPOT_STRATEGIES)}]."
     distribution = {**_INSTANCES_DISTRIBUTION_DEFAULTS, **(stored.get("InstancesDistribution") or {}), **sent}
     if distribution.get("SpotMaxPrice") == "":
         del distribution["SpotMaxPrice"]
@@ -362,8 +408,121 @@ def _has_member(p, name):
     return any(k == name or k.startswith(name + ".") for k in p)
 
 
+def _input_members(p, operation, members):
+    """The *members* sent to *operation*, typed by its botocore input shape."""
+    _model_shape("AutoScalingGroup")
+    shape = _MODEL.operation_model(operation).input_shape
+    out = {}
+    for member in members:
+        value = _query_value(p, member, shape.members[member])
+        if value is not None:
+            out[member] = value
+    return out
+
+
+_GROUP_MEMBERS = (
+    "LoadBalancerNames", "TargetGroupARNs", "PlacementGroup", "ServiceLinkedRoleARN", "MaxInstanceLifetime",
+    "CapacityRebalance", "Context", "DesiredCapacityType", "DefaultInstanceWarmup", "TrafficSources",
+    "InstanceMaintenancePolicy", "DeletionProtection", "AvailabilityZoneDistribution",
+    "AvailabilityZoneImpairmentPolicy", "CapacityReservationSpecification", "InstanceLifecyclePolicy",
+    "AvailabilityZoneIds",
+)
+_GROUP_UPDATE_MEMBERS = tuple(m for m in _GROUP_MEMBERS if m not in ("LoadBalancerNames", "TargetGroupARNs",
+                                                                      "TrafficSources", "DesiredCapacityType"))
+
+
+def _group_defaults():
+    return {
+        "ServiceLinkedRoleARN": (f"arn:aws:iam::{get_account_id()}:role/aws-service-role/"
+                                 "autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling"),
+        "DeletionProtection": "none",
+        "AvailabilityZoneDistribution": {"CapacityDistributionStrategy": "balanced-best-effort"},
+    }
+
+
+def _group_members_xml(asg):
+    shape = _model_shape("AutoScalingGroup")
+    return "".join(f"<{m}>{_shape_xml(asg[m], shape.members[m])}</{m}>"
+                   for m in _GROUP_MEMBERS if asg.get(m) not in (None, ""))
+
+
+_DESIRED_CAPACITY_TYPES = ("vcpu", "memory-mib", "units")
+_REQUIREMENT_CAPACITY_TYPES = ("vcpu", "memory-mib")    # need InstanceRequirements
+
+
+def _length_constraint(p, member, wire_name):
+    value = _p(p, member)
+    if value == "":
+        return f"Value '' at '{wire_name}' failed to satisfy constraint: Member must have length greater than or equal to 1"
+    if len(value) > 255:
+        return (f"Value '{value}' at '{wire_name}' failed to satisfy constraint: "
+                "Member must have length less than or equal to 255")
+    return None
+
+
+def _constraint_error(p):
+    """AWS's request constraint errors for DesiredCapacityType and AutoScalingGroupName (missing name, empty,
+    longer than 255), reported together and before the launch source checks (captured, us-east-2, 2026-11-05)."""
+    errors = []
+    if _has_member(p, "DesiredCapacityType"):
+        errors.append(_length_constraint(p, "DesiredCapacityType", "desiredCapacityType"))
+    if not _has_member(p, "AutoScalingGroupName"):
+        errors.append("Value null at 'autoScalingGroupName' failed to satisfy constraint: Member must not be null")
+    else:
+        errors.append(_length_constraint(p, "AutoScalingGroupName", "autoScalingGroupName"))
+    errors = [e for e in errors if e]
+    if not errors:
+        return None
+    return f"{len(errors)} validation error{'s' if len(errors) > 1 else ''} detected: {'; '.join(errors)}"
+
+
+def _capacity_type_value_error(p):
+    value = _p(p, "DesiredCapacityType")
+    if value and value not in _DESIRED_CAPACITY_TYPES:
+        return (f"Invalid DesiredCapacityType value '{value}', it should be one of "
+                f"{', '.join(_DESIRED_CAPACITY_TYPES)}")
+    return None
+
+
+# DesiredCapacityType as AWS handles it (captured, us-east-2, 2026-11-05): only a group with a
+# MixedInstancesPolicy has one; "units" on an update takes effect only with a MixedInstancesPolicy; vcpu and
+# memory-mib need InstanceRequirements, in the policy's overrides or, without overrides, its launch template.
+def _template_has_requirements(spec):
+    from ministack.services import ec2
+
+    record = ec2._launch_templates.get(spec.get("LaunchTemplateId") or "")
+    if not record:
+        return False
+    version = spec.get("Version") or "$Default"
+    number = {"$Default": record.get("DefaultVersionNumber"), "$Latest": record.get("LatestVersionNumber")}.get(
+        version, version)
+    data = next((v.get("LaunchTemplateData") or {} for v in record.get("Versions", [])
+                 if str(v.get("VersionNumber")) == str(number)), {})
+    return bool(data.get("InstanceRequirements"))
+
+
+def _has_instance_requirements(mixed):
+    launch_template = (mixed or {}).get("LaunchTemplate") or {}
+    overrides = launch_template.get("Overrides") or []
+    if overrides:
+        return any(o.get("InstanceRequirements") for o in overrides)
+    return _template_has_requirements(launch_template.get("LaunchTemplateSpecification") or {})
+
+
+def _capacity_type_requirements_error(capacity_type, mixed, operation):
+    if capacity_type not in _REQUIREMENT_CAPACITY_TYPES or _has_instance_requirements(mixed):
+        return None
+    if operation == "create":
+        return (f"The DesiredCapacityType {capacity_type} is only allowed in mixed instances groups containing "
+                "InstanceRequirements. Please include a MixedInstancesPolicy with InstanceRequirements for your "
+                "group and try again.")
+    return (f"The DesiredCapacityType {capacity_type} is only allowed in mixed instances groups using instance "
+            "requirements. Please include instance requirements in the launch template or launch template "
+            "overrides and try again.")
+
+
 def _launch_template_xml(lt):
-    fields = "".join(f"<{k}>{lt[k]}</{k}>" for k in ("LaunchTemplateId", "LaunchTemplateName", "Version") if lt.get(k))
+    fields = "".join(f"<{k}>{escape(str(lt[k]))}</{k}>" for k in ("LaunchTemplateId", "LaunchTemplateName", "Version") if lt.get(k))
     return f"<LaunchTemplate>{fields}</LaunchTemplate>"
 
 
@@ -375,12 +534,12 @@ def _instance_member_xml(inst, include_group_name=""):
     if launch_template:
         lt_xml = _launch_template_xml(launch_template)
     launch_config = inst.get("LaunchConfigurationName", "")
-    lc_xml = f"<LaunchConfigurationName>{launch_config}</LaunchConfigurationName>" if launch_config else ""
-    group_xml = f"<AutoScalingGroupName>{include_group_name}</AutoScalingGroupName>" if include_group_name else ""
+    lc_xml = f"<LaunchConfigurationName>{escape(launch_config)}</LaunchConfigurationName>" if launch_config else ""
+    group_xml = f"<AutoScalingGroupName>{escape(include_group_name)}</AutoScalingGroupName>" if include_group_name else ""
     return (f"<member>"
             f"<InstanceId>{inst['InstanceId']}</InstanceId>"
             f"{group_xml}"
-            f"<AvailabilityZone>{inst['AvailabilityZone']}</AvailabilityZone>"
+            f"<AvailabilityZone>{escape(inst['AvailabilityZone'])}</AvailabilityZone>"
             f"<LifecycleState>{inst['LifecycleState']}</LifecycleState>"
             f"<HealthStatus>{inst['HealthStatus']}</HealthStatus>"
             f"<ProtectedFromScaleIn>{'true' if inst['ProtectedFromScaleIn'] else 'false'}</ProtectedFromScaleIn>"
@@ -394,21 +553,175 @@ def _instances_xml(asg):
     return "<Instances>" + "".join(_instance_member_xml(i) for i in asg["Instances"]) + "</Instances>"
 
 
+_OVERRIDES_PREFIX = "MixedInstancesPolicy.LaunchTemplate.Overrides.member."
+_OVERRIDE_SHAPE_ERROR = "A launch template override must contain one of InstanceType or InstanceRequirements"
+_OVERRIDE_MIX_ERROR = ("You cannot mix single instance and instance requirements launch template override in the "
+                       "same mixed instance policy. Remove the launch template overrides that use single instance "
+                       "types, or the ones using instance requirements.")
+_OVERRIDE_BOTH_ERROR = ("The parameter InstanceType cannot be used in a launch template override using instance "
+                        "requirements.")
+_OVERRIDE_WEIGHT_ERROR = ("Not all instance types have a defined WeightedCapacity. Specify missing weights, or "
+                          "remove all weights, and try again.")
+_LTNC_ERROR = ("The launch template is not compatible with the configuration of the Auto Scaling group. This launch "
+               "template can only be used if MixedInstancesPolicy is set on the Auto Scaling group. Specify the "
+               "MixedInstancesPolicy parameter or use a launch template that contains the InstanceType parameter "
+               "instead of the InstanceRequirements parameter, and try again.")
+
+
+def _duplicate_type_error(types):
+    """AWS names every InstanceType sent more than once, in the order each is first detected as a repeat, that is
+    at its second occurrence (captured, us-east-2, 2026-11-06: edges3 d-c-abba, d-c-baab, d-c-abccb)."""
+    seen, duplicated = set(), []
+    for t in types:
+        if t in seen and t not in duplicated:
+            duplicated.append(t)
+        seen.add(t)
+    if not duplicated:
+        return None
+    return ("Cannot add same instance type override more than once. Remove these duplicates from the request "
+            f"and try again: [{', '.join(duplicated)}]")
+
+
+_REQUIREMENT_NUMBERS = ("VCpuCount.Min", "VCpuCount.Max", "MemoryMiB.Min", "MemoryMiB.Max")
+
+
+def _scan_overrides(p):
+    """The override entries sent, from the numbering alone: ({index: {member names}}, {index: InstanceType},
+    modelled). Nothing proportional to the highest index is allocated. *modelled* is False for input whose
+    AWS answer is a field-level or wire-format error that is not reproduced (a scalar where a structure belongs,
+    an empty InstanceType, InstanceRequirements without MemoryMiB or VCpuCount, non-numeric requirement values);
+    those requests get no override checks, as before the checks existed."""
+    members, types, requirement_parts, modelled, illegal = {}, {}, {}, True, None
+    for key, value in p.items():
+        if not key.startswith(_OVERRIDES_PREFIX):
+            continue
+        index, _, rest = key[len(_OVERRIDES_PREFIX):].partition(".")
+        if not index.isdigit():
+            continue
+        value = _p(p, key)      # a repeated key counts once, as _query_value reads it
+        number = member_index(index)
+        if number is None:
+            illegal = illegal or index
+            continue
+        parts = rest.split(".")
+        name = parts[0]
+        members.setdefault(number, set()).add(name)
+        if (not rest and value) or (name in ("InstanceRequirements", "LaunchTemplateSpecification") and len(parts) == 1):
+            modelled = False
+        elif name == "" and not value:      # a blank member.N= is an entry with no member (edges3 e-u-wire-member1-blank)
+            pass
+        elif name == "WeightedCapacity" and not value:     # blank: a field-length error first (edges3 b-c-blank-wc-*)
+            modelled = False
+        elif name == "InstanceType":
+            types[number] = value
+            modelled = modelled and bool(value)
+        elif name == "InstanceRequirements":
+            requirement_parts.setdefault(number, set()).add(parts[1])
+            if ".".join(parts[1:]) in _REQUIREMENT_NUMBERS and not str(value).isdigit():
+                modelled = False
+    for number, present in requirement_parts.items():
+        if not {"VCpuCount", "MemoryMiB"} <= present:
+            modelled = False
+    return members, types, modelled, illegal
+
+
+_INTEGER_REQUIREMENTS = ("VCpuCount", "MemoryMiB", "NetworkInterfaceCount", "BaselineEbsBandwidthMbps",
+                         "AcceleratorCount", "AcceleratorTotalMemoryMiB")
+_DECIMAL_REQUIREMENTS = ("MemoryGiBPerVCpu", "TotalLocalStorageGB", "NetworkBandwidthGbps")
+_REQUIREMENT_KEY = re.compile(r"\.InstanceRequirements\.(\w+)\.(Min|Max)$")
+
+
+def _malformed_number_error(p):
+    """The message of the MalformedInput AWS answers for a non-numeric wire value, or None. It covers the group size
+    parameters and every numeric InstanceRequirements field, and comes right after the index errors, before every
+    other check (captured, us-east-2, 2026-11-06: edges7 b7-*, g7-*; the order against the index errors is not
+    captured). The message is empty, except for a blank VCpuCount.Min (b7-create-vcpumin-blank)."""
+    for key, value in p.items():
+        value = _p(p, key)
+        if key in ("MinSize", "MaxSize", "DesiredCapacity"):
+            if value != "" and not INTEGER.fullmatch(value):
+                return ""
+        elif match := _REQUIREMENT_KEY.search(key):
+            if value == "" and key.endswith(".VCpuCount.Min"):
+                return "missing value for decimal type"
+            if match[1] in _INTEGER_REQUIREMENTS and value != "" and not INTEGER.fullmatch(value):
+                return ""
+            if match[1] in _DECIMAL_REQUIREMENTS and value != "" and not DECIMAL.fullmatch(value):
+                return ""
+    return None
+
+
+_OVERRIDE_COUNT_ERROR = "The number of LaunchTemplateOverrides must be fewer than 40."
+_UPDATE_OVERRIDE_COUNT_ERROR = "The number of LaunchTemplateOverrides must be between 1 and 40."
+
+
+def _override_shape_error(p, scan, count_error=None):
+    """(code, message) for a bad override list (captured, us-east-2, 2026-11-05/06). Order: a duplicated InstanceType; partial WeightedCapacity; then the entries in index
+    order, the first wrong one decides (neither InstanceType nor InstanceRequirements, or both); then InstanceType
+    entries mixed with InstanceRequirements ones. A gap in the numbering is an empty override; the shared
+    _query_value parser is left alone."""
+    members, types, modelled = scan[:3]
+    if not members or not modelled:
+        return None
+    # More than 40 overrides: AWS counts the list size, the highest index, not the entries present (edges7 a7-*:
+    # {1,11,21,31,41} and 1..40 plus 50 are refused; 40 are accepted). On create (edges5 i-c-41-*, edges4 p-c-dense-41, edges6 c6-41-*) it
+    # comes after the source and DesiredCapacityType errors; on update (edges6 u6-41-*) after the index, name
+    # constraint and source errors and before the DesiredCapacityType enum. Either way before the duplicate,
+    # neither, mix and weight errors and before every lookup.
+    if count_error and max(members) > 40:
+        return "ValidationError", count_error
+    if duplicate_error := _duplicate_type_error([types[i] for i in sorted(types)]):
+        return "ValidationError", duplicate_error
+    entries = [members.get(index, set()) for index in range(1, max(members) + 1)]
+    weighted = sum("WeightedCapacity" in present for present in entries)
+    if 0 < weighted < len(entries):
+        return "ValidationError", _OVERRIDE_WEIGHT_ERROR
+    for present in entries:
+        has_type, has_requirements = "InstanceType" in present, "InstanceRequirements" in present
+        if not (has_type or has_requirements):
+            return "ValidationError", _OVERRIDE_SHAPE_ERROR
+        if has_type and has_requirements:
+            return "ValidationError", _OVERRIDE_BOTH_ERROR
+    if any("InstanceType" in present for present in entries) and any(
+            "InstanceRequirements" in present for present in entries):
+        return "ValidationError", _OVERRIDE_MIX_ERROR
+    return None
+
+
 def _create_asg(p):
     name = _p(p, "AutoScalingGroupName")
-    if not name:
-        return _error("ValidationError", "AutoScalingGroupName is required")
-    if name in _asgs:
-        return _error("AlreadyExists", f"AutoScalingGroup {name} already exists")
-    sources = [_has_member(p, m) for m in ("LaunchTemplate", "MixedInstancesPolicy")]
-    if all(sources) or not (any(sources) or _p(p, "LaunchConfigurationName") or _p(p, "InstanceId")):
+    scan = _scan_overrides(p)
+    if numbering_error := member_numbering_error(scan[0], scan[3]):
+        return _error(*numbering_error)
+    if (malformed := _malformed_number_error(p)) is not None:
+        return _error("MalformedInput", malformed)
+    if constraint_error := _constraint_error(p):
+        return _error("ValidationError", constraint_error)
+    sources = [_has_member(p, m) for m in ("LaunchTemplate", "MixedInstancesPolicy")] + [
+        bool(_p(p, "LaunchConfigurationName"))]
+    if sum(sources) > 1 or not (any(sources) or _p(p, "InstanceId")):
         return _error("ValidationError", _SOURCE_ERROR)
+    if value_error := _capacity_type_value_error(p):
+        return _error("ValidationError", value_error)
+    if shape_error := _override_shape_error(p, scan, _OVERRIDE_COUNT_ERROR):
+        return _error(*shape_error)
     launch_template, lt_error = _launch_template_spec(p)
     if lt_error:
         return _error("ValidationError", lt_error)
-    mixed, mixed_error = _mixed_instances_policy(p)
+    try:
+        mixed, mixed_error = _mixed_instances_policy(p)
+    except ValueError:      # a non-numeric requirement value (edges4 v-c-memory-max-abc)
+        return _error("MalformedInput", "")
     if mixed_error:
         return _error("ValidationError", mixed_error)
+    capacity_type = _p(p, "DesiredCapacityType") or None
+    if launch_template and not _p(p, "InstanceId") and _template_has_requirements(launch_template):
+        return _error("InvalidQueryParameter", _LTNC_ERROR)
+    if requirements_error := _capacity_type_requirements_error(capacity_type, mixed, "create"):
+        return _error("ValidationError", requirements_error)
+    if name in _asgs:
+        return _error("AlreadyExists", "AutoScalingGroup by this name already exists - A group with the name "
+                                       f"{name} already exists")
 
     arn = _asg_arn(name)
     _asgs[name] = {
@@ -422,13 +735,15 @@ def _create_asg(p):
         "DefaultCooldown": int(_p(p, "DefaultCooldown") or 300),
         "AvailabilityZones": _parse_member_list(p, "AvailabilityZones") or [f"{get_region()}a"],
         "HealthCheckType": _p(p, "HealthCheckType") or "EC2",
-        "HealthCheckGracePeriod": int(_p(p, "HealthCheckGracePeriod") or 300),
+        "HealthCheckGracePeriod": int(_p(p, "HealthCheckGracePeriod") or 0),
         "Instances": [],
         "CreatedTime": now_iso(),
         "VPCZoneIdentifier": _p(p, "VPCZoneIdentifier") or "",
         "TerminationPolicies": _parse_member_list(p, "TerminationPolicies") or ["Default"],
         "NewInstancesProtectedFromScaleIn": _p(p, "NewInstancesProtectedFromScaleIn") == "true",
-        "ServiceLinkedRoleARN": _p(p, "ServiceLinkedRoleARN") or "",
+        **_group_defaults(),
+        **_input_members(p, "CreateAutoScalingGroup", _GROUP_MEMBERS),
+        "DesiredCapacityType": capacity_type if mixed else None,
         "Tags": [],
         "Status": "",
     }
@@ -452,6 +767,9 @@ def _create_asg(p):
         i += 1
     _asgs[name]["Tags"] = tags
     _tags[name] = tags
+    for spec in _input_members(p, "CreateAutoScalingGroup", ("LifecycleHookSpecificationList",)).get(
+            "LifecycleHookSpecificationList", []):
+        _hooks[f"{name}/{spec['LifecycleHookName']}"] = _hook_record(name, spec["LifecycleHookName"], spec)
 
     _reconcile_instances(_asgs[name])
 
@@ -461,15 +779,16 @@ def _create_asg(p):
 
 def _describe_asgs(p):
     names = _parse_member_list(p, "AutoScalingGroupNames")
+    filters = _parse_filters(p)
     members = ""
-    for name, asg in _asgs.items():
-        if names and name not in names:
-            continue
-        azs = "".join(f"<member>{az}</member>" for az in asg["AvailabilityZones"])
-        tp = "".join(f"<member>{t}</member>" for t in asg["TerminationPolicies"])
+    groups, next_xml = _page(p, [(n, a) for n, a in _asgs.items()
+                                 if (not names or n in names) and _group_matches_filters(a, filters)])
+    for name, asg in groups:
+        azs = "".join(f"<member>{escape(az)}</member>" for az in asg["AvailabilityZones"])
+        tp = "".join(f"<member>{escape(t)}</member>" for t in asg["TerminationPolicies"])
         tags_xml = "".join(
-            f"<member><Key>{t['Key']}</Key><Value>{t['Value']}</Value>"
-            f"<ResourceId>{t['ResourceId']}</ResourceId><ResourceType>{t['ResourceType']}</ResourceType>"
+            f"<member><Key>{escape(t['Key'])}</Key><Value>{escape(t['Value'])}</Value>"
+            f"<ResourceId>{escape(t['ResourceId'])}</ResourceId><ResourceType>{t['ResourceType']}</ResourceType>"
             f"<PropagateAtLaunch>{'true' if t.get('PropagateAtLaunch') else 'false'}</PropagateAtLaunch></member>"
             for t in asg.get("Tags", [])
         )
@@ -481,55 +800,106 @@ def _describe_asgs(p):
         elif lt:
             lt_xml = _launch_template_xml(lt)
         members += (f"<member>"
-                    f"<AutoScalingGroupName>{name}</AutoScalingGroupName>"
-                    f"<AutoScalingGroupARN>{asg['AutoScalingGroupARN']}</AutoScalingGroupARN>"
+                    f"<AutoScalingGroupName>{escape(name)}</AutoScalingGroupName>"
+                    f"<AutoScalingGroupARN>{escape(asg['AutoScalingGroupARN'])}</AutoScalingGroupARN>"
                     f"<MinSize>{asg['MinSize']}</MinSize>"
                     f"<MaxSize>{asg['MaxSize']}</MaxSize>"
                     f"<DesiredCapacity>{asg['DesiredCapacity']}</DesiredCapacity>"
                     f"<DefaultCooldown>{asg['DefaultCooldown']}</DefaultCooldown>"
                     f"<AvailabilityZones>{azs}</AvailabilityZones>"
-                    f"<HealthCheckType>{asg['HealthCheckType']}</HealthCheckType>"
+                    f"<HealthCheckType>{escape(asg['HealthCheckType'])}</HealthCheckType>"
                     f"<HealthCheckGracePeriod>{asg['HealthCheckGracePeriod']}</HealthCheckGracePeriod>"
                     f"<CreatedTime>{asg['CreatedTime']}</CreatedTime>"
-                    f"<VPCZoneIdentifier>{asg['VPCZoneIdentifier']}</VPCZoneIdentifier>"
+                    f"<VPCZoneIdentifier>{escape(asg['VPCZoneIdentifier'])}</VPCZoneIdentifier>"
                     f"<TerminationPolicies>{tp}</TerminationPolicies>"
                     f"<NewInstancesProtectedFromScaleIn>{'true' if asg['NewInstancesProtectedFromScaleIn'] else 'false'}</NewInstancesProtectedFromScaleIn>"
+                    f"{_group_members_xml(asg)}"
                     f"<Tags>{tags_xml}</Tags>"
                     f"{_instances_xml(asg)}"
                     f"{lt_xml}"
-                    f"<LaunchConfigurationName>{asg.get('LaunchConfigurationName', '')}</LaunchConfigurationName>"
+                    f"<LaunchConfigurationName>{escape(asg.get('LaunchConfigurationName', ''))}</LaunchConfigurationName>"
                     f"</member>")
     return _xml(200, "DescribeAutoScalingGroupsResponse",
-                f"<DescribeAutoScalingGroupsResult><AutoScalingGroups>{members}</AutoScalingGroups></DescribeAutoScalingGroupsResult>")
+                f"<DescribeAutoScalingGroupsResult><AutoScalingGroups>{members}</AutoScalingGroups>{next_xml}</DescribeAutoScalingGroupsResult>")
 
 
 def _update_asg(p):
     name = _p(p, "AutoScalingGroupName")
+    scan = _scan_overrides(p)
+    if numbering_error := member_numbering_error(scan[0], scan[3]):
+        return _error(*numbering_error)
+    if (malformed := _malformed_number_error(p)) is not None:
+        return _error("MalformedInput", malformed)
+    if constraint_error := _constraint_error(p):
+        return _error("ValidationError", constraint_error)
+    # Any two of LaunchTemplate, MixedInstancesPolicy and LaunchConfigurationName (captured, us-east-2, 2026-11-06:
+    # edges3 u-mip-and-lc, u-lt-it-and-lc, u-all-three, u-lt-ir-and-lc-vcpu).
+    if sum([_has_member(p, "LaunchTemplate"), _has_member(p, "MixedInstancesPolicy"),
+            bool(_p(p, "LaunchConfigurationName"))]) > 1:
+        return _error("ValidationError", _UPDATE_SOURCE_ERROR)
+    # On update every override error, duplicate InstanceTypes included, comes before the DesiredCapacityType
+    # enum check (a-* captures; d-u-aa-* carry no enum value).
+    if shape_error := _override_shape_error(p, scan, _UPDATE_OVERRIDE_COUNT_ERROR):
+        return _error(*shape_error)
+    if value_error := _capacity_type_value_error(p):
+        return _error("ValidationError", value_error)
     asg = _asgs.get(name)
     if not asg:
-        return _error("ValidationError", f"AutoScalingGroup {name} not found")
-    if _has_member(p, "LaunchTemplate") and _has_member(p, "MixedInstancesPolicy"):
-        return _error("ValidationError", _SOURCE_ERROR)
+        # UpdateAutoScalingGroup's text for a missing group (captured, us-east-2, 2026-11-05).
+        return _error("ValidationError", "AutoScalingGroup name not found - null")
     launch_template, lt_error = _launch_template_spec(p)
     if lt_error:
         return _error("ValidationError", lt_error)
-    mixed, mixed_error = _mixed_instances_policy(p, asg.get("MixedInstancesPolicy"))
+    try:
+        mixed, mixed_error = _mixed_instances_policy(p, asg.get("MixedInstancesPolicy"))
+    except ValueError:      # a non-numeric requirement value (edges4 v-u-vcpu-min-abc)
+        return _error("MalformedInput", "")
     if mixed_error:
         return _error("ValidationError", mixed_error)
+    sent_type = _p(p, "DesiredCapacityType") or None
+    replaces_source = launch_template or _p(p, "LaunchConfigurationName")
+    final_mixed = mixed or (None if replaces_source else asg.get("MixedInstancesPolicy"))
+    # The stored type is checked again only when the launch source changes (captured, us-east-2, 2026-11-05).
+    source_changed = replaces_source or _has_member(p, "MixedInstancesPolicy.LaunchTemplate")
+    checked_type = sent_type or (asg.get("DesiredCapacityType") if source_changed else None)
+    if requirements_error := _capacity_type_requirements_error(checked_type, final_mixed, "update"):
+        return _error("ValidationError", requirements_error)
+    if launch_template and _template_has_requirements(launch_template):
+        return _error("InvalidQueryParameter", _LTNC_ERROR)
+    if not final_mixed:
+        capacity_type = None
+    elif sent_type and (sent_type != "units" or mixed):
+        capacity_type = sent_type
+    else:
+        capacity_type = asg.get("DesiredCapacityType")
     if mixed:
         asg["MixedInstancesPolicy"] = mixed
         asg["LaunchTemplate"] = {}
     elif launch_template:
         asg.pop("MixedInstancesPolicy", None)
+    if mixed or launch_template:
+        asg["LaunchConfigurationName"] = ""
+    elif _p(p, "LaunchConfigurationName"):
+        asg["LaunchConfigurationName"] = _p(p, "LaunchConfigurationName")
+        asg["LaunchTemplate"] = {}
+        asg.pop("MixedInstancesPolicy", None)
     for k, pk in [("MinSize", "MinSize"), ("MaxSize", "MaxSize"), ("DesiredCapacity", "DesiredCapacity"),
                    ("DefaultCooldown", "DefaultCooldown"), ("HealthCheckGracePeriod", "HealthCheckGracePeriod")]:
         v = _p(p, pk)
-        if v:
+        if v != "":
             asg[k] = int(v)
     if _p(p, "HealthCheckType"):
         asg["HealthCheckType"] = _p(p, "HealthCheckType")
     if _p(p, "VPCZoneIdentifier"):
         asg["VPCZoneIdentifier"] = _p(p, "VPCZoneIdentifier")
+    if _parse_member_list(p, "AvailabilityZones"):
+        asg["AvailabilityZones"] = _parse_member_list(p, "AvailabilityZones")
+    if _parse_member_list(p, "TerminationPolicies"):
+        asg["TerminationPolicies"] = _parse_member_list(p, "TerminationPolicies")
+    if _p(p, "NewInstancesProtectedFromScaleIn"):
+        asg["NewInstancesProtectedFromScaleIn"] = _p(p, "NewInstancesProtectedFromScaleIn") == "true"
+    asg.update(_input_members(p, "UpdateAutoScalingGroup", _GROUP_UPDATE_MEMBERS))
+    asg["DesiredCapacityType"] = capacity_type
     if launch_template:
         asg["LaunchTemplate"] = launch_template
     _reconcile_instances(asg)
@@ -551,6 +921,10 @@ def _set_desired_capacity(p):
 
 def _delete_asg(p):
     name = _p(p, "AutoScalingGroupName")
+    asg = _asgs.get(name)
+    if asg and asg["Instances"] and _p(p, "ForceDelete") != "true":
+        return _error("ResourceInUse", "You cannot delete an AutoScalingGroup while there are instances "
+                                       "or pending Spot instance request(s) still in the group.")
     _asgs.pop(name, None)
     _tags.pop(name, None)
     _delete_group_hooks(name)
@@ -560,14 +934,12 @@ def _delete_asg(p):
 
 def _describe_asg_instances(p):
     wanted = _parse_member_list(p, "InstanceIds")
-    members = ""
-    for name, asg in _asgs.items():
-        for inst in asg["Instances"]:
-            if wanted and inst["InstanceId"] not in wanted:
-                continue
-            members += _instance_member_xml(inst, include_group_name=name)
+    found = [(name, inst) for name, asg in _asgs.items() for inst in asg["Instances"]
+             if not wanted or inst["InstanceId"] in wanted]
+    found, next_xml = _page(p, found, 50, 50)
+    members = "".join(_instance_member_xml(inst, include_group_name=name) for name, inst in found)
     return _xml(200, "DescribeAutoScalingInstancesResponse",
-                f"<DescribeAutoScalingInstancesResult><AutoScalingInstances>{members}</AutoScalingInstances></DescribeAutoScalingInstancesResult>")
+                f"<DescribeAutoScalingInstancesResult><AutoScalingInstances>{members}</AutoScalingInstances>{next_xml}</DescribeAutoScalingInstancesResult>")
 
 
 def _describe_scaling_activities(p):
@@ -583,6 +955,18 @@ def _describe_scaling_activities(p):
 # terraform-provider-aws contract, which polls DescribeInstanceRefreshes until
 # the refresh reaches a terminal state.
 # ---------------------------------------------------------------------------
+
+def _refresh_preferences(asg, sent):
+    maintenance = asg.get("InstanceMaintenancePolicy") or {}
+    prefs = {"MinHealthyPercentage": maintenance.get("MinHealthyPercentage", 90),
+             "MaxHealthyPercentage": maintenance.get("MaxHealthyPercentage", 100),
+             "SkipMatching": False, "AutoRollback": False,
+             "ScaleInProtectedInstances": "Wait", "StandbyInstances": "Wait",
+             **sent.get("Preferences", {})}
+    if prefs.get("CheckpointPercentages"):
+        prefs.setdefault("CheckpointDelay", 3600)
+    return prefs
+
 
 def _start_instance_refresh(p):
     name = _p(p, "AutoScalingGroupName")
@@ -600,10 +984,9 @@ def _start_instance_refresh(p):
         "EndTime": ts,
         "PercentageComplete": 100,
         "InstancesToUpdate": 0,
-        "Preferences": {
-            "MinHealthyPercentage": _p(p, "Preferences.MinHealthyPercentage"),
-            "InstanceWarmup": _p(p, "Preferences.InstanceWarmup"),
-        },
+        "Strategy": "Rolling",
+        **_input_members(p, "StartInstanceRefresh", ("Strategy", "DesiredConfiguration")),
+        "Preferences": _refresh_preferences(asg, _input_members(p, "StartInstanceRefresh", ("Preferences",))),
     }
     # Most-recent-first, matching AWS describe ordering.
     asg.setdefault("InstanceRefreshes", []).insert(0, refresh)
@@ -617,22 +1000,24 @@ def _describe_instance_refreshes(p):
     if not asg:
         return _error("ValidationError", f"AutoScalingGroup {name} not found")
     wanted = _parse_member_list(p, "InstanceRefreshIds")
+    shape = _model_shape("InstanceRefresh")
     members = ""
-    for r in asg.get("InstanceRefreshes", []):
-        if wanted and r["InstanceRefreshId"] not in wanted:
-            continue
+    refreshes, next_xml = _page(p, [r for r in asg.get("InstanceRefreshes", [])
+                                    if not wanted or r["InstanceRefreshId"] in wanted])
+    for r in refreshes:
         members += (f"<member>"
                     f"<InstanceRefreshId>{r['InstanceRefreshId']}</InstanceRefreshId>"
-                    f"<AutoScalingGroupName>{r['AutoScalingGroupName']}</AutoScalingGroupName>"
+                    f"<AutoScalingGroupName>{escape(r['AutoScalingGroupName'])}</AutoScalingGroupName>"
                     f"<Status>{r['Status']}</Status>"
                     f"<StatusReason>{r['StatusReason']}</StatusReason>"
                     f"<StartTime>{r['StartTime']}</StartTime>"
                     f"<EndTime>{r['EndTime']}</EndTime>"
                     f"<PercentageComplete>{r['PercentageComplete']}</PercentageComplete>"
                     f"<InstancesToUpdate>{r['InstancesToUpdate']}</InstancesToUpdate>"
+                    f"{''.join(f'<{m}>{_shape_xml(r[m], shape.members[m])}</{m}>' for m in ('Preferences', 'DesiredConfiguration', 'Strategy') if r.get(m))}"
                     f"</member>")
     return _xml(200, "DescribeInstanceRefreshesResponse",
-                f"<DescribeInstanceRefreshesResult><InstanceRefreshes>{members}</InstanceRefreshes></DescribeInstanceRefreshesResult>")
+                f"<DescribeInstanceRefreshesResult><InstanceRefreshes>{members}</InstanceRefreshes>{next_xml}</DescribeInstanceRefreshesResult>")
 
 
 def _cancel_instance_refresh(p):
@@ -657,6 +1042,11 @@ def _cancel_instance_refresh(p):
 # LaunchConfiguration
 # ---------------------------------------------------------------------------
 
+_LC_MEMBERS = ("KeyName", "UserData", "KernelId", "RamdiskId", "BlockDeviceMappings", "InstanceMonitoring",
+               "SpotPrice", "IamInstanceProfile", "EbsOptimized", "AssociatePublicIpAddress", "PlacementTenancy",
+               "MetadataOptions")
+
+
 def _create_lc(p):
     name = _p(p, "LaunchConfigurationName")
     if not name:
@@ -673,27 +1063,31 @@ def _create_lc(p):
         "SecurityGroups": _parse_member_list(p, "SecurityGroups"),
         "UserData": _p(p, "UserData") or "",
         "CreatedTime": now_iso(),
+        "InstanceMonitoring": {"Enabled": True},
+        "EbsOptimized": False,
+        **_input_members(p, "CreateLaunchConfiguration", _LC_MEMBERS),
     }
     return _xml(200, "CreateLaunchConfigurationResponse", "<CreateLaunchConfigurationResult/>")
 
 
 def _describe_lcs(p):
     names = _parse_member_list(p, "LaunchConfigurationNames")
+    shape = _model_shape("LaunchConfiguration")
     members = ""
-    for name, lc in _launch_configs.items():
-        if names and name not in names:
-            continue
-        sgs = "".join(f"<member>{sg}</member>" for sg in lc.get("SecurityGroups", []))
+    configs, next_xml = _page(p, [(n, lc) for n, lc in _launch_configs.items() if not names or n in names])
+    for name, lc in configs:
+        sgs = "".join(f"<member>{escape(sg)}</member>" for sg in lc.get("SecurityGroups", []))
         members += (f"<member>"
-                    f"<LaunchConfigurationName>{name}</LaunchConfigurationName>"
-                    f"<LaunchConfigurationARN>{lc['LaunchConfigurationARN']}</LaunchConfigurationARN>"
-                    f"<ImageId>{lc['ImageId']}</ImageId>"
-                    f"<InstanceType>{lc['InstanceType']}</InstanceType>"
+                    f"<LaunchConfigurationName>{escape(name)}</LaunchConfigurationName>"
+                    f"<LaunchConfigurationARN>{escape(lc['LaunchConfigurationARN'])}</LaunchConfigurationARN>"
+                    f"<ImageId>{escape(lc['ImageId'])}</ImageId>"
+                    f"<InstanceType>{escape(lc['InstanceType'])}</InstanceType>"
                     f"<CreatedTime>{lc['CreatedTime']}</CreatedTime>"
                     f"<SecurityGroups>{sgs}</SecurityGroups>"
+                    f"{''.join(f'<{m}>{_shape_xml(lc[m], shape.members[m])}</{m}>' for m in _LC_MEMBERS if lc.get(m) not in (None, ''))}"
                     f"</member>")
     return _xml(200, "DescribeLaunchConfigurationsResponse",
-                f"<DescribeLaunchConfigurationsResult><LaunchConfigurations>{members}</LaunchConfigurations></DescribeLaunchConfigurationsResult>")
+                f"<DescribeLaunchConfigurationsResult><LaunchConfigurations>{members}</LaunchConfigurations>{next_xml}</DescribeLaunchConfigurationsResult>")
 
 
 def _delete_lc(p):
@@ -808,12 +1202,12 @@ def _put_scaling_policy(p):
     try:
         record = _policy_record(asg_name, policy_name, arn, fields)
     except ValueError as exc:
-        return _error("ValidationError", f"Invalid numeric value in the scaling policy: {escape(str(exc))}")
+        return _error("ValidationError", f"Invalid numeric value in the scaling policy: {exc}")
     _delete_policy_alarms(_policies.get(key))
     _put_tracking_alarms(record)
     _policies[key] = record
     return _xml(200, "PutScalingPolicyResponse",
-                f"<PutScalingPolicyResult><PolicyARN>{arn}</PolicyARN>"
+                f"<PutScalingPolicyResult><PolicyARN>{escape(arn)}</PolicyARN>"
                 f"<Alarms>{_member_xml(record.get('Alarms', []))}</Alarms></PutScalingPolicyResult>")
 
 
@@ -910,10 +1304,14 @@ def _member_xml(value):
 
 def _describe_policies(p):
     asg_name = _p(p, "AutoScalingGroupName")
+    names = _parse_member_list(p, "PolicyNames")
+    types = _parse_member_list(p, "PolicyTypes")
     members = ""
-    for key, pol in _policies.items():
-        if asg_name and pol["AutoScalingGroupName"] != asg_name:
-            continue
+    policies, next_xml = _page(p, [pol for pol in _policies.values()
+                                   if (not asg_name or pol["AutoScalingGroupName"] == asg_name)
+                                   and (not names or pol["PolicyName"] in names)
+                                   and (not types or pol["PolicyType"] in types)])
+    for pol in policies:
         body = dict(pol)
         body.setdefault("Enabled", True)
         body.setdefault("StepAdjustments", [])
@@ -922,7 +1320,7 @@ def _describe_policies(p):
             body["MinAdjustmentStep"] = body["MinAdjustmentMagnitude"]
         members += f"<member>{_member_xml(body)}</member>"
     return _xml(200, "DescribePoliciesResponse",
-                f"<DescribePoliciesResult><ScalingPolicies>{members}</ScalingPolicies></DescribePoliciesResult>")
+                f"<DescribePoliciesResult><ScalingPolicies>{members}</ScalingPolicies>{next_xml}</DescribePoliciesResult>")
 
 
 def _delete_policy(p):
@@ -964,19 +1362,21 @@ def _put_lifecycle_hook(p):
 
 def _describe_lifecycle_hooks(p):
     asg_name = _p(p, "AutoScalingGroupName")
+    names = _parse_member_list(p, "LifecycleHookNames")
     members = ""
     for key, hook in _hooks.items():
-        if hook["AutoScalingGroupName"] != asg_name:
+        if hook["AutoScalingGroupName"] != asg_name or (names and hook["LifecycleHookName"] not in names):
             continue
         metadata = hook.get("NotificationMetadata")
         metadata_xml = f"<NotificationMetadata>{escape(metadata)}</NotificationMetadata>" if metadata else ""
         members += (f"<member>"
-                    f"<LifecycleHookName>{hook['LifecycleHookName']}</LifecycleHookName>"
-                    f"<AutoScalingGroupName>{hook['AutoScalingGroupName']}</AutoScalingGroupName>"
-                    f"<LifecycleTransition>{hook['LifecycleTransition']}</LifecycleTransition>"
+                    f"<LifecycleHookName>{escape(hook['LifecycleHookName'])}</LifecycleHookName>"
+                    f"<AutoScalingGroupName>{escape(hook['AutoScalingGroupName'])}</AutoScalingGroupName>"
+                    f"<LifecycleTransition>{escape(hook['LifecycleTransition'])}</LifecycleTransition>"
+                    f"{''.join(f'<{m}>{escape(hook[m])}</{m}>' for m in ('NotificationTargetARN', 'RoleARN') if hook.get(m))}"
                     f"{metadata_xml}"
                     f"<HeartbeatTimeout>{hook['HeartbeatTimeout']}</HeartbeatTimeout>"
-                    f"<DefaultResult>{hook['DefaultResult']}</DefaultResult>"
+                    f"<DefaultResult>{escape(hook['DefaultResult'])}</DefaultResult>"
                     f"</member>")
     return _xml(200, "DescribeLifecycleHooksResponse",
                 f"<DescribeLifecycleHooksResult><LifecycleHooks>{members}</LifecycleHooks></DescribeLifecycleHooksResult>")
@@ -1036,14 +1436,16 @@ def _put_scheduled_action(p):
 
 def _describe_scheduled_actions(p):
     asg_name = _p(p, "AutoScalingGroupName")
+    names = _parse_member_list(p, "ScheduledActionNames")
     members = ""
-    for key, sa in _scheduled_actions.items():
-        if asg_name and sa["AutoScalingGroupName"] != asg_name:
-            continue
+    actions, next_xml = _page(p, [sa for sa in _scheduled_actions.values()
+                                  if (not asg_name or sa["AutoScalingGroupName"] == asg_name)
+                                  and (not names or sa["ScheduledActionName"] in names)])
+    for sa in actions:
         members += (f"<member>"
-                    f"<ScheduledActionARN>{sa['ScheduledActionARN']}</ScheduledActionARN>"
-                    f"<ScheduledActionName>{sa['ScheduledActionName']}</ScheduledActionName>"
-                    f"<AutoScalingGroupName>{sa['AutoScalingGroupName']}</AutoScalingGroupName>"
+                    f"<ScheduledActionARN>{escape(sa['ScheduledActionARN'])}</ScheduledActionARN>"
+                    f"<ScheduledActionName>{escape(sa['ScheduledActionName'])}</ScheduledActionName>"
+                    f"<AutoScalingGroupName>{escape(sa['AutoScalingGroupName'])}</AutoScalingGroupName>"
                     f"<Recurrence>{escape(sa.get('Recurrence', ''))}</Recurrence>")
         for member in ("MinSize", "MaxSize", "DesiredCapacity"):
             value = sa.get(member, -1)
@@ -1058,7 +1460,7 @@ def _describe_scheduled_actions(p):
                 members += f"<{member}>{escape(sa[member])}</{member}>"
         members += "</member>"
     return _xml(200, "DescribeScheduledActionsResponse",
-                f"<DescribeScheduledActionsResult><ScheduledUpdateGroupActions>{members}</ScheduledUpdateGroupActions></DescribeScheduledActionsResult>")
+                f"<DescribeScheduledActionsResult><ScheduledUpdateGroupActions>{members}</ScheduledUpdateGroupActions>{next_xml}</DescribeScheduledActionsResult>")
 
 
 def _delete_scheduled_action(p):
@@ -1094,17 +1496,19 @@ def _create_or_update_tags(p):
 
 
 def _describe_tags(p):
+    filters = _parse_filters(p)
     members = ""
-    for asg_name, tag_list in _tags.items():
-        for t in tag_list:
-            members += (f"<member>"
-                        f"<Key>{t['Key']}</Key><Value>{t['Value']}</Value>"
-                        f"<ResourceId>{t['ResourceId']}</ResourceId>"
-                        f"<ResourceType>{t['ResourceType']}</ResourceType>"
-                        f"<PropagateAtLaunch>{'true' if t.get('PropagateAtLaunch') else 'false'}</PropagateAtLaunch>"
-                        f"</member>")
+    tags, next_xml = _page(p, [t for tag_list in _tags.values() for t in tag_list
+                               if _tag_matches_filters(t, filters)])
+    for t in tags:
+        members += (f"<member>"
+                    f"<Key>{escape(t['Key'])}</Key><Value>{escape(t['Value'])}</Value>"
+                    f"<ResourceId>{escape(t['ResourceId'])}</ResourceId>"
+                    f"<ResourceType>{t['ResourceType']}</ResourceType>"
+                    f"<PropagateAtLaunch>{'true' if t.get('PropagateAtLaunch') else 'false'}</PropagateAtLaunch>"
+                    f"</member>")
     return _xml(200, "DescribeTagsResponse",
-                f"<DescribeTagsResult><Tags>{members}</Tags></DescribeTagsResult>")
+                f"<DescribeTagsResult><Tags>{members}</Tags>{next_xml}</DescribeTagsResult>")
 
 
 def _delete_tags(p):
