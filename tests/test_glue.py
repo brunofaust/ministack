@@ -1837,7 +1837,8 @@ def test_glue_reset_clears_every_store_across_regions():
 
     gluemod.reset()
 
-    assert all(not store.has_any() for store in regional_stores.values())
+    assert list(gluemod._databases.keys()) == ["default"]
+    assert all(not store.has_any() for key, store in regional_stores.items() if key != "databases")
     assert not gluemod._tags._data
 
 
@@ -2179,7 +2180,7 @@ def test_list_namespaces_returns_glue_databases():
     _svc("glue")._databases["db_a"] = {"Name": "db_a"}
     _svc("glue")._databases["db_b"] = {"Name": "db_b"}
     _, _, payload = _call("GET", "/iceberg/v1/catalogs/000000000000/namespaces")
-    assert payload["namespaces"] == [["db_a"], ["db_b"]]
+    assert {tuple(namespace) for namespace in payload["namespaces"]} == {("default",), ("db_a",), ("db_b",)}
 
 
 def test_get_namespace_404s_when_database_missing():
@@ -3715,3 +3716,15 @@ def test_glue_column_statistics_for_partition_missing_and_int_time(glue, partiti
     assert resp["body"]["ColumnStatisticsList"][0]["AnalyzedTime"] == 1700000000
     assert resp["body"]["Errors"] == [{"ColumnName": "y", "Error": {
         "ErrorCode": "EntityNotFoundException", "ErrorMessage": "Statistics do not exist for this column"}}]
+
+
+def test_default_database_is_provisioned(glue):
+    """AWS creates the `default` database in every account and region."""
+    db = glue.get_database(Name="default")["Database"]
+    assert db["Name"] == "default"
+    assert db["Parameters"] == {}
+    glue.create_table(DatabaseName="default", TableInput={"Name": "default_db_table"})
+    try:
+        assert glue.get_table(DatabaseName="default", Name="default_db_table")["Table"]["Name"] == "default_db_table"
+    finally:
+        glue.delete_table(DatabaseName="default", Name="default_db_table")
