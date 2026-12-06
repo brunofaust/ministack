@@ -510,6 +510,7 @@ SERVICE_REGISTRY = {
     "route53": {"module": "route53"},
     "s3": {"module": "s3"},
     "s3files": {"module": "s3files"},
+    "lakeformation": {"module": "lakeformation"},
     "scheduler": {"module": "scheduler"},
     "secretsmanager": {"module": "secretsmanager"},
     "servicediscovery": {"module": "servicediscovery"},
