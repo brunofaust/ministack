@@ -2040,3 +2040,19 @@ def test_s3tables_create_table_refuses_an_invalid_iceberg_type(s3tables, kind):
     finally:
         s3tables.delete_namespace(tableBucketARN=bucket, namespace="ns")
         s3tables.delete_table_bucket(tableBucketARN=bucket)
+
+
+def test_iceberg_s3_endpoint_follows_the_callers_host_header():
+    """The advertised s3.endpoint is the address the caller used, not this container's address."""
+    from ministack.services import s3tables
+
+    assert s3tables._reachable_s3_endpoint({"Host": "localhost:4566"}) == "http://localhost:4566"
+    assert s3tables._reachable_s3_endpoint({"host": "ministack:4566"}) == "http://ministack:4566"
+    # No Host header: fall back to the container address / gateway URL, as before.
+    assert s3tables._reachable_s3_endpoint({}) == s3tables._reachable_s3_endpoint(None)
+
+    status, _headers, body = s3tables._iceberg_config(
+        {"warehouse": "arn:aws:s3tables:us-east-1:000000000000:bucket/test-bucket"}, {"Host": "localhost:4566"}
+    )
+    assert status == 200
+    assert json.loads(body)["defaults"]["s3.endpoint"] == "http://localhost:4566"
