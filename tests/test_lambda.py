@@ -16892,3 +16892,84 @@ def test_invoke_event_retry_reuses_request_id(lam, logs):
         assert seen_attempts == [expected_id, expected_id]
     finally:
         lam.delete_function(FunctionName=name)
+
+
+# ──────────────────── MemorySize: container limit and range validation ────────────────────
+
+
+@pytest.mark.parametrize("package_type", ["Zip", "Image"])
+@pytest.mark.parametrize("memory_size", [128, 256, 1024])
+def test_lambda_container_mem_limit_equals_memory_size(monkeypatch, package_type, memory_size):
+    """AWS caps an execution environment at its MemorySize; so does the container."""
+    monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
+    captured = _spawn_capture_run_kwargs(
+        monkeypatch, endpoint="http://localhost:4566",
+        config_overrides={"MemorySize": memory_size, "PackageType": package_type,
+                          "ImageUri": "public.ecr.aws/lambda/python:3.12"},
+    )
+    assert captured["mem_limit"] == f"{memory_size}m"
+
+
+def test_lambda_container_explicit_docker_flag_memory_wins(monkeypatch):
+    monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
+    captured = _spawn_capture_run_kwargs(
+        monkeypatch, endpoint="http://localhost:4566", docker_flags="-m 2g",
+        config_overrides={"MemorySize": 256},
+    )
+    assert captured["mem_limit"] == "2g"
+
+
+@pytest.mark.parametrize("memory_size", [0, 64, 127, 10241, 20000, True, "256"])
+def test_validate_memory_size_rejects_values_botocore_would_not(memory_size):
+    """botocore enforces the lower bound client-side, so the server check is
+    exercised directly for the values a raw HTTP client could send."""
+    status, _headers, body = _lambda_mod._validate_memory_size(memory_size)
+    assert status == 400
+    assert b"InvalidParameterValueException" in body
+    assert b"memorySize" in body
+
+
+@pytest.mark.parametrize("memory_size", [128, 10240])
+def test_validate_memory_size_accepts_aws_bounds(memory_size):
+    assert _lambda_mod._validate_memory_size(memory_size) is None
+    assert _lambda_mod._validate_memory_size(None) is None
+
+
+@pytest.mark.parametrize("memory_size", [10241, 20000])
+def test_lambda_memory_size_outside_aws_range_is_rejected(lam, memory_size):
+    name = f"mem-range-{_uuid_mod.uuid4().hex[:8]}"
+    zip_bytes = _make_zip("def handler(e, c): return 1")
+    with pytest.raises(ClientError) as exc:
+        lam.create_function(
+            FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+            Code={"ZipFile": zip_bytes}, MemorySize=memory_size,
+        )
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+    assert "memorySize" in exc.value.response["Error"]["Message"]
+    with pytest.raises(ClientError):
+        lam.get_function(FunctionName=name)
+
+    lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": zip_bytes}, MemorySize=128,
+    )
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.update_function_configuration(FunctionName=name, MemorySize=memory_size)
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        assert lam.get_function_configuration(FunctionName=name)["MemorySize"] == 128
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize("memory_size", [128, 3008, 10240])
+def test_lambda_memory_size_inside_aws_range_is_accepted(lam, memory_size):
+    name = f"mem-ok-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": _make_zip("def handler(e, c): return 1")}, MemorySize=memory_size,
+    )
+    try:
+        assert lam.get_function_configuration(FunctionName=name)["MemorySize"] == memory_size
+    finally:
+        lam.delete_function(FunctionName=name)

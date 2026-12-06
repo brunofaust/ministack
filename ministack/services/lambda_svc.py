@@ -1339,6 +1339,33 @@ def _validate_destination_config(destination_config: dict | None):
     return None
 
 
+# AWS documented MemorySize range for Lambda (MB). The floor also keeps the
+# Docker mem_limit (= MemorySize) above Docker's 6 MiB minimum.
+_MEMORY_SIZE_MIN_MB = 128
+_MEMORY_SIZE_MAX_MB = 10240
+
+
+def _validate_memory_size(value):
+    """AWS-shaped 400 when MemorySize is outside 128-10240 MB (or not an
+    integer), else None. None means the caller did not supply it."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        bound = f"greater than or equal to {_MEMORY_SIZE_MIN_MB}"
+    elif value < _MEMORY_SIZE_MIN_MB:
+        bound = f"greater than or equal to {_MEMORY_SIZE_MIN_MB}"
+    elif value > _MEMORY_SIZE_MAX_MB:
+        bound = f"less than or equal to {_MEMORY_SIZE_MAX_MB}"
+    else:
+        return None
+    return error_response_json(
+        "InvalidParameterValueException",
+        f"1 validation error detected: Value '{value}' at 'memorySize' failed to "
+        f"satisfy constraint: Member must have value {bound}",
+        400,
+    )
+
+
 def _validate_dead_letter_config(dead_letter_config: dict | None):
     target_arn = (dead_letter_config or {}).get("TargetArn")
     if not target_arn:
@@ -2513,6 +2540,9 @@ def _create_function(data: dict):
             400,
         )
 
+    err = _validate_memory_size(data.get("MemorySize"))
+    if err:
+        return err
     err = _validate_dead_letter_config(data.get("DeadLetterConfig"))
     if err:
         return err
@@ -3096,6 +3126,9 @@ def _update_config(name: str, data: dict):
         )
     err = _check_revision(_functions[name]["config"], data)
     if err is not None:
+        return err
+    err = _validate_memory_size(data.get("MemorySize"))
+    if err:
         return err
     err = _validate_dead_letter_config(data.get("DeadLetterConfig"))
     if err:
@@ -5103,6 +5136,13 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             "cross-architecture execution.",
             config.get("FunctionName"), docker_platform, reason)
         return _spawn_lambda_container(config, code_zip, _pin_platform=False)
+
+    # AWS gives an execution environment exactly its configured MemorySize and
+    # OOM-kills past it. Docker otherwise leaves the container uncapped, so a
+    # 256 MB function could grow without bound on the host. Set before the flags
+    # merge so an explicit `-m` in LAMBDA_DOCKER_FLAGS still wins. Applies to
+    # Zip and Image package types alike (both reach this spawn).
+    run_kwargs["mem_limit"] = f"{int(config.get('MemorySize', 128))}m"
 
     # Apply LAMBDA_DOCKER_FLAGS — merge parsed kwargs into run_kwargs
     if LAMBDA_DOCKER_FLAGS:
