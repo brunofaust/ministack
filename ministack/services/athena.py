@@ -17,6 +17,7 @@ Supports: StartQueryExecution, GetQueryExecution, GetQueryResults,
 import asyncio
 import copy
 import csv
+import datetime
 import io
 import json
 import logging
@@ -1100,6 +1101,9 @@ async def _run_duckdb(query, database, catalog=None):
     def _execute_blocking():
         conn = duckdb.connect(":memory:")
         try:
+            # Athena renders TIMESTAMP WITH TIME ZONE values in UTC; DuckDB
+            # defaults to the host's zone, which would leak into results.
+            conn.execute("SET TimeZone = 'UTC'")
             # DuckDB 2.0's type_pushdown makes the CSV reader's TRY_CAST strict; 1.x has no such optimizer.
             try:
                 conn.execute("SET disabled_optimizers = 'type_pushdown'")
@@ -1220,8 +1224,23 @@ def _materialize_table_files(location, workdirs):
 
 
 def _datum_text(value):
+    """Render one result cell the way Athena's GetQueryResults does.
+
+    Timestamps are ``YYYY-MM-DD HH:MM:SS.mmm`` (millisecond precision),
+    ``TIMESTAMP WITH TIME ZONE`` values carry a trailing `` UTC``, dates are
+    ISO-8601. DuckDB's ``str(datetime)`` would give microseconds and a
+    ``+00:00`` offset, which Athena consumers do not parse.
+    """
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, datetime.datetime):
+        zone = value.tzinfo
+        if zone is not None:
+            value = value.astimezone(datetime.timezone.utc)
+        text = value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        return f"{text} UTC" if zone is not None else text
+    if isinstance(value, datetime.date):
+        return value.isoformat()
     return str(value)
 
 

@@ -1547,3 +1547,40 @@ def test_athena_rest_json_routes():
         assert _athena_rest("DELETE", f"/workgroups/{name}?RecursiveDeleteOption=true")[0] == 200
     status, error = _athena_rest("GET", f"/workgroups/{name}")
     assert (status, error["__type"]) == (400, "InvalidRequestException")
+
+
+def test_athena_query_returns_timestamptz_values(athena):
+    """A TIMESTAMP WITH TIME ZONE column round-trips: DuckDB needs pytz to hand the value back."""
+    resp = athena.start_query_execution(
+        QueryString="SELECT TIMESTAMPTZ '2026-01-01 00:00:00.123456+00' AS ts, TIMESTAMP '2026-01-01 00:00:00.5' AS plain, DATE '2026-01-02' AS d, 1 AS num",
+        QueryExecutionContext={"Database": "default"},
+        ResultConfiguration={"OutputLocation": "s3://athena-results/"},
+    )
+    query_id = resp["QueryExecutionId"]
+    state = None
+    reason = None
+    for _ in range(20):
+        status = athena.get_query_execution(QueryExecutionId=query_id)["QueryExecution"]["Status"]
+        state = status["State"]
+        reason = status.get("StateChangeReason")
+        if state in ("SUCCEEDED", "FAILED", "CANCELLED"):
+            break
+        time.sleep(0.2)
+    assert state == "SUCCEEDED", f"Query ended in state: {state} ({reason})"
+    rows = athena.get_query_results(QueryExecutionId=query_id)["ResultSet"]["Rows"]
+    values = [cell["VarCharValue"] for cell in rows[-1]["Data"]]
+    # Rendered in UTC whatever the host's zone, millisecond precision and a
+    # trailing " UTC", the way Athena's GetQueryResults returns it.
+    assert values == ["2026-01-01 00:00:00.123 UTC", "2026-01-01 00:00:00.500", "2026-01-02", "1"]
+
+
+def test_athena_datum_text_renders_temporal_values_like_athena():
+    import datetime
+
+    from ministack.services import athena as athena_mod
+
+    aware = datetime.datetime(2026, 9, 6, 10, 19, 57, 182000, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+    assert athena_mod._datum_text(aware) == "2026-09-06 08:19:57.182 UTC"
+    assert athena_mod._datum_text(datetime.datetime(2026, 9, 6, 8, 19, 57, 182999)) == "2026-09-06 08:19:57.182"
+    assert athena_mod._datum_text(datetime.date(2026, 9, 6)) == "2026-09-06"
+    assert athena_mod._datum_text(True) == "true"
