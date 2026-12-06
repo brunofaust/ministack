@@ -898,6 +898,7 @@ When Docker is available, `StartApplication` for a `FLINK-1_19` or `FLINK-1_20` 
 |----------|---------|-------------|
 | `GATEWAY_PORT` | `4566` | Port to listen on. Also accepts `EDGE_PORT` (LocalStack compatibility alias) |
 | `MINISTACK_HOST` | `localhost` | Hostname used in response URLs and EKS cluster endpoints. Set a hostname reachable by your clients, not a wildcard bind address |
+| `MINISTACK_EXTRA_HOSTS` | _(unset)_ | Comma-separated extra base hosts accepted for virtual-hosted S3 requests (`<bucket>.<host>`). `MINISTACK_HOST`, `localhost` and `localhost.localstack.cloud` are always accepted, so a host-side client reaching a container at `<bucket>.localhost:<port>` works even when `MINISTACK_HOST` is the in-network name. |
 | `MINISTACK_ACCOUNT_ID` | `000000000000` | Default AWS account ID. Overridden per-request when `AWS_ACCESS_KEY_ID` is a 12-digit number (see [Multi-Tenancy](#multi-tenancy)) |
 | `MINISTACK_REGION` | `us-east-1` | AWS region reported in ARNs and service responses across all services |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |

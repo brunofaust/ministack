@@ -28,6 +28,21 @@ from email.utils import formatdate
 from urllib.parse import parse_qs, quote, unquote, urlencode
 
 _MINISTACK_HOST = os.environ.get("MINISTACK_HOST", "localhost")
+# Base hosts a virtual-hosted S3 request may carry besides MINISTACK_HOST: a host
+# process reaching a container's published port says `<bucket>.localhost` (and
+# `<bucket>.localhost.localstack.cloud`, the LocalStack convention), while the
+# container itself is addressed as MINISTACK_HOST. `MINISTACK_EXTRA_HOSTS` is a
+# comma-separated list of further base hosts.
+_S3_VHOST_BASE_HOSTS = frozenset(
+    host.strip().lower()
+    for host in (
+        _MINISTACK_HOST,
+        "localhost",
+        "localhost.localstack.cloud",
+        *os.environ.get("MINISTACK_EXTRA_HOSTS", "").split(","),
+    )
+    if host.strip()
+)
 _MINISTACK_PORT = os.environ.get("GATEWAY_PORT", "4566")
 AUTH = os.environ.get("AUTH", "false").lower() == "true"
 
@@ -156,7 +171,7 @@ def _extract_s3_vhost_bucket(host: str):
         return None
     if ".." in candidate or _IPV4_RE.match(candidate):
         return None
-    if tail == _MINISTACK_HOST or tail.endswith("." + _MINISTACK_HOST):
+    if any(tail == base or tail.endswith("." + base) for base in _S3_VHOST_BASE_HOSTS):
         return candidate
     first_tail_segment = tail.split(".", 1)[0]
     if first_tail_segment == "s3" or first_tail_segment.startswith(("s3-", "s3express-")):
