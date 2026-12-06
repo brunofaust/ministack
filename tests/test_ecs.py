@@ -3393,6 +3393,29 @@ def test_ecs_task_runs_on_its_declared_runtime_platform(cpu_architecture, expect
     assert kwargs.get("platform") == expected_platform
 
 
+def test_ecs_task_metadata_carries_task_level_limits(monkeypatch):
+    """v4 task metadata reports task-level cpu (vCPU) and memory (MiB) as `Limits`."""
+    from ministack.services import ecs_metadata
+
+    captured = {}
+    monkeypatch.setattr(
+        ecs_metadata, "register_container",
+        lambda token, task_arn, task_payload, container_payload: captured.update(task=task_payload),
+    )
+
+    def register(td):
+        ecs_service._register_metadata(
+            "arn:aws:ecs:us-east-1:000000000000:task/c/t1", "arn:aws:ecs:us-east-1:000000000000:cluster/c",
+            td, {"name": "app", "image": "busybox"}, "FARGATE", {}, False, None,
+        )
+        return captured["task"]
+
+    assert register({"family": "f", "cpu": "1024", "memory": "2048"})["Limits"] == {"CPU": 1, "Memory": 2048}
+    assert register({"family": "f", "cpu": "512"})["Limits"] == {"CPU": 0.5}
+    assert "Limits" not in register({"family": "f"})
+    assert ecs_service._task_limits({"cpu": "1 vCPU", "memory": "2 GB"}) == {}
+
+
 # ---- Forced rolling deployments (simulated workers, no Docker) ----
 def _decoded(response):
     assert response[0] == 200, response
