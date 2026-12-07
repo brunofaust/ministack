@@ -104,6 +104,7 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "s3": "s3",
     "s3files": "s3",
     "s3tables": "s3tables",
+    "s3vectors": "s3vectors",
     "scheduler": "scheduler",
     "secretsmanager": "secretsmanager",
     "servicediscovery": "servicediscovery",
@@ -572,6 +573,7 @@ _BOTOCORE_SERVICE_MAP: dict[str, list[str]] = {
     "route53": ["route53"],
     "s3files": [],  # uses S3 namespace but different paths
     "s3tables": ["s3tables"],
+    "s3vectors": ["s3vectors"],
     "scheduler": ["scheduler"],
     "ses": ["sesv2"],  # the v2 REST API; v1 names its Action
     "signer": ["signer"],

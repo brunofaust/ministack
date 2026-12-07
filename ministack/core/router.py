@@ -562,6 +562,19 @@ SERVICE_PATTERNS = {
         "credential_scope": "s3tables",
         "path_prefixes": ["/buckets", "/iceberg"],
     },
+    # S3 Vectors is REST-POST-per-fixed-path (rest-json, signingName "s3vectors"): every
+    # operation is `POST /<OperationName>` with the resource identity in the JSON body, so
+    # `path_prefixes` lists the literal operation paths. SigV4 clients route by credential scope.
+    "s3vectors": {
+        "host_patterns": [r"s3vectors\."],
+        "credential_scope": "s3vectors",
+        "path_prefixes": [
+            "/CreateVectorBucket", "/GetVectorBucket", "/DeleteVectorBucket", "/ListVectorBuckets",
+            "/PutVectorBucketPolicy", "/GetVectorBucketPolicy", "/DeleteVectorBucketPolicy",
+            "/CreateIndex", "/GetIndex", "/DeleteIndex", "/ListIndexes",
+            "/PutVectors", "/GetVectors", "/DeleteVectors", "/ListVectors", "/QueryVectors",
+        ],
+    },
     # NOTE: bedrock-runtime must be listed BEFORE bedrock because the host
     # `bedrock-runtime.{region}.amazonaws.com` matches both `bedrock-runtime\.`
     # and the looser `bedrock\.` regex — detect_service iterates in dict order.
