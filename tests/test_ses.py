@@ -2225,3 +2225,148 @@ def test_ses_events_setup_is_cleared_by_a_reset():
         with pytest.raises(ClientError) as exc:
             call(**kwargs)
         assert exc.value.response["Error"]["Code"] == "NotFoundException"
+
+
+def _sns_destination(name, enabled=True, events=("send",)):
+    return {
+        "Name": name,
+        "Enabled": enabled,
+        "MatchingEventTypes": list(events),
+        "SNSDestination": {"TopicARN": "arn:aws:sns:us-east-1:000000000000:ses-events"},
+    }
+
+
+def test_ses_v1_event_destination_lifecycle(ses):
+    cs = f"cs-ed-{_uuid_mod.uuid4().hex[:8]}"
+    ses.create_configuration_set(ConfigurationSet={"Name": cs})
+    ses.create_configuration_set_event_destination(
+        ConfigurationSetName=cs, EventDestination=_sns_destination("events"))
+
+    def described():
+        return ses.describe_configuration_set(
+            ConfigurationSetName=cs, ConfigurationSetAttributeNames=["eventDestinations"]
+        )["EventDestinations"]
+
+    [dest] = described()
+    assert dest["Name"] == "events"
+    assert dest["Enabled"] is True
+    assert dest["MatchingEventTypes"] == ["send"]
+    assert dest["SNSDestination"]["TopicARN"].endswith(":ses-events")
+
+    ses.update_configuration_set_event_destination(
+        ConfigurationSetName=cs,
+        EventDestination=_sns_destination("events", enabled=False, events=("send", "bounce")),
+    )
+    [dest] = described()
+    assert dest["Enabled"] is False
+    assert dest["MatchingEventTypes"] == ["send", "bounce"]
+
+    ses.delete_configuration_set_event_destination(ConfigurationSetName=cs, EventDestinationName="events")
+    assert described() == []
+    # Not requested -> not returned.
+    assert "EventDestinations" not in ses.describe_configuration_set(ConfigurationSetName=cs)
+
+
+def test_ses_v1_event_destination_cloudwatch_and_firehose_shapes(ses):
+    cs = f"cs-ed-{_uuid_mod.uuid4().hex[:8]}"
+    ses.create_configuration_set(ConfigurationSet={"Name": cs})
+    ses.create_configuration_set_event_destination(
+        ConfigurationSetName=cs,
+        EventDestination={
+            "Name": "cw", "Enabled": True, "MatchingEventTypes": ["delivery"],
+            "CloudWatchDestination": {"DimensionConfigurations": [{
+                "DimensionName": "campaign", "DimensionValueSource": "messageTag",
+                "DefaultDimensionValue": "none"}]},
+        },
+    )
+    ses.create_configuration_set_event_destination(
+        ConfigurationSetName=cs,
+        EventDestination={
+            "Name": "fh", "Enabled": True, "MatchingEventTypes": ["bounce"],
+            "KinesisFirehoseDestination": {
+                "IAMRoleARN": "arn:aws:iam::000000000000:role/r",
+                "DeliveryStreamARN": "arn:aws:firehose:us-east-1:000000000000:deliverystream/d"},
+        },
+    )
+    by_name = {d["Name"]: d for d in ses.describe_configuration_set(
+        ConfigurationSetName=cs, ConfigurationSetAttributeNames=["eventDestinations"]
+    )["EventDestinations"]}
+    assert by_name["cw"]["CloudWatchDestination"]["DimensionConfigurations"][0]["DimensionName"] == "campaign"
+    assert by_name["fh"]["KinesisFirehoseDestination"]["DeliveryStreamARN"].endswith("deliverystream/d")
+
+
+def test_ses_v1_event_destination_errors(ses):
+    cs = f"cs-ed-{_uuid_mod.uuid4().hex[:8]}"
+    with pytest.raises(ClientError) as exc:
+        ses.create_configuration_set_event_destination(
+            ConfigurationSetName=cs, EventDestination=_sns_destination("events"))
+    assert exc.value.response["Error"]["Code"] == "ConfigurationSetDoesNotExist"
+
+    ses.create_configuration_set(ConfigurationSet={"Name": cs})
+    ses.create_configuration_set_event_destination(
+        ConfigurationSetName=cs, EventDestination=_sns_destination("events"))
+    with pytest.raises(ClientError) as exc:
+        ses.create_configuration_set_event_destination(
+            ConfigurationSetName=cs, EventDestination=_sns_destination("events"))
+    assert exc.value.response["Error"]["Code"] == "EventDestinationAlreadyExists"
+    with pytest.raises(ClientError) as exc:
+        ses.update_configuration_set_event_destination(
+            ConfigurationSetName=cs, EventDestination=_sns_destination("other"))
+    assert exc.value.response["Error"]["Code"] == "EventDestinationDoesNotExist"
+    with pytest.raises(ClientError) as exc:
+        ses.delete_configuration_set_event_destination(ConfigurationSetName=cs, EventDestinationName="other")
+    assert exc.value.response["Error"]["Code"] == "EventDestinationDoesNotExist"
+
+
+def test_ses_v1_event_destination_rejects_invalid_shapes_without_mutation():
+    _ses_svc.reset()
+    _ses_svc._create_configuration_set({"ConfigurationSet.Name": "cfg"})
+    sns = "arn:aws:sns:us-east-1:000000000000:t"
+    role = "arn:aws:iam::000000000000:role/r"
+    stream = "arn:aws:firehose:us-east-1:000000000000:deliverystream/d"
+    base = {"EventDestination.Name": "dest", "EventDestination.MatchingEventTypes.member.1": "send"}
+    cases = (
+        {},
+        {"EventDestination.Name": "dest"},
+        base,
+        {**base, "EventDestination.SNSDestination.TopicARN": sns,
+         "EventDestination.KinesisFirehoseDestination.IAMRoleARN": role,
+         "EventDestination.KinesisFirehoseDestination.DeliveryStreamARN": stream},
+        {**base, "EventDestination.KinesisFirehoseDestination.IAMRoleARN": role},
+        {**base, "EventDestination.SNSDestination.TopicARN": ""},
+        {**base, "EventDestination.CloudWatchDestination.DimensionConfigurations.member.1.DimensionName": "d"},
+    )
+    for fields in cases:
+        params = {"Action": "CreateConfigurationSetEventDestination", "ConfigurationSetName": "cfg", **fields}
+        response = asyncio.run(_ses_svc.handle_request("POST", "/", {}, urlencode(params).encode(), {}))
+        assert response[0] == 400
+        assert not _ses_svc._configuration_sets["cfg"].get("EventDestinations")
+    _ses_svc.reset()
+
+
+def test_ses_v1_delivery_options(ses):
+    cs = f"cs-do-{_uuid_mod.uuid4().hex[:8]}"
+    ses.create_configuration_set(ConfigurationSet={"Name": cs})
+    assert "DeliveryOptions" not in ses.describe_configuration_set(
+        ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={"TlsPolicy": "Require"})
+    described = ses.describe_configuration_set(
+        ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert described["DeliveryOptions"] == {"TlsPolicy": "Require"}
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={"TlsPolicy": "Optional"})
+    assert ses.describe_configuration_set(
+        ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"]
+    )["DeliveryOptions"] == {"TlsPolicy": "Optional"}
+
+
+def test_ses_v1_delivery_options_errors(ses):
+    with pytest.raises(ClientError) as exc:
+        ses.put_configuration_set_delivery_options(
+            ConfigurationSetName="no-such-cs", DeliveryOptions={"TlsPolicy": "Require"})
+    assert exc.value.response["Error"]["Code"] == "ConfigurationSetDoesNotExist"
+    cs = f"cs-do-{_uuid_mod.uuid4().hex[:8]}"
+    ses.create_configuration_set(ConfigurationSet={"Name": cs})
+    params = {"Action": "PutConfigurationSetDeliveryOptions", "ConfigurationSetName": cs,
+              "DeliveryOptions.TlsPolicy": "Sometimes"}
+    response = asyncio.run(_ses_svc.handle_request("POST", "/", {}, urlencode(params).encode(), {}))
+    assert response[0] == 400
