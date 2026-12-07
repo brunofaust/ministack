@@ -4534,12 +4534,21 @@ def test_ecs_runs_a_held_ecr_image_without_pulling(monkeypatch):
     monkeypatch.setattr(ecr, "_held_image", lambda image: ("111122223333", "us-east-2", "held", "v1")
                         if image == uri else None)
     monkeypatch.setattr(ecr, "held_image_readable", lambda image, principal: True)
-    monkeypatch.setattr(ecr, "held_image_archive",
-                        lambda image, arch: (b"archive", "sha256:cfg") if arch == "arm64" else None)
+    import io
+    archives = []
+
+    def held_archive(image, arch):
+        if arch != "arm64":
+            return None
+        archives.append(io.BytesIO(b"archive"))
+        return archives[-1], "sha256:cfg"
+
+    monkeypatch.setattr(ecr, "held_image_archive", held_archive)
     client = MagicMock()
     client.info.return_value = {"Architecture": "aarch64"}
     ecs._run_docker_container(client, {"image": uri}, {}, refresh_image=True)
-    client.images.load.assert_called_once_with(b"archive")
+    client.images.load.assert_called_once_with(archives[0])
+    assert archives[0].closed  # the temp archive is released once loaded
     client.images.pull.assert_not_called()
     client.containers.run.assert_called_once_with(uri)
 
