@@ -1108,7 +1108,7 @@ async def _run_duckdb(query, database, catalog=None):
             if s3_table_buckets:
                 _attach_s3_table_buckets(conn, s3_table_buckets)
             if "read_avro(" in rewritten:
-                conn.execute("INSTALL avro; LOAD avro;")
+                load_duckdb_extensions(conn, "avro")
             result = conn.execute(rewritten)
             columns = []
             column_types = []
@@ -1296,6 +1296,22 @@ def _hive_options(partitions):
     return f"hive_partitioning = true, hive_types = {{{types}}}"
 
 
+def load_duckdb_extensions(conn, *names):
+    """Load DuckDB extensions into *conn*.
+
+    With ``DUCKDB_EXTENSION_DIR`` set (the ``full`` image bakes httpfs, iceberg and avro there) the
+    extensions are only loaded from that directory, never downloaded, so queries work offline.
+    Without it each extension is installed from DuckDB's extension repository first."""
+    extension_dir = os.environ.get("DUCKDB_EXTENSION_DIR", "")
+    if extension_dir:
+        escaped = extension_dir.replace("'", "''")
+        conn.execute(f"SET extension_directory = '{escaped}'")
+    for name in names:
+        if not extension_dir:
+            conn.execute(f"INSTALL {name}")
+        conn.execute(f"LOAD {name}")
+
+
 # Athena names each S3 table bucket's catalog "s3tablescatalog/<bucket>".
 _S3_TABLES_CATALOG_PREFIX = "s3tablescatalog/"
 
@@ -1304,7 +1320,7 @@ def _attach_s3_table_buckets(conn, buckets):
     """Attach each table bucket through MiniStack's own Iceberg REST catalog, as
     Firehose's Iceberg delivery does; runs on the query's worker thread."""
     port = os.environ.get("GATEWAY_PORT", "4566")
-    conn.execute("INSTALL iceberg; LOAD iceberg; INSTALL httpfs; LOAD httpfs;")
+    load_duckdb_extensions(conn, "iceberg", "httpfs")
     from ministack.services.s3tables import _vended_access_key
 
     # The access key names the caller's account, so the loopback calls stay in its scope.

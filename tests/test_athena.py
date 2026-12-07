@@ -1547,3 +1547,43 @@ def test_athena_rest_json_routes():
         assert _athena_rest("DELETE", f"/workgroups/{name}?RecursiveDeleteOption=true")[0] == 200
     status, error = _athena_rest("GET", f"/workgroups/{name}")
     assert (status, error["__type"]) == (400, "InvalidRequestException")
+
+
+class _RecordingConnection:
+    def __init__(self):
+        self.statements = []
+
+    def execute(self, statement):
+        self.statements.append(statement)
+
+
+def test_duckdb_extensions_are_installed_when_no_extension_dir(monkeypatch):
+    from ministack.services.athena import load_duckdb_extensions
+
+    monkeypatch.delenv("DUCKDB_EXTENSION_DIR", raising=False)
+    conn = _RecordingConnection()
+    load_duckdb_extensions(conn, "iceberg", "httpfs")
+    assert conn.statements == ["INSTALL iceberg", "LOAD iceberg", "INSTALL httpfs", "LOAD httpfs"]
+
+
+def test_duckdb_extensions_load_without_download_from_extension_dir(monkeypatch):
+    from ministack.services.athena import load_duckdb_extensions
+
+    monkeypatch.setenv("DUCKDB_EXTENSION_DIR", "/opt/duckdb_ext")
+    conn = _RecordingConnection()
+    load_duckdb_extensions(conn, "iceberg", "httpfs")
+    assert conn.statements == [
+        "SET extension_directory = '/opt/duckdb_ext'",
+        "LOAD iceberg",
+        "LOAD httpfs",
+    ]
+    assert not any(statement.startswith("INSTALL") for statement in conn.statements)
+
+
+def test_duckdb_extension_dir_is_quoted_for_sql(monkeypatch):
+    from ministack.services.athena import load_duckdb_extensions
+
+    monkeypatch.setenv("DUCKDB_EXTENSION_DIR", "/opt/it's")
+    conn = _RecordingConnection()
+    load_duckdb_extensions(conn, "avro")
+    assert conn.statements[0] == "SET extension_directory = '/opt/it''s'"

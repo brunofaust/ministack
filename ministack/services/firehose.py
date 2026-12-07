@@ -895,7 +895,9 @@ def _iceberg_write_group(warehouse: str, db: str, table: str, keys: list, group:
     port = _gateway_port()
     region = get_region()
     con = duckdb.connect()
-    con.execute("INSTALL iceberg; LOAD iceberg; INSTALL httpfs; LOAD httpfs;")
+    from ministack.services.athena import load_duckdb_extensions
+
+    load_duckdb_extensions(con, "iceberg", "httpfs")
     tbl = f'__cat."{db}"."{table}"'
 
     def _tmp(recs):
