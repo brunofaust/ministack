@@ -621,3 +621,179 @@ def test_ecs_launch_exception_stops_task_for_stepfunctions(monkeypatch):
     assert task["stopCode"] == "TaskFailedToStart"
     with pytest.raises(stepfunctions._ExecutionError):
         stepfunctions._raise_if_ecs_task_failed(SimpleNamespace(), [task])
+
+
+def _enhanced_index(vectors, *, name="hybrid", config=None, metric="cosine"):
+    """A fresh vector bucket plus an index with ``config`` as its metadataConfiguration."""
+    vectors.reset()
+    bucket_arn = _payload(vectors._create_vector_bucket({"vectorBucketName": f"{name}-bucket"}))["vectorBucketArn"]
+    response = vectors._create_index({
+        "vectorBucketArn": bucket_arn,
+        "indexName": name,
+        "dataType": "float32",
+        "dimension": 2,
+        "distanceMetric": metric,
+        "metadataConfiguration": config,
+    })
+    assert response[0] == 200, response
+    return _payload(response)["indexArn"]
+
+
+def _put(vectors, index_arn, rows):
+    assert vectors._put_vectors({
+        "indexArn": index_arn,
+        "vectors": [{"key": key, "data": {"float32": vec}, "metadata": meta} for key, vec, meta in rows],
+    })[0] == 200
+
+
+_HYBRID_CONFIG = {
+    "nonFilterableMetadataKeys": ["body"],
+    "textSearchConfigurations": [{"metadataKey": "body", "language": "en"}, {"metadataKey": "title"}],
+}
+
+
+def test_s3vectors_index_is_enhanced_and_reports_its_metadata_configuration():
+    """GetIndex returns indexMode ENHANCED and the non-filterable and text search configuration."""
+    vectors = importlib.import_module("ministack.services.s3vectors")
+    index_arn = _enhanced_index(vectors, config=_HYBRID_CONFIG)
+    index = _payload(vectors._get_index({"indexArn": index_arn}))["index"]
+    assert index["indexMode"] == "ENHANCED"
+    assert index["metadataConfiguration"] == {
+        "nonFilterableMetadataKeys": ["body"],
+        "textSearchConfigurations": [
+            {"metadataKey": "body", "language": "en", "status": "ACTIVE"},
+            {"metadataKey": "title", "status": "ACTIVE"},
+        ],
+    }
+    for bad in (
+        {"textSearchConfigurations": [{"metadataKey": "a", "language": "xx"}]},
+        {"textSearchConfigurations": [{"metadataKey": "a"}, {"metadataKey": "a"}]},
+        {"nonFilterableMetadataKeys": ["k"] * 11},
+    ):
+        bucket_arn = index_arn.split("/index/")[0]
+        response = vectors._create_index({
+            "vectorBucketArn": bucket_arn, "indexName": "bad", "dataType": "float32",
+            "dimension": 2, "distanceMetric": "cosine", "metadataConfiguration": bad,
+        })
+        assert response[0] == 400
+        assert _payload(response)["__type"] == "ValidationException"
+
+
+def test_s3vectors_zvec_backed_data_plane_round_trip_and_persists_per_index():
+    """Vectors and metadata round-trip through the index's Zvec collection; delete and overwrite apply."""
+    import os
+
+    vectors = importlib.import_module("ministack.services.s3vectors")
+    index_arn = _enhanced_index(vectors, config=_HYBRID_CONFIG)
+    _put(vectors, index_arn, [("a/1", [1.0, 0.0], {"kind": "x"}), ("b:2", [0.0, 1.0], {"kind": "y"})])
+    _put(vectors, index_arn, [("a/1", [3.0, 4.0], {"kind": "z"})])
+    got = _payload(vectors._get_vectors({
+        "indexArn": index_arn, "keys": ["a/1", "missing"], "returnData": True, "returnMetadata": True}))
+    assert [v["key"] for v in got["vectors"]] == ["a/1"]
+    assert got["vectors"][0]["data"]["float32"] == pytest.approx([3.0, 4.0])
+    assert got["vectors"][0]["metadata"] == {"kind": "z"}
+    listed = _payload(vectors._list_vectors({"indexArn": index_arn, "returnMetadata": True}))["vectors"]
+    assert [v["key"] for v in listed] == ["a/1", "b:2"]
+    assert vectors._delete_vectors({"indexArn": index_arn, "keys": ["a/1", "missing"]})[0] == 200
+    assert [v["key"] for v in _payload(vectors._list_vectors({"indexArn": index_arn}))["vectors"]] == ["b:2"]
+    assert len(os.listdir(vectors.ZVEC_DIR)) == 1
+    assert vectors._delete_index({"indexArn": index_arn})[0] == 200
+    assert not os.listdir(vectors.ZVEC_DIR)
+
+
+def test_s3vectors_filter_is_applied_before_topk_and_rejects_non_filterable_keys():
+    """A filter selects among all vectors before topK, and a non-filterable key in it is a ValidationException."""
+    vectors = importlib.import_module("ministack.services.s3vectors")
+    index_arn = _enhanced_index(vectors, config=_HYBRID_CONFIG)
+    _put(vectors, index_arn, [
+        ("near-a", [1.0, 0.0], {"kind": "a", "body": "alpha"}),
+        ("near-a2", [0.9, 0.1], {"kind": "a", "body": "alpha"}),
+        ("far-b", [0.0, 1.0], {"kind": "b", "body": "beta"}),
+    ])
+    result = _payload(vectors._query_vectors({
+        "indexArn": index_arn, "queryVector": {"float32": [1.0, 0.0]}, "topK": 1,
+        "filter": {"kind": {"$eq": "b"}}, "returnMetadata": True, "returnDistance": True}))
+    assert [v["key"] for v in result["vectors"]] == ["far-b"]
+    assert result["vectors"][0]["metadata"] == {"kind": "b", "body": "beta"}
+    assert result["vectors"][0]["distance"] == pytest.approx(1.0)
+    rejected = vectors._query_vectors({
+        "indexArn": index_arn, "queryVector": {"float32": [1.0, 0.0]}, "topK": 1,
+        "filter": {"$and": [{"kind": {"$eq": "a"}}, {"body": {"$eq": "alpha"}}]}})
+    assert rejected[0] == 400
+    assert _payload(rejected)["__type"] == "ValidationException"
+
+
+def test_s3vectors_text_only_query_ranks_by_bm25_and_returns_scores():
+    """queryTexts alone ranks by BM25 per searchable key, with bm25Scores and no distance."""
+    vectors = importlib.import_module("ministack.services.s3vectors")
+    index_arn = _enhanced_index(vectors, config=_HYBRID_CONFIG)
+    _put(vectors, index_arn, [
+        ("fox", [1.0, 0.0], {"body": "the quick brown fox", "title": "fox tales"}),
+        ("foxes", [0.0, 1.0], {"body": "fox fox fox jumps", "title": "other"}),
+        ("dog", [0.7, 0.7], {"body": "a lazy dog", "title": "dogs"}),
+    ])
+    result = _payload(vectors._query_vectors({
+        "indexArn": index_arn, "topK": 5, "queryTexts": [{"text": "fox", "metadataKey": "body"}],
+        "returnScores": True, "returnDistance": True}))
+    assert [v["key"] for v in result["vectors"]] == ["foxes", "fox"]
+    top = result["vectors"][0]
+    assert "distance" not in top
+    assert top["scores"]["bm25Scores"][0]["metadataKey"] == "body"
+    assert top["scores"]["bm25Scores"][0]["score"] > result["vectors"][1]["scores"]["bm25Scores"][0]["score"]
+    assert "fused" not in top["scores"]
+    # a text query honours the metadata filter, and the title key is searchable too
+    filtered = _payload(vectors._query_vectors({
+        "indexArn": index_arn, "topK": 5, "queryTexts": [{"text": "dogs", "metadataKey": "title"}],
+        "filter": {"title": {"$ne": "dogs"}}}))
+    assert filtered["vectors"] == []
+
+
+def test_s3vectors_hybrid_query_fuses_vector_and_text_rankings_with_rrf():
+    """queryVector plus queryTexts returns the RRF (k=60) of both rankings with fused, bm25Scores and vectorDistance."""
+    vectors = importlib.import_module("ministack.services.s3vectors")
+    index_arn = _enhanced_index(vectors, config=_HYBRID_CONFIG)
+    _put(vectors, index_arn, [
+        ("v-first", [1.0, 0.0], {"body": "nothing relevant"}),
+        ("both", [0.9, 0.436], {"body": "fox fox fox den"}),
+        ("t-only", [0.0, 1.0], {"body": "fox fox fox fox fox"}),
+    ])
+    result = _payload(vectors._query_vectors({
+        "indexArn": index_arn, "queryVector": {"float32": [1.0, 0.0]}, "topK": 3,
+        "queryTexts": [{"text": "fox", "metadataKey": "body"}], "returnScores": True, "returnMetadata": True}))
+    by_key = {v["key"]: v for v in result["vectors"]}
+    # vector order: v-first, both, t-only; text order: t-only, both (v-first does not match "fox")
+    assert by_key["both"]["scores"]["fused"] == pytest.approx(1 / 62 + 1 / 62)
+    assert by_key["v-first"]["scores"]["fused"] == pytest.approx(1 / 61)
+    assert "bm25Scores" not in by_key["v-first"]["scores"]
+    assert by_key["t-only"]["scores"]["fused"] == pytest.approx(1 / 63 + 1 / 61)
+    assert by_key["t-only"]["scores"]["vectorDistance"] == pytest.approx(1.0)
+    assert by_key["both"]["scores"]["bm25Scores"][0]["metadataKey"] == "body"
+    assert by_key["both"]["metadata"] == {"body": "fox fox fox den"}
+    fused = [v["scores"]["fused"] for v in result["vectors"]]
+    assert fused == sorted(fused, reverse=True)
+    # no scores are added to a vector-only request
+    plain = _payload(vectors._query_vectors({
+        "indexArn": index_arn, "queryVector": {"float32": [1.0, 0.0]}, "topK": 1, "returnScores": True}))
+    assert "scores" not in plain["vectors"][0]
+
+
+def test_s3vectors_query_text_validation():
+    """queryTexts need distinct, text-searchable keys; a request needs a queryVector or queryTexts."""
+    vectors = importlib.import_module("ministack.services.s3vectors")
+    index_arn = _enhanced_index(vectors, config=_HYBRID_CONFIG)
+    base = {"indexArn": index_arn, "topK": 1}
+    for extra in (
+        {},
+        {"queryTexts": [{"text": "x", "metadataKey": "body"}, {"text": "y", "metadataKey": "body"}]},
+        {"queryTexts": [{"text": "x", "metadataKey": "kind"}]},
+        {"queryTexts": [{"text": "", "metadataKey": "body"}]},
+        {"queryTexts": [{"text": "x", "metadataKey": "body"}], "queryMode": "CLASSIC"},
+    ):
+        response = vectors._query_vectors({**base, **extra})
+        assert response[0] == 400, extra
+        assert _payload(response)["__type"] == "ValidationException"
+    # an index without text search configuration rejects queryTexts
+    plain_arn = _enhanced_index(vectors, name="plain")
+    response = vectors._query_vectors({
+        "indexArn": plain_arn, "topK": 1, "queryTexts": [{"text": "x", "metadataKey": "body"}]})
+    assert response[0] == 400

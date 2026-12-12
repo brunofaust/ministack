@@ -1,6 +1,8 @@
 hypercorn==0.18.0
 docker>=7.2.0
 cbor2>=6.1.5
+# S3 Vectors indexes are Zvec collections (vectors, metadata, BM25 full-text index).
+zvec==0.8.1
 # Pinned to the version the images carry, so a pip install and a Docker run
 # classify requests against identical service models.
 botocore==1.44.19

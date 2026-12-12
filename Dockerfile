@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir --no-compile \
         "duckdb>=1.5.6" \
         "pytz>=2026.4" \
         "cbor2>=6.1.5" \
+        "zvec==0.8.1" \
         "defusedxml>=0.7" \
         "docker>=7.2.0" \
         "pyyaml>=6.0.3" \

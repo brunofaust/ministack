@@ -235,3 +235,28 @@ MiniStack service.
   `ListIndexes`/`ListVectors`/`QueryVectors` — every list operation returns
   its full result set in one page, which is correct for emulator-scale test
   fixtures but diverges from real AWS's paginated contract.
+
+## ENHANCED indexes: Zvec storage, full-text and hybrid search (BD-4766)
+
+Every index is now an `ENHANCED` index backed by ONE Zvec collection
+(`zvec==0.8.1`, Apache-2.0) persisted under `${STATE_DIR}/s3vectors-zvec/<sha256(indexArn)>`.
+The in-memory `_vectors` dict is gone; buckets, index definitions and policies
+stay in memory and in the `s3vectors` state file.
+
+- `CreateIndex` validates and stores `metadataConfiguration`
+  (`nonFilterableMetadataKeys`, `textSearchConfigurations` of
+  `{metadataKey, language}`; `status: ACTIVE` is added). `GetIndex` returns
+  `indexMode: ENHANCED` and that configuration. `language` selects the Zvec FTS
+  tokenizer (`zh` jieba, `ja`/`ko` ngram, others standard); ranking parity with AWS is
+  not a goal.
+- `QueryVectors`: `queryVector` only (cosine/euclidean), `queryTexts` only (BM25 per
+  key, several keys rank by summed BM25; entries must target distinct, text-searchable
+  keys), or both (hybrid: Reciprocal Rank Fusion, k=60, over the top `topK` of each
+  ranking). `filter` is applied before `topK`; a non-filterable key in it is a
+  `ValidationException`. `returnScores` adds `scores.fused` / `scores.vectorDistance`
+  (hybrid) and `scores.bm25Scores` (text-only and hybrid); vector-only requests get no
+  `scores`. `queryMode: CLASSIC` on an ENHANCED index is a `ValidationException`.
+- Not implemented: `UpdateMetadataConfiguration`, `UpdateIndexMode`,
+  `PutVectorBucketDefaultIndexMode`, tags, logging, `nextToken` pagination of
+  `ListVectors` / `QueryVectors`. State persisted by the previous in-memory version
+  (vectors inside the state file) is not migrated.

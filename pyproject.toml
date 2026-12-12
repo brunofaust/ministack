@@ -38,6 +38,8 @@ dependencies = [
     # Dockerfile and requirements.txt already carry it; a source checkout
     # synced with `uv sync` must too.
     "cbor2>=6.1.5",
+    # S3 Vectors indexes are Zvec collections (vectors, metadata, full-text index).
+    "zvec==0.8.1",
     # Step Functions JSONata expressions (QueryLanguage: JSONata) are evaluated
     # by this pure-Python port of the reference jsonata-js engine, which AWS
     # documents Step Functions as implementing per the JSONata 2.0.6 spec. Pure
