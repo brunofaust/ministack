@@ -154,6 +154,8 @@ def _get_mock_response(sm_name: str, test_case: str, state_name: str, attempt: i
 
 _state_machines = AccountRegionScopedDict()
 _executions = AccountRegionScopedDict()
+# The running execution's role, for integrations that act as it (AUTH=true).
+_execution_role_arn: contextvars.ContextVar[str] = contextvars.ContextVar("sfn_execution_role_arn", default="")
 # Continuation tokens are ephemeral, like AWS's 24-hour history tokens. Each
 # token fixes the history length so new events cannot shift reverse-order pages.
 _HISTORY_TOKEN_TTL_SECONDS = 24 * 60 * 60
@@ -1908,7 +1910,7 @@ def _emit_execution_status_event(execution) -> None:
         return
     status = execution["status"]
     failed = status == "FAILED"
-    redrivable = failed  # TIMED_OUT is never set locally; FAILED is the one
+    redrivable = status in ("FAILED", "TIMED_OUT")
     detail = {
         "executionArn": execution["executionArn"],
         "stateMachineArn": execution["stateMachineArn"],
@@ -1931,7 +1933,7 @@ def _emit_execution_status_event(execution) -> None:
             f"Execution is {status} and is redrivable" if redrivable
             else f"Execution is {status} and cannot be redriven"
         ),
-        "error": execution.get("error") if failed else None,
+        "error": execution.get("error") if failed else "States.Timeout" if status == "TIMED_OUT" else None,
         "cause": execution.get("cause") if failed else None,
     }
     if detail["input"] is not None and len(detail["input"]) > _STATUS_EVENT_PAYLOAD_CAP:
@@ -1968,6 +1970,7 @@ def _run_execution(exec_arn):
         _fail_execution(execution, "StateMachineDeleted",
                         "State machine no longer exists")
         return
+    _execution_role_arn.set(sm.get("roleArn", ""))
 
     try:
         definition = json.loads(
@@ -2005,6 +2008,7 @@ def _run_execution(exec_arn):
         "variables": {},
     }
 
+    timer = _start_execution_timeout(execution, definition)
     try:
         while current_name and execution["status"] == "RUNNING":
             state_def = all_states.get(current_name)
@@ -2090,6 +2094,36 @@ def _run_execution(exec_arn):
     except Exception as exc:
         logger.exception("Unexpected error in execution %s", exec_arn)
         _fail_execution(execution, "States.Runtime", str(exc))
+    finally:
+        if timer:
+            timer.cancel()
+
+
+def _start_execution_timeout(execution, definition):
+    """Start the timer for the definition's TimeoutSeconds, which bounds the whole execution."""
+    timeout = definition.get("TimeoutSeconds")
+    if execution.get("sync") or not isinstance(timeout, int) or timeout <= 0:
+        return None
+    # AWS counts the timeout from the execution's start, so the run thread's start delay counts too.
+    started = _parse_ts(execution.get("startDate"))
+    elapsed = (datetime.now(timezone.utc) - started).total_seconds() if started else 0.0
+    timer = threading.Timer(max(0.0, timeout - elapsed), contextvars.copy_context().run,
+                            args=(_time_out_execution, execution))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _time_out_execution(execution):
+    # AWS writes no exit event for the state that was running.
+    if execution["status"] != "RUNNING":
+        return
+    execution["status"] = "TIMED_OUT"
+    execution["stopDate"] = now_iso()
+    _add_event(execution, "ExecutionTimedOut", {
+        "executionTimedOutEventDetails": {"error": "States.Timeout"},
+    })
+    _emit_execution_status_event(execution)
 
 
 def _fail_execution(execution, error, cause):
@@ -5508,12 +5542,27 @@ def _dispatch_aws_sdk_lambda_rest(service_info, service_name, action, input_data
                 if key not in ("FunctionName", "Name")
             }
         ).encode("utf-8")
+    elif pascal_action == "GetPolicy":
+        function_name = input_data.get("FunctionName", "")
+        path = f"/2015-03-31/functions/{quote(str(function_name), safe=':')}/policy"
+        qualifier = input_data.get("Qualifier")
+        if qualifier is not None:
+            query_params["Qualifier"] = str(qualifier)
+    elif pascal_action in {"GetResourcePolicy", "PutResourcePolicy"}:
+        resource_arn = input_data.get("ResourceArn", "")
+        path = f"/2026-07-09/resource-policy/{quote(str(resource_arn), safe=':')}"
+        if pascal_action == "PutResourcePolicy":
+            method = "PUT"
+            body = json.dumps(
+                {key: value for key, value in input_data.items() if key != "ResourceArn"}
+            ).encode("utf-8")
     else:
         raise _ExecutionError(
             "States.Runtime",
             f"aws-sdk:{service_name}:{action} is not yet implemented in MiniStack "
             "(lambda REST dispatcher covers createFunction, updateFunctionConfiguration, "
-            "updateFunctionCode, createAlias, updateAlias, getAlias, getFunction, and getFunctionConfiguration)",
+            "updateFunctionCode, createAlias, updateAlias, getAlias, getFunction, getFunctionConfiguration, "
+            "getPolicy, getResourcePolicy, and putResourcePolicy)",
         )
 
     # Embed the current SFN execution's account ID as the access-key segment
@@ -6146,6 +6195,7 @@ def _invoke_events_put_events(resource, input_data):
     except ImportError:
         logger.warning("eventbridge module unavailable; returning passthrough")
         return input_data
+    _put_events_denial(input_data)
     status, _, body = eventbridge._put_events(input_data)
     result = json.loads(body) if body else {}
     if status >= 400:
@@ -6154,6 +6204,31 @@ def _invoke_events_put_events(resource, input_data):
             result.get("message", ""),
         )
     return result
+
+
+def _put_events_denial(input_data):
+    """Under AUTH=true, fail the task as AWS does when the execution role's policies deny the put on a bus."""
+    from ministack.app import AUTH
+    role_arn = _execution_role_arn.get()
+    if not AUTH or not role_arn:
+        return
+    from ministack.core.iam_actions import eventbridge_entry_checks, identity_denial_message
+    from ministack.core.iam_evaluator import EvalContext, _gather_role_policies, evaluate
+
+    account, region = get_account_id(), get_region()
+    role = role_arn.rsplit("/", 1)[-1]
+    principal = f"arn:aws:sts::{account}:assumed-role/{role}/{new_uuid().replace('-', '')}"
+    policies = _gather_role_policies(role, account)
+    for bus_arn, entry_context in eventbridge_entry_checks(json.dumps(input_data).encode(), region, account):
+        ctx = EvalContext(principal_arn=principal, principal_type="AssumedRole", principal_account=account,
+                          action="events:PutEvents", resource_arn=bus_arn, region=region,
+                          service_context=entry_context)
+        if evaluate(ctx, policies).decision == "Deny":
+            raise _ExecutionError(
+                "EventBridge.AmazonEventBridgeException",
+                identity_denial_message("events:PutEvents", principal, bus_arn, True)
+                + f" (Service: AmazonEventBridge; Status Code: 400; Error Code: AccessDeniedException; "
+                f"Request ID: {new_uuid()}; Proxy: null)")
 
 
 _HTTP_TASK_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")

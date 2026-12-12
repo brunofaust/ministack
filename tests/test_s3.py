@@ -10303,6 +10303,55 @@ def test_s3_replication_cross_region_replica_readable_in_destination(crr_pair):
     assert replica["Body"].read() == b"across regions"
 
 
+@pytest.mark.parametrize("state", ["disabled", "pending-deletion"])
+def test_s3_replication_fails_when_replica_kms_key_unusable(crr_pair, state):
+    """An SSE-KMS object whose rule's ReplicaKmsKeyID is disabled or pending deletion is FAILED and not replicated."""
+    use1, src, euw1, dst = crr_pair
+    kms_src = _regional_client("kms", "us-east-1")
+    kms_dst = _regional_client("kms", "eu-west-1")
+    src_key = kms_src.create_key()["KeyMetadata"]["Arn"]
+    dst_key = kms_dst.create_key()["KeyMetadata"]["Arn"]
+    try:
+        _replicate(use1, src, dst, Filter={}, DeleteMarkerReplication={"Status": "Enabled"},
+                   SourceSelectionCriteria={"SseKmsEncryptedObjects": {"Status": "Enabled"}},
+                   Destination={"Bucket": f"arn:aws:s3:::{dst}",
+                                "EncryptionConfiguration": {"ReplicaKmsKeyID": dst_key}})
+        if state == "disabled":
+            kms_dst.disable_key(KeyId=dst_key)
+        else:
+            kms_dst.schedule_key_deletion(KeyId=dst_key, PendingWindowInDays=7)
+        use1.put_object(Bucket=src, Key="k", Body=b"x", ServerSideEncryption="aws:kms", SSEKMSKeyId=src_key)
+        assert use1.head_object(Bucket=src, Key="k")["ReplicationStatus"] == "FAILED"
+        with pytest.raises(ClientError):
+            euw1.head_object(Bucket=dst, Key="k")
+    finally:
+        kms_src.schedule_key_deletion(KeyId=src_key, PendingWindowInDays=7)
+        if state == "disabled":
+            kms_dst.schedule_key_deletion(KeyId=dst_key, PendingWindowInDays=7)
+
+
+def test_s3_replication_sse_kms_replica_takes_replica_kms_key(crr_pair):
+    """An SSE-KMS object's replica is encrypted with the rule's ReplicaKmsKeyID, not the source object's key."""
+    use1, src, euw1, dst = crr_pair
+    src_kms, dst_kms = _regional_client("kms", "us-east-1"), _regional_client("kms", "eu-west-1")
+    src_key = src_kms.create_key()["KeyMetadata"]
+    dst_key = dst_kms.create_key()["KeyMetadata"]
+    try:
+        _replicate(use1, src, dst, Priority=1, Filter={}, DeleteMarkerReplication={"Status": "Disabled"},
+                   SourceSelectionCriteria={"SseKmsEncryptedObjects": {"Status": "Enabled"}},
+                   Destination={"Bucket": f"arn:aws:s3:::{dst}",
+                                "EncryptionConfiguration": {"ReplicaKmsKeyID": dst_key["Arn"]}})
+        use1.put_object(Bucket=src, Key="enc.txt", Body=b"x", ServerSideEncryption="aws:kms",
+                        SSEKMSKeyId=src_key["Arn"])
+        assert use1.head_object(Bucket=src, Key="enc.txt")["SSEKMSKeyId"] == src_key["Arn"]
+        replica = euw1.head_object(Bucket=dst, Key="enc.txt")
+        assert replica["ServerSideEncryption"] == "aws:kms"
+        assert replica["SSEKMSKeyId"] == dst_key["Arn"]
+    finally:
+        src_kms.schedule_key_deletion(KeyId=src_key["KeyId"], PendingWindowInDays=7)
+        dst_kms.schedule_key_deletion(KeyId=dst_key["KeyId"], PendingWindowInDays=7)
+
+
 def _delete_markers(client, bucket, key):
     return [m for m in client.list_object_versions(Bucket=bucket).get("DeleteMarkers", []) if m["Key"] == key]
 
@@ -14258,6 +14307,46 @@ def test_s3_storage_class_and_request_tag_condition_contract(auth_enabled, iam_u
 
 
 
+@pytest.mark.auth_contract
+def test_s3_conditional_write_condition_contract(auth_enabled, s3, iam_user, auth_condition_bucket):
+    """s3:if-none-match, s3:if-match (the ETag unquoted) and s3:ObjectCreationOperation, as captured on AWS."""
+    user = iam_user(policy=_ALLOW_ALL_S3)
+    client = user.client("s3")
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"Null": {"s3:if-none-match": "true"}})
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="plain", Body=b"x"))
+    _assert_s3_condition(auth_enabled, True, lambda: client.put_object(Bucket=bucket, Key="inm", Body=b"x", IfNoneMatch="*"))
+    s3.put_object(Bucket=bucket, Key="src", Body=b"x")
+    _assert_s3_condition(auth_enabled, True, lambda: client.copy_object(
+        Bucket=bucket, Key="copy", CopySource={"Bucket": bucket, "Key": "src"}, IfNoneMatch="*"))
+
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringEquals": {"s3:if-none-match": "*"}})
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="inm-star", Body=b"x", IfNoneMatch="*"))
+
+    etag = s3.put_object(Bucket=bucket, Key="seed", Body=b"x")["ETag"]
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringEquals": {"s3:if-match": etag.strip('"')}})
+    s3.put_object(Bucket=bucket, Key="seed", Body=b"x")
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="seed", Body=b"x", IfMatch=etag))
+
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"Bool": {"s3:ObjectCreationOperation": "true"}})
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="plain", Body=b"x"))
+    upload_id = client.create_multipart_upload(Bucket=bucket, Key="mpu")["UploadId"]
+    part = client.upload_part(Bucket=bucket, Key="mpu", UploadId=upload_id, PartNumber=1, Body=b"x")["ETag"]
+    _assert_s3_condition(auth_enabled, False, lambda: client.complete_multipart_upload(
+        Bucket=bucket, Key="mpu", UploadId=upload_id, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part}]}))
+
+
+@pytest.mark.auth_contract
+def test_s3_put_object_if_match_also_needs_get_object(auth_enabled, s3, iam_user, auth_condition_bucket):
+    """On AWS a PutObject with If-Match is also checked as s3:GetObject on the key."""
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "s3:PutObject", "Resource": "*"}]})
+    client = user.client("s3")
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringEquals": {"s3:if-match": "never"}})
+    etag = s3.put_object(Bucket=bucket, Key="seed", Body=b"x")["ETag"]
+    _assert_s3_condition(auth_enabled, True, lambda: client.put_object(Bucket=bucket, Key="plain", Body=b"x"))
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="seed", Body=b"x", IfMatch=etag))
+
+
 def test_s3_mrap_list_skips_nothing_when_one_is_deleted_between_pages(s3control_dns, mrap_members):
     """The page token marks the last access point returned, so deleting one mid-listing skips no other."""
     _, use1_bucket, _, euw1_bucket = mrap_members
@@ -14410,3 +14499,240 @@ def test_s3_sse_kms_needs_kms_permissions(auth):
         f"User: {user} is not authorized to perform: kms:Decrypt on resource: {key_arn} "
         "because no identity-based policy allows the kms:Decrypt action")
     assert routed_request(key, "s3", "HEAD", f"/{bucket}/enc")[0] == 200
+
+
+def test_s3_multipart_full_object_checksum_type(s3):
+    """CreateMultipartUpload honours x-amz-checksum-type: a FULL_OBJECT upload completes with the checksum of the
+    whole object, CRC64NVME defaults to FULL_OBJECT and refuses COMPOSITE."""
+    import base64
+    import hashlib
+    import struct
+    import zlib
+
+    from botocore.exceptions import ClientError
+
+    client = make_client("s3", {"request_checksum_calculation": "when_required"})
+    bucket = f"mpu-full-object-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    try:
+        with pytest.raises(ClientError) as exc:
+            client.create_multipart_upload(Bucket=bucket, Key="k", ChecksumAlgorithm="CRC64NVME",
+                                           ChecksumType="COMPOSITE")
+        assert exc.value.response["Error"]["Code"] == "InvalidRequest"
+        assert exc.value.response["Error"]["Message"] == (
+            "The COMPOSITE checksum type cannot be used with the crc64nvme checksum algorithm.")
+        # eu-north-1 capture: the other refusals at create.
+        for kwargs, message in (
+                ({"ChecksumAlgorithm": "SHA256", "ChecksumType": "FULL_OBJECT"},
+                 "The FULL_OBJECT checksum type cannot be used with the sha256 checksum algorithm."),
+                ({"ChecksumAlgorithm": "SHA1", "ChecksumType": "FULL_OBJECT"},
+                 "The FULL_OBJECT checksum type cannot be used with the sha1 checksum algorithm."),
+                ({"ChecksumType": "FULL_OBJECT"},
+                 "The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header.")):
+            with pytest.raises(ClientError) as exc:
+                client.create_multipart_upload(Bucket=bucket, Key="k", **kwargs)
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "InvalidRequest", message)
+
+        bodies = [b"a" * (5 * 1024 * 1024), b"b" * 1000]
+        whole_crc32 = base64.b64encode(struct.pack(">I", zlib.crc32(b"".join(bodies)))).decode()
+        whole_crc64 = base64.b64encode(struct.pack(">Q", _crc64nvme_bitwise(bodies[1]))).decode()
+        wrong = {"CRC32": base64.b64encode(struct.pack(">I", zlib.crc32(b"x"))).decode(),
+                 "CRC64NVME": base64.b64encode(struct.pack(">Q", _crc64nvme_bitwise(b"x"))).decode()}
+        for algorithm, checksum_type, parts, expected in (
+                ("CRC32", "FULL_OBJECT", bodies, whole_crc32),
+                ("CRC64NVME", None, bodies[1:], whole_crc64)):
+            kwargs = {"ChecksumType": checksum_type} if checksum_type else {}
+            mpu = client.create_multipart_upload(Bucket=bucket, Key="k", ChecksumAlgorithm=algorithm, **kwargs)
+            assert (mpu["ChecksumAlgorithm"], mpu["ChecksumType"]) == (algorithm, "FULL_OBJECT")
+            uid = mpu["UploadId"]
+            etags = [client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=n, Body=body)["ETag"]
+                     for n, body in enumerate(parts, 1)]
+            listed = client.list_parts(Bucket=bucket, Key="k", UploadId=uid)
+            assert (listed["ChecksumAlgorithm"], listed["ChecksumType"]) == (algorithm, "FULL_OBJECT")
+            with pytest.raises(ClientError) as exc:
+                client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=b"x",
+                                   ChecksumSHA256=base64.b64encode(hashlib.sha256(b"x").digest()).decode())
+            assert exc.value.response["Error"]["Message"] == (
+                f"Checksum Type mismatch occurred, expected checksum Type: {algorithm.lower()}, "
+                f"actual checksum Type: sha256")
+            parts_done = [{"PartNumber": n, "ETag": e} for n, e in enumerate(etags, 1)]
+            with pytest.raises(ClientError) as exc:
+                client.complete_multipart_upload(Bucket=bucket, Key="k", UploadId=uid,
+                                                 **{f"Checksum{algorithm}": wrong[algorithm]},
+                                                 MultipartUpload={"Parts": parts_done})
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "BadDigest", f"The {algorithm.lower()} you specified did not match the calculated checksum.")
+            done = client.complete_multipart_upload(
+                Bucket=bucket, Key="k", UploadId=uid, **{f"Checksum{algorithm}": expected},
+                MultipartUpload={"Parts": [{"PartNumber": n, "ETag": e} for n, e in enumerate(etags, 1)]})
+            assert (done[f"Checksum{algorithm}"], done["ChecksumType"]) == (expected, "FULL_OBJECT")
+            head = client.head_object(Bucket=bucket, Key="k", ChecksumMode="ENABLED")
+            assert (head[f"Checksum{algorithm}"], head["ChecksumType"]) == (expected, "FULL_OBJECT")
+            attributes = client.get_object_attributes(Bucket=bucket, Key="k", ObjectAttributes=["Checksum", "ObjectParts"])
+            assert attributes["Checksum"] == {f"Checksum{algorithm}": expected, "ChecksumType": "FULL_OBJECT"}
+            assert attributes["ObjectParts"] == {"TotalPartsCount": len(parts)}
+    finally:
+        s3.delete_object(Bucket=bucket, Key="k")
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_list_parts_checksums_follow_the_upload(s3):
+    """ListParts lists part checksums and the upload's ChecksumAlgorithm and ChecksumType only for an upload
+    created with an algorithm."""
+    import base64
+    import struct
+    import zlib
+
+    from botocore.exceptions import ClientError
+
+    client = make_client("s3", {"request_checksum_calculation": "when_required"})
+    bucket = f"list-parts-checksums-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    body = b"x" * 1024
+    crc32 = base64.b64encode(struct.pack(">I", zlib.crc32(body))).decode()
+    try:
+        for create_kwargs, top, part in (({}, {}, {}),
+                                         ({"ChecksumAlgorithm": "CRC32"},
+                                          {"ChecksumAlgorithm": "CRC32", "ChecksumType": "COMPOSITE"},
+                                          {"ChecksumCRC32": crc32})):
+            uid = client.create_multipart_upload(Bucket=bucket, Key="k", **create_kwargs)["UploadId"]
+            try:
+                if create_kwargs:
+                    with pytest.raises(ClientError) as exc:
+                        client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=body)
+                    assert exc.value.response["Error"]["Message"] == (
+                        "Checksum Type mismatch occurred, expected checksum Type: crc32, actual checksum Type: null")
+                sent = client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=body,
+                                          ChecksumCRC32=crc32)
+                assert sent["ChecksumCRC32"] == crc32
+                listed = client.list_parts(Bucket=bucket, Key="k", UploadId=uid)
+                assert {k: v for k, v in listed.items() if k.startswith("Checksum")} == top
+                assert {k: v for k, v in listed["Parts"][0].items() if k.startswith("Checksum")} == part
+            finally:
+                client.abort_multipart_upload(Bucket=bucket, Key="k", UploadId=uid)
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
+def _it_config(config_id, tierings=(("ARCHIVE_ACCESS", 90),), **extra):
+    return {"Id": config_id, "Status": "Enabled",
+            "Tierings": [{"AccessTier": t, "Days": d} for t, d in tierings], **extra}
+
+
+def _it_error(call):
+    with pytest.raises(ClientError) as exc:
+        call()
+    err = exc.value.response["Error"]
+    return exc.value.response["ResponseMetadata"]["HTTPStatusCode"], err["Code"], err["Message"]
+
+
+def test_s3_intelligent_tiering_crud_and_list(s3):
+    bucket = f"it-crud-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    assert s3.list_bucket_intelligent_tiering_configurations(Bucket=bucket)["IsTruncated"] is False
+    assert "IntelligentTieringConfigurationList" not in s3.list_bucket_intelligent_tiering_configurations(
+        Bucket=bucket)
+    filters = {
+        "b": {"Prefix": "logs/"},
+        "a": {"Tag": {"Key": "k", "Value": "v"}},
+        "c": {"And": {"Prefix": "p/", "Tags": [{"Key": "k1", "Value": "v1"}, {"Key": "k2", "Value": "v2"}]}},
+    }
+    for cid, flt in filters.items():
+        resp = s3.put_bucket_intelligent_tiering_configuration(
+            Bucket=bucket, Id=cid, IntelligentTieringConfiguration=_it_config(
+                cid, (("DEEP_ARCHIVE_ACCESS", 365), ("ARCHIVE_ACCESS", 120)), Filter=flt))
+        assert resp["ResponseMetadata"]["HTTPStatusCode"] == 204
+    s3.put_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="d",
+                                                    IntelligentTieringConfiguration=_it_config("d"))
+    got = s3.get_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="c")["IntelligentTieringConfiguration"]
+    assert got == _it_config("c", (("DEEP_ARCHIVE_ACCESS", 365), ("ARCHIVE_ACCESS", 120)), Filter=filters["c"])
+    assert "Filter" not in s3.get_bucket_intelligent_tiering_configuration(
+        Bucket=bucket, Id="d")["IntelligentTieringConfiguration"]
+
+    raw = requests.get(f"{ENDPOINT}/{bucket}?intelligent-tiering&id=b")
+    assert raw.status_code == 200
+    assert raw.text.endswith(
+        '<IntelligentTieringConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>b</Id>'
+        '<Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status>'
+        '<Tiering><AccessTier>DEEP_ARCHIVE_ACCESS</AccessTier><Days>365</Days></Tiering>'
+        '<Tiering><AccessTier>ARCHIVE_ACCESS</AccessTier><Days>120</Days></Tiering>'
+        '</IntelligentTieringConfiguration>')
+
+    s3.put_bucket_intelligent_tiering_configuration(
+        Bucket=bucket, Id="d", IntelligentTieringConfiguration={**_it_config("d"), "Status": "Disabled"})
+    listed = s3.list_bucket_intelligent_tiering_configurations(Bucket=bucket)
+    assert listed["IsTruncated"] is False
+    assert [c["Id"] for c in listed["IntelligentTieringConfigurationList"]] == ["a", "b", "c", "d"]
+    assert listed["IntelligentTieringConfigurationList"][3]["Status"] == "Disabled"
+
+    assert s3.delete_bucket_intelligent_tiering_configuration(
+        Bucket=bucket, Id="a")["ResponseMetadata"]["HTTPStatusCode"] == 204
+    missing = (404, "NoSuchConfiguration", "The specified configuration does not exist.")
+    assert _it_error(lambda: s3.get_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="a")) == missing
+    assert _it_error(lambda: s3.delete_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="a")) == missing
+    assert _it_error(lambda: s3.list_bucket_intelligent_tiering_configurations(
+        Bucket=bucket, ContinuationToken="bogus")) == (
+        400, "MalformedContinuationToken", "The continuation-token you provided invalid.")
+
+    s3.delete_bucket(Bucket=bucket)
+    s3.create_bucket(Bucket=bucket)
+    assert "IntelligentTieringConfigurationList" not in s3.list_bucket_intelligent_tiering_configurations(
+        Bucket=bucket)
+    s3.delete_bucket(Bucket=bucket)
+    for call in (lambda: s3.get_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="b"),
+                 lambda: s3.list_bucket_intelligent_tiering_configurations(Bucket=bucket),
+                 lambda: s3.delete_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="b"),
+                 lambda: s3.put_bucket_intelligent_tiering_configuration(
+                     Bucket=bucket, Id="b", IntelligentTieringConfiguration=_it_config("b"))):
+        assert _it_error(call)[:2] == (404, "NoSuchBucket")
+
+
+def test_s3_intelligent_tiering_validation(s3):
+    bucket = f"it-val-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    malformed = (400, "MalformedXML",
+                 "The XML you provided was not well-formed or did not validate against our published schema")
+
+    def put(cid="c", config=None):
+        return _it_error(lambda: s3.put_bucket_intelligent_tiering_configuration(
+            Bucket=bucket, Id=cid, IntelligentTieringConfiguration=config or _it_config(cid)))
+
+    def tier_error(message):
+        return 400, "InvalidAccessTier", message
+
+    try:
+        assert put("c", _it_config("other")) == malformed
+        assert put(config={"Id": "c", "Status": "Enabled", "Tierings": []}) == malformed
+        assert put(config=_it_config("c", (("FREQUENT_ACCESS", 90),))) == malformed
+        assert put(config={**_it_config("c"), "Status": "On"}) == malformed
+        assert put(config=_it_config("c", Filter={"Prefix": "p", "Tag": {"Key": "k", "Value": "v"}})) == malformed
+        assert put(config=_it_config("c", Filter={})) == malformed
+
+        assert put(config=_it_config("c", (("ARCHIVE_ACCESS", 89),))) == tier_error(
+            "Days specified in ARCHIVE_ACCESS tier should not be less than 90.")
+        assert put(config=_it_config("c", (("ARCHIVE_ACCESS", 731),))) == tier_error(
+            "Days specified in ARCHIVE_ACCESS tier should not be more than 730.")
+        assert put(config=_it_config("c", (("DEEP_ARCHIVE_ACCESS", 179),))) == tier_error(
+            "Days specified in DEEP_ARCHIVE_ACCESS tier should not be less than 180.")
+        assert put(config=_it_config("c", (("DEEP_ARCHIVE_ACCESS", 731),))) == tier_error(
+            "Days specified in DEEP_ARCHIVE_ACCESS tier should not be more than 730.")
+        assert put(config=_it_config("c", (("ARCHIVE_ACCESS", 200), ("DEEP_ARCHIVE_ACCESS", 200)))) == tier_error(
+            "Days specified in DEEP_ARCHIVE_ACCESS should be greater than days specified in ARCHIVE_ACCESS")
+        assert put(config=_it_config("c", (("ARCHIVE_ACCESS", 90), ("ARCHIVE_ACCESS", 100)))) == tier_error(
+            "All Access Tiers in a configuration must be unique. Found duplicate entry for ARCHIVE_ACCESS.")
+
+        assert put(config=_it_config("c", Filter={"And": {"Prefix": "p"}})) == (
+            400, "InvalidAnd",
+            "Number of Prefixes and Tags combined cannot be less than 2. And cannot contain less than 2 elements.")
+
+        assert put("x" * 65) == (
+            400, "InvalidConfigId",
+            "Config Id should be more than 1 character and less than 64 characters in length.")
+        assert put("bad/id") == (400, "InvalidConfigId", "Config Id does not match the pattern ^[a-zA-Z0-9\\-_.]+$")
+        s3.put_bucket_intelligent_tiering_configuration(
+            Bucket=bucket, Id="x" * 64, IntelligentTieringConfiguration=_it_config("x" * 64))
+        assert [c["Id"] for c in s3.list_bucket_intelligent_tiering_configurations(
+            Bucket=bucket)["IntelligentTieringConfigurationList"]] == ["x" * 64]
+    finally:
+        s3.delete_bucket(Bucket=bucket)

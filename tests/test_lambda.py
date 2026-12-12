@@ -1540,6 +1540,26 @@ def test_lambda_esm_no_scaling_config_omits_field(lam, sqs):
 
     lam.delete_event_source_mapping(UUID=resp["UUID"])
 
+def test_lambda_sqs_esm_refused_when_visibility_timeout_is_below_function_timeout(lam, sqs):
+    """AWS (Lambda SQS docs, real-AWS check in aws-emulator-evaluation-suite): the queue visibility timeout
+    must be at least the function timeout."""
+    name = f"esm-vis-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+                        Code={"ZipFile": _make_zip("def handler(e, c):\n    return {}\n")}, Timeout=5)
+    url = sqs.create_queue(QueueName=name, Attributes={"VisibilityTimeout": "2"})["QueueUrl"]
+    arn = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.create_event_source_mapping(EventSourceArn=arn, FunctionName=name, BatchSize=1)
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        assert exc.value.response["Error"]["Message"] == (
+            "Queue visibility timeout: 2 seconds is less than Function timeout: 5 seconds")
+        assert lam.list_event_source_mappings(FunctionName=name)["EventSourceMappings"] == []
+    finally:
+        lam.delete_function(FunctionName=name)
+        sqs.delete_queue(QueueUrl=url)
+
+
 def test_lambda_esm_batch_size_out_of_range_rejected(lam, sqs):
     """As captured on AWS: BatchSize outside 1 to 10000 is refused on create and update, and the mapping keeps
     its value; an SQS mapping over 10 records needs a batching window."""
@@ -1813,6 +1833,7 @@ def test_lambda_esm_sqs_report_batch_item_failures(lam, sqs):
         Role=_LAMBDA_ROLE,
         Handler="index.handler",
         Code={"ZipFile": _make_zip(code)},
+        Timeout=1,
     )
 
     # DLQ + main queue with maxReceiveCount=1
@@ -2990,8 +3011,9 @@ def test_lambda_add_remove_permission(lam):
     policy = json.loads(lam.get_policy(FunctionName="qa-lam-policy")["Policy"])
     assert any(s["Sid"] == "allow-s3" for s in policy["Statement"])
     lam.remove_permission(FunctionName="qa-lam-policy", StatementId="allow-s3")
-    policy2 = json.loads(lam.get_policy(FunctionName="qa-lam-policy")["Policy"])
-    assert not any(s["Sid"] == "allow-s3" for s in policy2["Statement"])
+    with pytest.raises(ClientError) as gone:
+        lam.get_policy(FunctionName="qa-lam-policy")
+    assert gone.value.response["Error"]["Message"] == "The resource you requested does not exist."
 
 def test_lambda_add_permission_keeps_event_source_token_and_invoked_via_function_url(lam):
     """EventSourceToken lands as a StringEquals on lambda:EventSourceToken and
@@ -6204,8 +6226,10 @@ def esm_poll_state(tmp_path, monkeypatch):
         lsvc._functions._data.clear()
         lsvc._esms._data.clear()
         lsvc._kinesis_positions._data.clear()
+        lsvc._kinesis_retry_segments._data.clear()
         lsvc._dynamodb_stream_positions._data.clear()
         lsvc._esm_backoff_until._data.clear()
+        lsvc._sqs_esm_pending._data.clear()
         lsvc._esm_inflight.clear()
         _sqs._queues._data.clear()
         _kin._streams._data.clear()
@@ -6304,6 +6328,55 @@ def test_poll_kinesis_returns_true_when_batch_processed(esm_poll_state, monkeypa
     monkeypatch.setattr(_lsvc, "_execute_function", lambda _func, _event: {"error": False, "body": {}})
 
     assert _lsvc._poll_kinesis() is True
+
+
+@pytest.mark.parametrize("ids,esm_extra,respond,expected", [
+    # AWS capture: with more records waiting, the retry holds only the rest of the failed batch.
+    (list(range(15)), {"FunctionResponseTypes": ["ReportBatchItemFailures"]},
+     lambda ids, seq: {"batchItemFailures": [{"itemIdentifier": seq[4]}]} if ids[0] == 0 else {},
+     [list(range(10)), list(range(4, 10)), list(range(10, 15))]),
+    # AWS capture: failures reported on 7 and 4 retry from 4.
+    (list(range(10)), {"FunctionResponseTypes": ["ReportBatchItemFailures"]},
+     lambda ids, seq: {"batchItemFailures": [{"itemIdentifier": seq[7]}, {"itemIdentifier": seq[4]}]}
+     if ids[0] == 0 else {}, [list(range(10)), list(range(4, 10))]),
+    # AWS capture: an identifier that is not in the batch fails the whole batch.
+    (list(range(10)), {"FunctionResponseTypes": ["ReportBatchItemFailures"]},
+     lambda ids, seq: {"batchItemFailures": [{"itemIdentifier": "1"}]}, [list(range(10))] * 3),
+    # AWS capture: a failed batch of 3 splits into 1 then 2, the 2 into 1 then 1.
+    ([0, 4, 5], {"BisectBatchOnFunctionError": True},
+     lambda ids, seq: None if 4 in ids else {}, [[0, 4, 5], [0], [4, 5], [4]]),
+])
+def test_poll_kinesis_item_failures_and_bisect(esm_poll_state, monkeypatch, ids, esm_extra, respond, expected):
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    stream_arn = "arn:aws:kinesis:us-east-1:000000000000:stream/esm-kin-retry"
+    _lsvc._functions["esm-kin-retry-fn"] = {
+        "config": {"FunctionName": "esm-kin-retry-fn",
+                   "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:esm-kin-retry-fn"},
+        "versions": {}, "aliases": {},
+    }
+    stream = _kinesis_stream_record("esm-kin-retry", stream_arn)
+    stream["shards"]["shardId-000000000000"]["records"] = [{
+        "SequenceNumber": f"10{i}", "ApproximateArrivalTimestamp": int(time.time()),
+        "Data": json.dumps({"i": i}).encode(), "PartitionKey": "pk"} for i in ids]
+    _kin._streams["esm-kin-retry"] = stream
+    _lsvc._esms["esm-kin-retry"] = {
+        "UUID": "esm-kin-retry", "EventSourceArn": stream_arn, "FunctionName": "esm-kin-retry-fn",
+        "State": "Enabled", "Enabled": True, "BatchSize": 10, "StartingPosition": "TRIM_HORIZON", **esm_extra,
+    }
+    seen = []
+
+    def fake_execute(_func, event):
+        got = [json.loads(base64.b64decode(r["kinesis"]["data"]))["i"] for r in event["Records"]]
+        seen.append(got)
+        body = respond(got, {i: r["kinesis"]["sequenceNumber"] for i, r in zip(got, event["Records"])})
+        return {"error": True, "body": {}} if body is None else {"body": body}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", fake_execute)
+    monkeypatch.setattr(_lsvc, "_ESM_BACKOFF_SECONDS", 0)
+    for _ in expected:
+        _lsvc._esm_backoff_until.pop("esm-kin-retry", None)
+        _lsvc._poll_kinesis()
+    assert seen == expected
 
 
 def test_poll_dynamodb_streams_returns_true_when_batch_processed(esm_poll_state, monkeypatch):
@@ -6909,6 +6982,25 @@ def test_poll_sqs_slow_handler_does_not_block_other_esms(esm_threaded_dispatch, 
 
     assert _lsvc._poll_sqs() is True
     assert fast_done.wait(5), "fast ESM waited on the slow ESM's handler"
+
+
+def test_poll_sqs_batching_window_gathers_past_ten_records(esm_poll_state, monkeypatch):
+    """Lambda SQS batching: with a window the mapping receives 10 at a time and invokes once the
+    batch is full or the window ends, not on every receive."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    _sqs_esm_fixture(_lsvc, _sqs, "esm-window", messages=25,
+                     esm_extra={"BatchSize": 50, "MaximumBatchingWindowInSeconds": 1})
+    _sqs_esm_fixture(_lsvc, _sqs, "esm-full", messages=30,
+                     esm_extra={"BatchSize": 20, "MaximumBatchingWindowInSeconds": 60})
+    sizes = {}
+    monkeypatch.setattr(_lsvc, "_execute_function", lambda func, event: (
+        sizes.setdefault(func["config"]["FunctionName"], []).append(len(event["Records"])), {"body": {}})[1])
+
+    _lsvc._poll_sqs()
+    assert sizes == {"esm-full-fn": [20]}
+    time.sleep(1.1)
+    _lsvc._poll_sqs()
+    assert sizes == {"esm-full-fn": [20], "esm-window-fn": [25]}
 
 
 @pytest.mark.parametrize("esm_extra,func_extra,expected", [
@@ -11413,6 +11505,332 @@ def test_lambda_durable_resume_captures_region_and_account():
         _request_region.reset(tok_r)
 
 
+# ---------------------------------------------------------------------------
+# Durable execution: parity with how AWS runs, retries and resumes a durable
+# function.
+#   https://docs.aws.amazon.com/lambda/latest/api/API_DurableConfig.html
+#   https://docs.aws.amazon.com/lambda/latest/dg/durable-execution-sdk-retries.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_Operation.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_StepDetails.html
+# ---------------------------------------------------------------------------
+
+_DURABLE_TEST_ARN_PREFIX = "arn:aws:lambda:us-east-1:000000000000:function:"
+
+
+def _durable_test_record(fn_name: str, version: str = "$LATEST",
+                         operations: list[dict] | None = None) -> dict:
+    arn = (f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}:{version}/durable-execution/"
+           f"{_uuid_mod.uuid4().hex}/{_uuid_mod.uuid4().hex}")
+    return {
+        "DurableExecutionArn": arn,
+        "DurableExecutionName": "run",
+        "FunctionArn": f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}",
+        "Version": version,
+        "Status": "RUNNING",
+        "StartTimestamp": time.time(),
+        "Operations": operations or [],
+        "History": [], "NextEventId": 1, "CheckpointToken": "tok-original",
+        "InputPayload": "{}",
+    }
+
+
+def _durable_test_function(fn_name: str) -> dict:
+    def _cfg(version):
+        return {"FunctionName": fn_name, "Version": version,
+                "FunctionArn": f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}",
+                "Runtime": "python3.12", "Handler": "index.handler",
+                "DurableConfig": {"ExecutionTimeout": 3600}}
+    return {"config": _cfg("$LATEST"), "versions": {"1": {"config": _cfg("1")}}}
+
+
+def test_lambda_durable_config_execution_timeout_alone_enables_durable(lam):
+    """AWS's DurableConfig has ExecutionTimeout and RetentionPeriodInDays and
+    no Enabled field, so SDKs never send one. A function created with
+    ExecutionTimeout alone must start a durable execution on invoke."""
+    import base64 as _b64
+    fname = f"durable-to-{_uuid_mod.uuid4().hex[:8]}"
+    zip_b64 = _b64.b64encode(_make_zip("def handler(e,c): return e")).decode()
+    code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"ExecutionTimeout": 60, "RetentionPeriodInDays": 1},
+    })
+    assert code == 201
+    try:
+        req = urllib.request.Request(
+            f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+            method="POST", data=b"{}", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            arn = r.headers.get("X-Amz-Durable-Execution-Arn")
+            r.read()
+        assert arn and "/durable-execution/" in arn
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_async_invoke_settles_execution(lam):
+    """An Event (async) invoke of a durable function must settle the
+    execution from the handler's durable status, as the sync path does.
+    Before the fix the async path ignored it and the run stayed RUNNING."""
+    import base64 as _b64
+    fname = f"durable-async-{_uuid_mod.uuid4().hex[:8]}"
+    src = ("def handler(e,c):\n"
+           "    return {'Status': 'SUCCEEDED', 'Result': '\"done\"'}\n")
+    zip_b64 = _b64.b64encode(_make_zip(src)).decode()
+    code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"ExecutionTimeout": 60},
+    })
+    assert code == 201
+    try:
+        req = urllib.request.Request(
+            f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json",
+                     "X-Amz-Invocation-Type": "Event"})
+        with urllib.request.urlopen(req) as r:
+            assert r.getcode() == 202
+            arn = r.headers.get("X-Amz-Durable-Execution-Arn")
+            r.read()
+        assert arn, "async invoke must return the durable execution ARN"
+        from urllib.parse import quote
+        status = None
+        for _ in range(100):
+            _, body = _raw_durable(
+                "GET", f"/2025-12-01/durable-executions/{quote(arn, safe='')}")
+            status = body.get("Status")
+            if status != "RUNNING":
+                break
+            time.sleep(0.1)
+        assert status == "SUCCEEDED"
+        assert body.get("Result") == '"done"'
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_resume_runs_the_version_the_execution_started_on():
+    """AWS pins a durable execution to the function version it started on,
+    so a deploy cannot change a run halfway through. The resume scheduler
+    must re-invoke that version, not $LATEST."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"pin-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1", operations=[{
+        "Id": "w1", "Type": "WAIT", "Status": "STARTED",
+        "WaitDetails": {"ScheduledEndTimestamp": time.time() - 1}}])
+    ran = []
+
+    def _fake_execute(f, event):
+        ran.append((f.get("config") or f)["Version"])
+        return {"body": {"Status": "SUCCEEDED", "Result": "1"}}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _fake_execute):
+            _ld._executions[rec["DurableExecutionArn"]] = rec
+            _ld._resume_execution(rec["DurableExecutionArn"])
+        assert ran == ["1"]
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_invoke_rie_does_not_resend_an_event_the_runtime_received():
+    """When the runtime exits mid-invoke the RIE drops the connection. The
+    event was delivered, so re-POSTing it runs the handler a second time with
+    a stale payload (for a durable function, a stale CheckpointToken that
+    fails the whole execution). Only undelivered requests may be retried."""
+    import http.client
+
+    from ministack.services.lambda_svc import _invoke_rie
+
+    class _Container:
+        status = "running"
+        attrs = {"NetworkSettings": {"Networks": {}}}
+        ports = {"8080/tcp": [{"HostPort": "12345"}]}
+
+        def reload(self):
+            pass
+
+        def logs(self, **_kw):
+            # What RIE logs when the runtime exits mid-invoke.
+            return (b"START RequestId: r1 Version: $LATEST\n"
+                    b"[WARNING] (rapid) First fatal error stored in appctx: Runtime.ExitError\n"
+                    b"[ERROR] (rapid) Invoke failed error=Runtime exited with error: "
+                    b"exit status 1 InvokeID=r1\n")
+
+    calls = []
+
+    def _urlopen(req, timeout=None):
+        calls.append(1)
+        raise http.client.RemoteDisconnected("Remote end closed connection")
+
+    with patch("urllib.request.urlopen", _urlopen):
+        result = _invoke_rie(_Container(), {"k": "v"}, timeout=1, request_id="r1")
+    assert len(calls) == 1
+    assert result["error"] is True
+    assert result["body"]["errorType"] == "Runtime.ExitError"
+    assert result["body"]["errorMessage"] == \
+        "RequestId: r1 Error: Runtime exited with error: exit status 1"
+
+
+def test_invoke_rie_retries_until_the_runtime_is_listening():
+    """The startup case the retry loop exists for: a connection that fails
+    before the RIE received the event is retried."""
+    from ministack.services.lambda_svc import _invoke_rie
+
+    class _Container:
+        status = "running"
+        attrs = {"NetworkSettings": {"Networks": {}}}
+        ports = {"8080/tcp": [{"HostPort": "12345"}]}
+
+        def reload(self):
+            pass
+
+        def logs(self, **_kw):
+            return b""
+
+    class _Resp:
+        headers = {}
+
+        def read(self):
+            return b'{"ok": true}'
+
+    calls = []
+
+    def _urlopen(req, timeout=None):
+        calls.append(1)
+        if len(calls) < 3:
+            raise ConnectionRefusedError()
+        return _Resp()
+
+    with patch("urllib.request.urlopen", _urlopen):
+        result = _invoke_rie(_Container(), {}, timeout=1, request_id="r1")
+    assert len(calls) == 3
+    assert result["body"] == {"ok": True}
+
+
+def test_lambda_durable_failed_invocation_is_retried_with_replay():
+    """A runtime crash, out-of-memory or timeout fails the invocation, not
+    the execution: Lambda retries the invocation and the SDK replays from the
+    last checkpoint, until the execution timeout. The execution stays RUNNING,
+    a retry is queued, and the retry gets a fresh CheckpointToken."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"crash-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1")
+    arn = rec["DurableExecutionArn"]
+    seen_tokens = []
+
+    def _crash(f, event):
+        seen_tokens.append(event["CheckpointToken"])
+        return {"body": {"errorType": "Runtime.ExitError",
+                         "errorMessage": "exit status 1"}, "error": True}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _crash):
+            _ld._executions[arn] = rec
+            _ls.invoke_durable_resume(fname, arn, {}, version="1")
+            assert rec["Status"] == "RUNNING"
+            with _ld._resume_lock:
+                queued = [e for e in _ld._resume_queue if e[1] == arn]
+            assert queued, "a failed invocation must queue a retry"
+            # The retry fires: it must carry a new token, not the old one.
+            rec["InvocationRetryAt"] = time.time() - 1
+            _ld._resume_execution(arn)
+        assert len(seen_tokens) == 2
+        assert seen_tokens[0] != seen_tokens[1]
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_lambda_durable_failed_invocation_past_execution_timeout_times_out():
+    """Invocation retries stop at the execution timeout, which ends the
+    execution as TIMED_OUT rather than retrying forever."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"crash-to-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1")
+    rec["_TimeoutDeadline"] = time.time() - 1  # ExecutionTimeout already passed
+    arn = rec["DurableExecutionArn"]
+
+    def _crash(f, event):
+        return {"body": {"errorType": "Runtime.ExitError"}, "error": True}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _crash):
+            _ld._executions[arn] = rec
+            _ls.invoke_durable_resume(fname, arn, {}, version="1")
+            assert rec.get("InvocationRetryAt") is not None
+            _ld._resume_execution(arn)  # the retry fires after the deadline
+            assert rec["Status"] == "TIMED_OUT"
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_lambda_durable_step_retry_counts_attempts_and_waits_pending():
+    """A RETRY checkpoint ends an attempt: the step goes PENDING until
+    NextAttemptTimestamp, then READY, and StepDetails.Attempt counts the
+    attempt so the SDK's retryStrategy(error, attempt) sees it grow. The
+    RETRY payload (waitForCondition's state) is kept for the next attempt."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    with _preserved_lambda_durable_state(_ld):
+        rec = _ld.create_execution_for_invoke(
+            f"{_DURABLE_TEST_ARN_PREFIX}retry-fn", "$LATEST", "{}")
+        arn = rec["DurableExecutionArn"]
+
+        def _checkpoint(update):
+            status, _, body = _ld.handle_checkpoint(arn, json.dumps({
+                "CheckpointToken": rec["CheckpointToken"], "Updates": [update],
+            }).encode())
+            assert status == 200, body
+
+        step = {"Id": "s1", "Type": "STEP", "Name": "flaky"}
+        _checkpoint({**step, "Action": "START"})
+        _checkpoint({**step, "Action": "RETRY", "Payload": '{"checks": 1}',
+                     "StepOptions": {"NextAttemptDelaySeconds": 1}})
+        op = next(o for o in rec["Operations"] if o["Id"] == "s1")
+        assert op["Status"] == "PENDING"
+        assert op["StepDetails"]["Attempt"] == 1
+        assert op["StepDetails"]["Result"] == '{"checks": 1}'
+
+        op["StepDetails"]["NextAttemptTimestamp"] = time.time() - 1
+        with patch.object(_ls, "invoke_durable_resume", lambda *a, **k: None):
+            _ld._resume_execution(arn)
+        assert op["Status"] == "READY"
+
+        _checkpoint({**step, "Action": "START"})
+        _checkpoint({**step, "Action": "RETRY",
+                     "StepOptions": {"NextAttemptDelaySeconds": 1}})
+        assert op["StepDetails"]["Attempt"] == 2
+
+
+def test_lambda_durable_restore_replays_an_invocation_cut_off_by_shutdown():
+    """An execution whose invocation was still running when ministack stopped
+    has no timer to re-arm (its step is READY or STARTED). Lambda retries an
+    interrupted invocation, so restore must queue a replay for it."""
+    from ministack.services import lambda_durable as _ld
+    arn = (f"{_DURABLE_TEST_ARN_PREFIX}cut-fn:$LATEST/durable-execution/"
+           "abababababababababababababababab/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd")
+    rec = _durable_restore_record(arn, [{
+        "Id": "s1", "Type": "STEP", "Status": "READY",
+        "StepDetails": {"Attempt": 3}}])
+    with _preserved_lambda_durable_state(_ld):
+        _ld.load_persisted_state({"executions": {arn: rec}})
+        with _ld._resume_lock:
+            entries = [e for e in _ld._resume_queue if e[1] == arn]
+        assert entries, "an interrupted invocation must be replayed after restore"
+        assert min(t for t, *_ in entries) <= time.time() + 1
+
 def test_rewrite_host_for_container_rewrites_localhost():
     from ministack.services.lambda_svc import _rewrite_host_for_container as rw
     assert rw("http://localhost:4566/_ministack/cfn-response/tok") == \
@@ -15581,7 +15999,13 @@ def test_invocation_retains_alias_without_mutating_version(monkeypatch, asynchro
     monkeypatch.setattr(svc, "_proxy_url_for", lambda config: None)
     monkeypatch.setattr(svc, "_emit_lambda_logs", lambda *args, **kwargs: None)
     captured = []
-    monkeypatch.setattr(svc, "invoke_async_with_retry", lambda f, e: captured.append(svc._execute_function_with_config_scope(f, e)))
+    monkeypatch.setattr(
+        svc,
+        "invoke_async_with_retry",
+        lambda f, e, request_id=None: captured.append(
+            svc._execute_function_with_config_scope(f, e, request_id)
+        ),
+    )
     try:
         # Alternate aliases sharing one published version, including warm reuse.
         for qualifier in ["worker", "other", "1", "worker", None, "$LATEST"]:
@@ -16314,7 +16738,8 @@ def test_lambda_function_url_event_and_response_follow_aws(lam):
     name = f"fu-aws-{_uuid_mod.uuid4().hex[:10]}"
     code = ("import json\n"
             "def handler(event, context):\n"
-            "    return {'statusCode': 200, 'body': json.dumps(event)}\n")
+            "    return {'statusCode': 200,\n"
+            "            'body': json.dumps({**event, 'aws_request_id': context.aws_request_id})}\n")
     lam.create_function(FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
                         Code={"ZipFile": _make_zip(code)})
     try:
@@ -16331,6 +16756,7 @@ def test_lambda_function_url_event_and_response_follow_aws(lam):
             "203.0.113.9", "443", "https")
         assert event["requestContext"]["accountId"] == "anonymous"
         assert event["requestContext"]["requestId"] == request_id
+        assert event["aws_request_id"] == request_id
         assert trace.startswith(headers["x-amzn-trace-id"] + ";Parent=")
         assert len(resp.headers.get_all("x-amzn-RequestId")) == 1 and resp.headers.get("x-amz-request-id") is None
         assert re.fullmatch(r"Root=1-[0-9a-f]{8}-[0-9a-f]{24};Parent=[0-9a-f]{16};Sampled=0;Lineage=1:[0-9a-f]{8}:0", trace)
@@ -16882,3 +17308,180 @@ def test_lambda_bucket_hosts_only_grow():
     assert f"192.168.65.254\tnew.{h}" in c.hosts and f"fdc4::254\tnew.{h}" in c.hosts
     assert f"192.168.65.254\told.{h}" in c.hosts and "127.0.0.1\tlocalhost" in c.hosts
     assert lambda_svc._write_s3_bucket_hosts(c, h, ["new", "old"]) and c.writes == 1
+
+
+def test_invoke_request_id_matches_context_sync_and_stream(lam):
+    """Direct RequestResponse and InvokeWithResponseStream expose the execution's aws_request_id."""
+    name = f"reqid-sync-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    return {'request_id': context.aws_request_id}\n"
+    )
+    lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)}, Timeout=10,
+    )
+    try:
+        seen_ids = []
+        for _ in range(2):
+            resp = lam.invoke(FunctionName=name, InvocationType="RequestResponse", LogType="Tail", Payload=b"{}")
+            req_id = resp["ResponseMetadata"]["RequestId"]
+            body = json.loads(resp["Payload"].read())
+            assert body["request_id"] == req_id
+            log_text = base64.b64decode(resp["LogResult"]).decode("utf-8", errors="replace")
+            assert f"REPORT RequestId: {req_id}" in log_text
+            seen_ids.append(req_id)
+        assert len(set(seen_ids)) == 2
+
+        stream_resp = lam.invoke_with_response_stream(FunctionName=name, Payload=b"{}")
+        stream_req_id = stream_resp["ResponseMetadata"]["RequestId"]
+        chunks = [ev["PayloadChunk"]["Payload"] for ev in stream_resp["EventStream"] if "PayloadChunk" in ev]
+        stream_body = json.loads(b"".join(chunks))
+        assert stream_body["request_id"] == stream_req_id
+        assert stream_req_id not in seen_ids
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_invoke_event_request_id_matches_context_and_concurrent(lam, logs):
+    """Async Event invocations (cold, warm, and concurrent) match ResponseMetadata.RequestId."""
+    name = f"reqid-async-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    print(f\"MARKER={event['id']} REQ_ID={context.aws_request_id}\", flush=True)\n"
+        "    return {'request_id': context.aws_request_id}\n"
+    )
+    lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)}, Timeout=10,
+    )
+    try:
+        expected: dict[str, str] = {}
+        for seq in range(2):
+            marker = f"seq-{seq}"
+            resp = lam.invoke(FunctionName=name, InvocationType="Event", Payload=json.dumps({"id": marker}).encode())
+            assert resp["StatusCode"] == 202
+            expected[marker] = resp["ResponseMetadata"]["RequestId"]
+
+        def _fire(idx: int) -> tuple[str, str]:
+            marker = f"par-{idx}"
+            resp = lam.invoke(FunctionName=name, InvocationType="Event", Payload=json.dumps({"id": marker}).encode())
+            assert resp["StatusCode"] == 202
+            return marker, resp["ResponseMetadata"]["RequestId"]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for marker, req_id in pool.map(_fire, range(4)):
+                expected[marker] = req_id
+
+        assert len(set(expected.values())) == len(expected)
+
+        observed: dict[str, str] = {}
+        deadline = time.time() + 15.0
+        while time.time() < deadline and len(observed) < len(expected):
+            try:
+                events = logs.filter_log_events(logGroupName=f"/aws/lambda/{name}", limit=1000).get("events", [])
+            except ClientError:
+                events = []
+            for ev in events:
+                for line in ev.get("message", "").splitlines():
+                    if "MARKER=" in line and "REQ_ID=" in line:
+                        parts = dict(tok.split("=", 1) for tok in line.strip().split() if "=" in tok)
+                        if "MARKER" in parts and "REQ_ID" in parts:
+                            observed[parts["MARKER"]] = parts["REQ_ID"]
+            if len(observed) < len(expected):
+                time.sleep(0.2)
+
+        assert observed == expected
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_invoke_event_retry_reuses_request_id(lam, logs):
+    """Async Event retries keep the original Invoke RequestId across attempts."""
+    name = f"reqid-retry-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    print(f'ATTEMPT REQ_ID={context.aws_request_id}', flush=True)\n"
+        "    raise RuntimeError('boom')\n"
+    )
+    lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)}, Timeout=10,
+    )
+    try:
+        lam.put_function_event_invoke_config(FunctionName=name, MaximumRetryAttempts=1)
+        resp = lam.invoke(FunctionName=name, InvocationType="Event", Payload=b"{}")
+        assert resp["StatusCode"] == 202
+        expected_id = resp["ResponseMetadata"]["RequestId"]
+
+        seen_attempts: list[str] = []
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            try:
+                events = logs.filter_log_events(logGroupName=f"/aws/lambda/{name}", limit=1000).get("events", [])
+            except ClientError:
+                events = []
+            seen_attempts = []
+            for ev in events:
+                for line in ev.get("message", "").splitlines():
+                    if "ATTEMPT REQ_ID=" in line:
+                        seen_attempts.append(line.split("ATTEMPT REQ_ID=", 1)[1].strip())
+            if len(seen_attempts) >= 2:
+                break
+            time.sleep(0.2)
+
+        assert len(seen_attempts) == 2
+        assert seen_attempts == [expected_id, expected_id]
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize("memory", [128, 1024, 10240])
+@pytest.mark.parametrize("package_type", ["Zip", "Image"])
+def test_lambda_container_memory_is_the_function_memory_size(monkeypatch, memory, package_type):
+    """The container gets the function's MemorySize as its memory and no swap on top (#2890)."""
+    monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
+    captured = _spawn_capture_run_kwargs(monkeypatch, endpoint="http://localhost:4566", config_overrides={
+        "MemorySize": memory, "PackageType": package_type, "ImageUri": "public.ecr.aws/lambda/python:3.12"})
+    assert captured["mem_limit"] == captured["memswap_limit"] == f"{memory}m"
+
+
+def test_lambda_memory_size_is_validated_as_on_aws(lam):
+    """MemorySize below 128 or above 32768 fails the model constraint; 10241..32768 the 10240 quota; a string is a
+    SerializationException (#2890, AWS capture)."""
+    raw = boto3.client("lambda", endpoint_url=ENDPOINT, region_name="us-east-1", aws_access_key_id="test",
+                       aws_secret_access_key="test", config=Config(parameter_validation=False))
+    name = f"mem-{_uuid_mod.uuid4().hex[:8]}"
+    zip_bytes = _make_zip("def handler(e, c):\n    return 1\n")
+
+    def create(memory):
+        return raw.create_function(FunctionName=name, Runtime="python3.12", Handler="index.handler",
+                                   Role="arn:aws:iam::000000000000:role/r", Code={"ZipFile": zip_bytes},
+                                   MemorySize=memory)
+
+    def refusal(call):
+        with pytest.raises(ClientError) as exc:
+            call()
+        return exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]
+
+    low = "1 validation error detected: Value '{}' at 'memorySize' failed to satisfy constraint: " \
+          "Member must have value greater than or equal to 128"
+    quota = "'MemorySize' value failed to satisfy constraint: Member must have value less than or equal to 10240"
+    for memory in (-1, 0, 64, 127):
+        assert refusal(lambda: create(memory)) == ("ValidationException", low.format(memory))
+    for memory in (10241, 32768):
+        assert refusal(lambda: create(memory)) == ("ValidationException", quota)
+    assert refusal(lambda: create(32769)) == ("ValidationException", (
+        "1 validation error detected: Value '32769' at 'memorySize' failed to satisfy constraint: "
+        "Member must have value less than or equal to 32768"))
+    assert refusal(lambda: create("abc")) == ("SerializationException", "STRING_VALUE can not be converted to an Integer")
+    try:
+        assert create(129)["MemorySize"] == 129
+        assert refusal(lambda: raw.update_function_configuration(FunctionName=name, MemorySize=64)) == (
+            "ValidationException", low.format(64))
+        assert refusal(lambda: raw.update_function_configuration(FunctionName=name, MemorySize=10241)) == (
+            "ValidationException", quota)
+        assert raw.get_function_configuration(FunctionName=name)["MemorySize"] == 129
+        assert raw.update_function_configuration(FunctionName=name, MemorySize=10240)["MemorySize"] == 10240
+    finally:
+        raw.delete_function(FunctionName=name)

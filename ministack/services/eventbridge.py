@@ -494,6 +494,10 @@ def _rule_key(rule_name: str, bus_name: str) -> str:
 
 _RATE_RE = re.compile(r"^rate\(\d+\s+(minute|minutes|hour|hours|day|days)\)$")
 
+# Captured on AWS: PutRule accepts a 2048-character pattern and refuses 2049. It counts the characters of the
+# string as sent, whitespace included; 2048 characters of 2148 UTF-8 bytes pass.
+_EVENT_PATTERN_MAX_SIZE = 2048
+
 
 def _validate_schedule_expression(expr: str) -> bool:
     if not expr:
@@ -528,6 +532,10 @@ def _put_rule(data):
     pattern_error = _event_pattern_error(event_pattern)
     if pattern_error:
         return _invalid_event_pattern(pattern_error)
+    if isinstance(event_pattern, str) and len(event_pattern) > _EVENT_PATTERN_MAX_SIZE:
+        return error_response_json(
+            "InvalidEventPatternException",
+            f"Parameter EventPattern for rule {name} exceeds limit of {_EVENT_PATTERN_MAX_SIZE}.", 400)
 
     arn = _rule_arn(name, bus)
     key = _rule_key(name, bus)
@@ -1275,6 +1283,11 @@ def _put_events(data, allow_aws_source=False):
                 results.append({"ErrorCode": code, "ErrorMessage": message})
                 failed += 1
                 continue
+        key_error = owner == get_account_id() and _bus_key_entry_error(bus_name)
+        if key_error:
+            results.append(key_error)
+            failed += 1
+            continue
         source = entry.get("Source")
         if not allow_aws_source and isinstance(source, str) and source.startswith("aws."):
             results.append({
@@ -1328,6 +1341,19 @@ def _archive_event(event, view=None):
                 continue
         archive.setdefault("Events", []).append(event)
         archive["EventCount"] = archive.get("EventCount", 0) + 1
+
+
+# AWS capture: PutEvents accepted entries 86 s after DisableKey on the bus key and failed them 108 s after.
+_BUS_KEY_DISABLED_REFUSE_AFTER = 100
+
+
+def _bus_key_entry_error(bus_name):
+    """The KMSEncryptionException entry error once the bus's customer managed key has been disabled long enough."""
+    from ministack.services import kms
+    key = (_event_buses.get(bus_name) or {}).get("KmsKeyIdentifier")
+    if not key or (kms.held_key_disabled_for(key) or 0) < _BUS_KEY_DISABLED_REFUSE_AFTER:
+        return None
+    return {"ErrorCode": "KMSEncryptionException", "ErrorMessage": kms.held_key_state_error(key)[1]}
 
 
 def _bus_key_refusal(bus_name, view):
@@ -2549,12 +2575,12 @@ class _TargetDeliveryError(Exception):
         self.code, self.message = code, message
 
 
-def _send_to_target_dlq(target, event_json, rule, failure):
-    """Put the undelivered event on the target's dead-letter queue with AWS's four attributes (AWS capture)."""
+def _send_to_target_dlq(target, event_json, rule, failure, retry_attributes=None):
+    """Put the undelivered event on the target's dead-letter queue with AWS's attributes (AWS capture)."""
     dlq_arn = (target.get("DeadLetterConfig") or {}).get("Arn")
     if not dlq_arn:
         return
-    attributes = {"ERROR_CODE": failure.code, "ERROR_MESSAGE": failure.message,
+    attributes = {"ERROR_CODE": failure.code, "ERROR_MESSAGE": failure.message, **(retry_attributes or {}),
                   "RULE_ARN": rule.get("Arn", ""), "TARGET_ARN": target.get("Arn", "")}
     try:
         _dispatch_to_sqs(parse_arn(dlq_arn), event_json, {},
@@ -2601,7 +2627,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
             http_parameters = _resolve_http_parameters(
                 target.get("HttpParameters") or {}, view.event_with_detail()
             )
-            _dispatch_to_api_destination(spec, event_payload, {**target, "HttpParameters": http_parameters})
+            _dispatch_to_api_destination(spec, event_payload, {**target, "HttpParameters": http_parameters}, rule,
+                                         json.dumps(view.event_with_detail()) if from_rule else None)
         elif spec.service == "events":
             _dispatch_to_event_bus(spec, event, rule, target, target_input_payload, from_rule)
         elif spec.service == "states":
@@ -2621,6 +2648,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
             _dispatch_to_lambda(arn, event_payload)
         elif spec.service == "sqs":
             if _foreign_queue_allows_role(spec, target.get("RoleArn", "")):
+                if from_rule:
+                    _raise_if_queue_denies_events(spec, rule)
                 _dispatch_to_sqs(spec, event_payload, target.get("SqsParameters") or {})
             else:
                 logger.warning("EventBridge: target %s not delivered: its queue policy does not allow %s",
@@ -2634,7 +2663,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
     except _TargetDeliveryError as failure:
         logger.warning("EventBridge: target %s not delivered: %s %s", arn, failure.code, failure.message)
         if from_rule:
-            _send_to_target_dlq(target, json.dumps(view.event_with_detail()), rule, failure)
+            # The DLQ gets what the target would have: Input, InputPath or InputTransformer applied (AWS capture).
+            _send_to_target_dlq(target, event_payload, rule, failure)
     except Exception as e:
         logger.error("EventBridge target dispatch error for %s: %s", arn, e)
 
@@ -2659,6 +2689,25 @@ def _foreign_queue_allows_role(spec, role_arn: str) -> bool:
         region=spec.region,
     )
     return resource_policy_allows(found[0], ctx, same_account=False)
+
+
+def _raise_if_queue_denies_events(spec, rule):
+    """Under AUTH=true a queue in the rule's account takes the event only when its policy allows
+    events.amazonaws.com; otherwise the delivery fails with NO_PERMISSIONS (AWS capture)."""
+    from ministack.services import sqs as _sqs
+
+    account = get_account_id()
+    if spec.account_id != account:
+        return
+    decision = _sqs.queue_policy_decision(str(spec), "events.amazonaws.com", rule.get("Arn", ""), account)
+    if decision == "Allow":
+        return
+    reason = ("with an explicit deny in a resource-based policy" if decision == "Deny"
+              else "because no resource-based policy allows the sqs:sendmessage action")
+    raise _TargetDeliveryError(
+        "NO_PERMISSIONS", "User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: "
+        f"{spec} {reason} (Service: AmazonSQS; Status Code: 403; "
+        f"Error Code: AccessDenied; Request ID: {new_uuid()}; Proxy: null)")
 
 
 def _target_matches_request_scope(spec, target=None) -> bool:
@@ -3355,7 +3404,7 @@ def _build_api_destination_request(dest: dict, conn: dict, target_http_params: d
     }
 
 
-def _api_destination_send_sync(request: dict, auth_headers: dict) -> int:
+def _api_destination_send_sync(request: dict, auth_headers: dict) -> tuple[int, str]:
     """Blocking HTTP send for one API destination delivery. Runs on a worker
     thread so the event loop stays unblocked; stdlib only (see the SNS HTTP
     delivery note — aiohttp is not a declared dependency). ``_http_open``
@@ -3370,41 +3419,76 @@ def _api_destination_send_sync(request: dict, auth_headers: dict) -> int:
     )
     try:
         with _http_open(req) as resp:
-            return resp.status
+            return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        return exc.code
+        return exc.code, exc.read().decode("utf-8", "replace")
 
 
-def _deliver_to_api_destination(name: str, request: dict, conn: dict, token_key):
-    is_oauth = conn.get("AuthorizationType") == "OAUTH_CLIENT_CREDENTIALS"
+_API_DEST_RETRY_BASE_SECONDS = 9
+
+
+def _api_destination_attempt(request: dict, conn: dict, token_key):
+    """One delivery: (None, None) on 2xx, else (retryable, _TargetDeliveryError) as captured on AWS."""
     try:
-        status = _api_destination_send_sync(request, _connection_auth_headers(conn, token_key))
-        if status in (401, 407) and is_oauth:
-            # Real EventBridge refreshes the OAuth token when a 401/407 comes
-            # back and retries the delivery.
-            status = _api_destination_send_sync(
-                request, _connection_auth_headers(conn, token_key, force_refresh=True)
-            )
-    except Exception as exc:
-        logger.warning("EventBridge → API destination %s delivery failed: %s", name, exc)
-        return
+        status, payload = _api_destination_send_sync(request, _connection_auth_headers(conn, token_key))
+        if status in (401, 407) and conn.get("AuthorizationType") == "OAUTH_CLIENT_CREDENTIALS":
+            # Real EventBridge refreshes the OAuth token when a 401/407 comes back and retries the delivery.
+            status, payload = _api_destination_send_sync(
+                request, _connection_auth_headers(conn, token_key, force_refresh=True))
+    except (TimeoutError, urllib.error.URLError) as exc:
+        if not isinstance(exc, TimeoutError) and not isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise
+        return True, _TargetDeliveryError(
+            "UNKNOWN", "Unable to invoke ApiDestination endpoint: Timeout calling endpoint for API Destination: "
+            "socket closed.")
     if 200 <= status < 300:
-        logger.info("EventBridge → API destination %s: HTTP %s", name, status)
-    elif status in (401, 407, 409, 429) or status >= 500:
-        # AWS parity: these statuses re-enter the 24h/185-attempt retry pipeline
-        # (DLQ on exhaustion, Retry-After honored). MiniStack does not model
-        # that queue — the same policy as cross-region FailedInvocations — so
-        # the outcome is logged and the event dropped.
-        logger.warning(
-            "EventBridge → API destination %s: retryable HTTP %s (retry pipeline not modeled; dropped)",
-            name,
-            status,
-        )
-    else:
-        logger.warning("EventBridge → API destination %s: HTTP %s (not retryable; dropped)", name, status)
+        return None, None
+    oauth = conn.get("AuthorizationType") == "OAUTH_CLIENT_CREDENTIALS"
+    if status in (401, 407) and not oauth:
+        return False, _TargetDeliveryError(
+            "SDK_CLIENT_ERROR", "Unable to invoke ApiDestination endpoint: The request failed because the credentials "
+            "included for the connection are not authorized for the API destination.")
+    message = f"ApiDestination returned HTTP status {status} with payload: {payload}"
+    if status in (401, 407, 409, 429) or status >= 500:
+        return True, _TargetDeliveryError("UNKNOWN", message)
+    return False, _TargetDeliveryError("INVALID_PARAMETER" if status == 400 else "SDK_CLIENT_ERROR", message)
 
 
-def _dispatch_to_api_destination(spec, payload, target):
+def _deliver_to_api_destination(name: str, request: dict, conn: dict, token_key, target, rule, event_json):
+    """Retryable failures are retried with doubling backoff within the target's RetryPolicy, then the event goes
+    to its dead-letter queue with the retry attributes; a non-retryable status goes there at once (AWS capture)."""
+    policy = target.get("RetryPolicy") or {}
+    max_attempts = policy.get("MaximumRetryAttempts", 185)
+    deadline = time.time() + policy.get("MaximumEventAgeInSeconds", 86400)
+    attempt = 0
+    while True:
+        try:
+            retryable, failure = _api_destination_attempt(request, conn, token_key)
+        except Exception as exc:
+            logger.warning("EventBridge → API destination %s delivery failed: %s", name, exc)
+            return
+        if failure is None:
+            logger.info("EventBridge → API destination %s delivered", name)
+            return
+        delay = _API_DEST_RETRY_BASE_SECONDS * 2 ** attempt
+        if not retryable:
+            exhausted = None
+        elif attempt >= max_attempts:
+            exhausted = "MaximumRetryAttempts"
+        elif time.time() + delay > deadline:
+            exhausted = "MaximumEventAgeInSeconds"
+        else:
+            attempt += 1
+            time.sleep(delay)
+            continue
+        logger.warning("EventBridge → API destination %s not delivered: %s %s", name, failure.code, failure.message)
+        if event_json is not None:
+            _send_to_target_dlq(target, event_json, rule, failure, exhausted and {
+                "EXHAUSTED_RETRY_CONDITION": exhausted, "RETRY_ATTEMPTS": str(attempt)})
+        return
+
+
+def _dispatch_to_api_destination(spec, payload, target, rule=None, event_json=None):
     if spec.account_id != get_account_id() or spec.region != get_region():
         logger.warning(
             "EventBridge → API destination: %s is outside the current account/region scope", spec
@@ -3416,15 +3500,6 @@ def _dispatch_to_api_destination(spec, payload, target):
     if not dest:
         logger.warning("EventBridge → API destination: %s not found", name)
         return
-    if dest.get("ApiDestinationState") != "ACTIVE":
-        # Real EventBridge does not invoke INACTIVE destinations; the delivery
-        # fails into the retry pipeline instead. Log-and-drop, as above.
-        logger.warning(
-            "EventBridge → API destination %s: state %s; not invoked",
-            name,
-            dest.get("ApiDestinationState"),
-        )
-        return
     conn_name = (dest.get("ConnectionArn") or "").rsplit("/", 1)[-1]
     conn = _connections.get(conn_name) if conn_name else None
     if conn is None:
@@ -3432,19 +3507,12 @@ def _dispatch_to_api_destination(spec, payload, target):
             "EventBridge → API destination %s: connection %s not found", name, conn_name or "<unset>"
         )
         return
-    if conn.get("ConnectionState") != "AUTHORIZED":
-        # The mirror of the ApiDestinationState check above. DeauthorizeConnection
-        # already clears the stored credentials, but a connection restored from
-        # persisted state can be DEAUTHORIZED with parameters still attached — and
-        # delivering unauthenticated is not a better outcome than not delivering.
-        logger.warning(
-            "EventBridge → API destination %s: connection %s is %s; not invoked",
-            name, conn_name, conn.get("ConnectionState"),
-        )
-        return
-    # InvocationRateLimitPerSecond is accepted at CreateApiDestination but not
-    # enforced here — MiniStack delivers immediately and does not model the
-    # delivery queue that rate limiting implies.
+    if dest.get("ApiDestinationState") != "ACTIVE" or conn.get("ConnectionState") != "AUTHORIZED":
+        # AWS capture: not invoked, and the event goes to the target's dead-letter queue without a retry.
+        raise _TargetDeliveryError(
+            "SDK_CLIENT_ERROR", "Unable to invoke ApiDestination endpoint: The request failed because the specified "
+            "API destination is in an INACTIVE state.")
+    # InvocationRateLimitPerSecond is not paced: on AWS ten events at a limit of 1 arrived within 0.1 s.
     request = _build_api_destination_request(dest, conn, target.get("HttpParameters") or {}, payload)
     token_key = (get_account_id(), get_region(), conn_name)
     # Deliver on a background daemon thread, mirroring the SNS HTTP(S) path:
@@ -3452,7 +3520,7 @@ def _dispatch_to_api_destination(spec, payload, target):
     # the destination endpoint.
     threading.Thread(
         target=_deliver_to_api_destination,
-        args=(name, request, copy.deepcopy(conn), token_key),
+        args=(name, request, copy.deepcopy(conn), token_key, target, rule or {}, event_json),
         daemon=True,
     ).start()
 

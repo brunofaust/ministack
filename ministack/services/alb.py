@@ -33,7 +33,7 @@ import string
 import time
 import warnings
 from email.utils import formatdate
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, unquote, urlencode
 from xml.sax.saxutils import escape as _esc
 
 from ministack.core.arn import ArnParseError, parse_arn
@@ -67,6 +67,14 @@ _ENTITY_TOO_LARGE_BODY = (
     b"<head><title>413 Request Entity Too Large</title></head>\r\n"
     b"<body>\r\n"
     b"<center><h1>413 Request Entity Too Large</h1></center>\r\n"
+    b"</body>\r\n"
+    b"</html>\r\n"
+)
+_INTERNAL_ERROR_BODY = (
+    b"<html>\r\n"
+    b"<head><title>500 Internal Server Error</title></head>\r\n"
+    b"<body>\r\n"
+    b"<center><h1>500 Internal Server Error</h1></center>\r\n"
     b"</body>\r\n"
     b"</html>\r\n"
 )
@@ -328,6 +336,23 @@ def _action_target_groups(action):
         if tg.get("TargetGroupArn") and tg["TargetGroupArn"] not in arns:
             arns.append(tg["TargetGroupArn"])
     return arns
+
+
+def _sync_target_group_load_balancers(lb_arn):
+    """List lb_arn on exactly the target groups one of its rules, default rules included, forwards to."""
+    if not lb_arn:
+        return
+    forwarded = set()
+    for rule in _rules.values():
+        if _listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn") == lb_arn:
+            for action in rule.get("Actions", []):
+                forwarded.update(_action_target_groups(action))
+    for tg_arn, tg in _tgs.items():
+        arns = tg["LoadBalancerArns"]
+        if tg_arn in forwarded and lb_arn not in arns:
+            arns.append(lb_arn)
+        elif tg_arn not in forwarded and lb_arn in arns:
+            arns.remove(lb_arn)
 
 
 def _forward_target_group(action):
@@ -718,8 +743,9 @@ def _condition_xml(c):
 
 
 # Rule transforms, stored and returned in the RuleTransform shape. The data
-# plane does not apply them: requests reach targets unrewritten. Codes,
-# messages and check order are as captured against AWS in us-east-1.
+# plane applies url-rewrite to the URL a forward action sends, and does not
+# apply host-header-rewrite. Codes, messages and check order are as captured
+# against AWS in us-east-1.
 _TRANSFORM_CONFIG_KEYS = {
     "url-rewrite": "UrlRewriteConfig",
     "host-header-rewrite": "HostHeaderRewriteConfig",
@@ -871,6 +897,153 @@ def _regex_invalid(regex):
                 pattern = pattern[:exc.pos] + pattern[exc.pos + len(stacked.group(0)):]
 
 
+_FLAGS_PY = set("imsx")
+_POSIX_CLASSES = {
+    "alpha": "a-zA-Z", "digit": "0-9", "alnum": "a-zA-Z0-9", "upper": "A-Z", "lower": "a-z",
+    "space": " \\t\\n\\r\\f\\v", "blank": " \\t", "xdigit": "0-9A-Fa-f", "word": "\\w",
+    "punct": "!-/:-@\\[-`{-~", "cntrl": "\\x00-\\x1f\\x7f", "print": " -~", "graph": "!-~",
+}
+
+
+def _ungreedy_after(flags, ungreedy):
+    """Whether quantifiers are lazy by default once the inline flags are applied."""
+    on, _, off = flags.partition("-")
+    return False if "U" in off else True if "U" in on else ungreedy
+
+
+def _python_class(body, negated, outer_negated):
+    """A bracket expression whose POSIX classes may be negated, as Python's re can write it."""
+    if not negated:
+        return f"[{'^' if outer_negated else ''}{body}]"
+    if not outer_negated:
+        return "(?:" + "|".join(([f"[{body}]"] if body else []) + [f"[^{cls}]" for cls in negated]) + ")"
+    # Outside every member: outside the listed characters and inside each negated class.
+    return ("(?:" + (f"(?![{body}])" if body else "") + "".join(f"(?=[{cls}])" for cls in negated[:-1])
+            + f"[{negated[-1]}])")
+
+
+def _python_regex(regex):
+    """The rewrite Regex in Python's re syntax, keeping its meaning, or None if re has no equivalent."""
+    out, i, n = [], 0, len(regex)
+    groups = []
+    # Inline flags open a scoped group that closes at the end of their group and around each "|".
+    scopes = [[]]
+    atom = None
+    quantified = False
+    ungreedy, ungreedy_stack = False, []
+    while i < n:
+        c = regex[i]
+        start = len(out)
+        if c == "\\":
+            e = regex[i + 1:i + 2]
+            m = re.match(r"\{([0-9A-Fa-f]{1,8})\}", regex[i + 2:]) if e == "x" else None
+            if m:
+                out.append(f"\\U{int(m.group(1), 16):08x}")
+                i += 2 + len(m.group(0))
+            else:
+                out.append("\\Z" if e == "z" else regex[i:i + 2])
+                i += 2
+            atom, quantified = start, False
+            continue
+        if c == "[":
+            j, body, negated = i + 1, [], []
+            outer_negated = regex[j:j + 1] == "^"
+            j += outer_negated
+            if regex[j:j + 1] == "]":
+                body.append("\\]")
+                j += 1
+            while j < n and regex[j] != "]":
+                posix = re.match(r"\[:(\^?)([A-Za-z]*):\]", regex[j:])
+                if posix:
+                    if posix.group(2) not in _POSIX_CLASSES:
+                        return None
+                    (negated if posix.group(1) else body).append(_POSIX_CLASSES[posix.group(2)])
+                    j += len(posix.group(0))
+                elif regex[j] == "\\":
+                    body.append(regex[j:j + 2])
+                    j += 2
+                else:
+                    body.append("\\[" if regex[j] == "[" else regex[j])
+                    j += 1
+            out.append(_python_class("".join(body), negated, outer_negated))
+            i = j + 1
+            atom, quantified = start, False
+            continue
+        if regex.startswith("(?R)", i):
+            return None
+        m = re.match(r"\(\?([a-zA-Z-]*)\)", regex[i:])
+        if m:
+            flags = m.group(1)
+            ungreedy = _ungreedy_after(flags, ungreedy)
+            on, _, off = flags.partition("-")
+            on, off = "".join(f for f in on if f in _FLAGS_PY), "".join(f for f in off if f in _FLAGS_PY)
+            scope = f"(?{on}{'-' + off if off else ''}:" if on or off else "(?:"
+            out.append(scope)
+            scopes[-1].append(scope)
+            i += len(m.group(0))
+            atom, quantified = None, False
+            continue
+        m = re.match(r"\(\?([a-zA-Z-]*):", regex[i:])
+        if c == "(":
+            ungreedy_stack.append(ungreedy)
+            if m:
+                ungreedy = _ungreedy_after(m.group(1), ungreedy)
+                on, _, off = m.group(1).partition("-")
+                on, off = "".join(f for f in on if f in _FLAGS_PY), "".join(f for f in off if f in _FLAGS_PY)
+                out.append(f"(?{on}{'-' + off if off else ''}:")
+                i += len(m.group(0))
+            elif regex.startswith("(?<", i) and not regex.startswith(("(?<=", "(?<!"), i):
+                out.append("(?P<")
+                i += 3
+            else:
+                out.append("(")
+                i += 1
+            groups.append(start)
+            scopes.append([])
+            atom, quantified = None, False
+            continue
+        if c == ")":
+            ungreedy = ungreedy_stack.pop() if ungreedy_stack else ungreedy
+            out.append(")" * len(scopes.pop()))
+            out.append(")")
+            i += 1
+            atom, quantified = (groups.pop() if groups else None), False
+            continue
+        if c == "|":
+            open_scopes = scopes[-1]
+            out.append(")" * len(open_scopes) + "|" + "".join(open_scopes))
+            i += 1
+            atom, quantified = None, False
+            continue
+        q = re.match(r"\{\d+(?:,\d*)?\}|[*+?]", regex[i:])
+        if q and quantified in ("bare", "inverted") and c in "?+":
+            # A ? or + right after a quantifier makes it lazy or possessive; under (?U) a ? makes it greedy.
+            if quantified == "inverted":
+                out.pop()
+            if not (quantified == "inverted" and c == "?"):
+                out.append(c)
+            i += 1
+            quantified = "modified"
+            continue
+        if q:
+            if quantified and atom is not None:
+                # A quantifier on a quantified atom repeats the whole of it: a** is (?:a*)*.
+                out.insert(atom, "(?:")
+                out.append(")")
+            out.append(q.group(0))
+            i += len(q.group(0))
+            quantified = "bare"
+            if ungreedy:
+                out.append("?")
+                quantified = "inverted"
+            continue
+        out.append(c)
+        i += 1
+        atom, quantified = start, False
+    out.append(")" * len(scopes[0]))
+    return "".join(out)
+
+
 def _transforms_problem(transforms):
     """Why AWS refuses a list of transforms that passed the model check, or None."""
     types = [t["Type"] for t in transforms]
@@ -970,6 +1143,9 @@ def _create_lb(params):
         lb["IpamPools"] = ipam_pools
     _lbs[arn] = lb
     _tags[arn] = _parse_tags(params)
+    if lb_type == "network":
+        from ministack.services import ec2
+        ec2.create_load_balancer_interfaces(f"ELB {prefix}/{name}/{lid}", lb["Subnets"], lb["SecurityGroups"])
     _lb_attrs[arn] = [
         {"Key": "access_logs.s3.enabled", "Value": "false"},
         {"Key": "deletion_protection.enabled", "Value": "false"},
@@ -1007,9 +1183,20 @@ def _describe_lbs(params):
 
 def _delete_lb(params):
     arn = _p(params, "LoadBalancerArn")
-    _lbs.pop(arn, None)
+    if _lbs.pop(arn, None):
+        from ministack.services import ec2
+        ec2.delete_load_balancer_interfaces("ELB " + arn.split(":loadbalancer/", 1)[1])
     _lb_attrs.pop(arn, None)
     _tags.pop(arn, None)
+    # Deleting a load balancer also deletes its listeners, and with them their rules.
+    for l_arn in [k for k, v in list(_listeners.items()) if v.get("LoadBalancerArn") == arn]:
+        _listeners.pop(l_arn, None)
+        _listener_attrs.pop(l_arn, None)
+        _tags.pop(l_arn, None)
+        for r_arn in [k for k, v in list(_rules.items()) if v.get("ListenerArn") == l_arn]:
+            _rules.pop(r_arn, None)
+            _tags.pop(r_arn, None)
+    _sync_target_group_load_balancers(arn)
     return _empty("DeleteLoadBalancer")
 
 
@@ -1295,11 +1482,6 @@ def _modify_listener(params):
     listener.update(_listener_members(params))
     if actions:
         listener["DefaultActions"] = actions
-        for action in actions:
-            for tg_arn in _action_target_groups(action):
-                lb_arn = listener["LoadBalancerArn"]
-                if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
-                    _tgs[tg_arn]["LoadBalancerArns"].append(lb_arn)
         # CreateListener snapshots the default actions into an auto-created
         # default rule, and the data plane reads the rule, not the listener.
         # Updating only the listener leaves the old actions serving traffic —
@@ -1307,6 +1489,7 @@ def _modify_listener(params):
         for rule in _rules.values():
             if rule.get("ListenerArn") == arn and rule.get("IsDefault"):
                 rule["Actions"] = actions
+        _sync_target_group_load_balancers(listener["LoadBalancerArn"])
     return _xml(200, "ModifyListener", f"<Listeners>{_listener_xml(listener)}</Listeners>")
 
 
@@ -1314,11 +1497,12 @@ def _delete_listener(params):
     arn = _p(params, "ListenerArn")
     if arn not in _listeners:
         return _error("ListenerNotFound", f"Listener '{arn}' not found", 400)
-    _listeners.pop(arn, None)
+    listener = _listeners.pop(arn, None)
     _listener_attrs.pop(arn, None)
     _tags.pop(arn, None)
     for rarn in [k for k, v in list(_rules.items()) if v.get("ListenerArn") == arn]:
         _rules.pop(rarn, None)
+    _sync_target_group_load_balancers(listener["LoadBalancerArn"])
     return _empty("DeleteListener")
 
 
@@ -1419,6 +1603,14 @@ def _load_balancer_missing(arn):
     return bool(m) and f"{m.group(1)}loadbalancer/{m.group(2)}" not in _lbs
 
 
+def _priority_in_use(l_arn, priority, moved=None, own_arn=None):
+    """Whether a rule on the listener other than ``own_arn`` holds ``priority``,
+    once the rules in ``moved`` (rule ARN -> new priority) have theirs."""
+    moved = moved or {}
+    return any(arn != own_arn and r.get("ListenerArn") == l_arn and moved.get(arn, r["Priority"]) == priority
+               for arn, r in _rules.items())
+
+
 def _create_rule(params):
     l_arn = _p(params, "ListenerArn")
     transforms = _parse_transforms(params) or []
@@ -1437,6 +1629,9 @@ def _create_rule(params):
     err = _cognito_action_error(actions, listener.get("Protocol"))
     if err:
         return err
+    priority = _p(params, "Priority", "1")
+    if _priority_in_use(l_arn, priority):
+        return _error("PriorityInUse", f"Priority '{priority}' is currently in use")
     lb_arn = listener["LoadBalancerArn"]
     lb_name = _lbs[lb_arn]["LoadBalancerName"]
     lb_id = _load_balancer_id_from_arn(lb_arn)
@@ -1446,7 +1641,7 @@ def _create_rule(params):
                 f":listener-rule/{_lb_type_segment(lb_arn)}/{lb_name}/{lb_id}/{l_id}/{rule_id}")
     rule = {
         "RuleArn": rule_arn, "ListenerArn": l_arn,
-        "Priority": _p(params, "Priority", "1"),
+        "Priority": priority,
         "Conditions": _parse_conditions(params),
         "Actions": actions,
         "IsDefault": False,
@@ -1454,6 +1649,7 @@ def _create_rule(params):
     }
     _rules[rule_arn] = rule
     _tags[rule_arn] = _parse_tags(params)
+    _sync_target_group_load_balancers(lb_arn)
     return _xml(200, "CreateRule", f"<Rules>{_rule_xml(rule)}</Rules>")
 
 
@@ -1500,6 +1696,7 @@ def _modify_rule(params):
         rule["Conditions"] = conds
     if acts:
         rule["Actions"] = acts
+        _sync_target_group_load_balancers(_listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn"))
     if transforms:
         rule["Transforms"] = transforms
     elif reset_transforms:
@@ -1511,22 +1708,34 @@ def _delete_rule(params):
     arn = _p(params, "RuleArn")
     if _rules.get(arn, {}).get("IsDefault"):
         return _error("OperationNotPermitted", "Cannot delete a default rule.")
-    _rules.pop(arn, None)
+    rule = _rules.pop(arn, None)
     _tags.pop(arn, None)
+    if rule:
+        _sync_target_group_load_balancers(_listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn"))
     return _empty("DeleteRule")
 
 
 def _set_rule_priorities(params):
-    updated, i = [], 1
+    moved, i = {}, 1
     while True:
         arn = _p(params, f"RulePriorities.member.{i}.RuleArn")
         if not arn:
             break
-        priority = _p(params, f"RulePriorities.member.{i}.Priority")
         if arn in _rules:
-            _rules[arn]["Priority"] = priority
-            updated.append(_rules[arn])
+            moved[arn] = _p(params, f"RulePriorities.member.{i}.Priority")
         i += 1
+    priorities = list(moved.values())
+    for priority in priorities:
+        if priorities.count(priority) > 1:
+            return _error("ValidationError", f"Priority '{priority}' was provided multiple times")
+    for arn, priority in moved.items():
+        if _priority_in_use(_rules[arn].get("ListenerArn"), priority, moved, arn):
+            # AWS's message for a priority in use, as captured.
+            return _error("PriorityInUse", "One or more priorities not found")
+    updated = []
+    for arn, priority in moved.items():
+        _rules[arn]["Priority"] = priority
+        updated.append(_rules[arn])
     return _xml(200, "SetRulePriorities",
                 f"<Rules>{''.join(_rule_xml(r, with_transforms=False) for r in updated)}</Rules>")
 
@@ -1778,6 +1987,14 @@ def find_lb_for_host(host):
             return lb
         if hostname == f"{lb['LoadBalancerName'].lower()}.alb.localhost":
             return lb
+    if hostname.endswith(".on.aws"):
+        # An ECS gateway serviceUrl or Express endpoint: the load balancer holding its host-header rule.
+        for rule in _rules.values():
+            if any(c.get("Field") == "host-header" and hostname in [v.lower() for v in c.get("Values", [])]
+                   for c in rule.get("Conditions", [])):
+                listener = _listeners.get(rule.get("ListenerArn"))
+                if listener and listener["LoadBalancerArn"] in _lbs:
+                    return _lbs[listener["LoadBalancerArn"]]
     return _find_lb_for_alias_record(hostname)
 
 
@@ -2390,8 +2607,27 @@ def _oidc_first(value):
 # Data-plane: action execution
 # ---------------------------------------------------------------------------
 
+def _url_rewritten(transforms, path, raw_path, query_params, raw_query_string):
+    """The path and query string a forward action sends after the rule's url-rewrite transform,
+    or None when the transform fails. The regex runs on the path and query string together."""
+    for transform in transforms or []:
+        if transform["Type"] == "url-rewrite":
+            rewrite = transform["UrlRewriteConfig"]["Rewrites"][0]
+            replace = re.sub(r"\$(\d+)", r"\\g<\1>", rewrite["Replace"].replace("\\", "\\\\"))
+            url = (raw_path or path) + (f"?{raw_query_string}" if raw_query_string else "")
+            pattern = _python_regex(rewrite["Regex"])
+            try:
+                if pattern is None:
+                    return None
+                raw_path, _, raw_query_string = re.sub(pattern, replace, url, count=1).partition("?")
+            except re.error:
+                return None
+            return unquote(raw_path), raw_path, parse_qs(raw_query_string, keep_blank_values=True), raw_query_string
+    return path, raw_path, query_params, raw_query_string
+
+
 async def _execute_actions(actions, method, path, headers, body, query_params, listener_port=80,
-                           lb_arn="", target_host=None, raw_query_string=None, raw_path=None):
+                           lb_arn="", target_host=None, raw_query_string=None, raw_path=None, transforms=None):
     """Run a rule's actions in Order until one produces a response.
 
     Authentication actions are gates: they either short-circuit with a redirect
@@ -2420,7 +2656,8 @@ async def _execute_actions(actions, method, path, headers, body, query_params, l
                 status, out_headers, out_body = await _execute_actions(
                     [a for a in ordered if int(a.get("Order", 1) or 1) > int(action.get("Order", 1) or 1)],
                     method, path, forwarded, body, query_params, listener_port, lb_arn=lb_arn,
-                    target_host=target_host, raw_query_string=raw_query_string, raw_path=raw_path)
+                    target_host=target_host, raw_query_string=raw_query_string, raw_path=raw_path,
+                    transforms=transforms)
                 out_headers = dict(out_headers or {})
                 existing = out_headers.get("Set-Cookie")
                 out_headers["Set-Cookie"] = ([existing] if isinstance(existing, str) else list(existing or [])) + refreshed
@@ -2428,6 +2665,11 @@ async def _execute_actions(actions, method, path, headers, body, query_params, l
             continue
         if atype == "forward":
             action = {**action, "TargetGroupArn": _forward_target_group(action)}
+            rewritten = _url_rewritten(transforms, path, raw_path, query_params, raw_query_string)
+            if rewritten is None:
+                # AWS: "If there is a pattern match but the transform fails, we return an HTTP 500 error."
+                return 500, {"Content-Type": "text/html"}, _INTERNAL_ERROR_BODY
+            path, raw_path, query_params, raw_query_string = rewritten
         tg = _tgs.get(action.get("TargetGroupArn", "")) if atype == "forward" else None
         if target_host and tg and tg.get("TargetType", "instance") in ("instance", "ip"):
             # Authentication used the client's Host; an instance or IP target gets the load balancer's.
@@ -2497,11 +2739,42 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
 
     if target_type in ("instance", "ip"):
         target = random.choice(registered)
+        if target_type == "ip":
+            target, tg = _network_load_balancer_target(target, tg) or (target, tg)
         return await _proxy_http_target(target, tg, method, raw_path or path,
                                         headers, body, query_params, raw_query_string)
 
     return (502, {"Content-Type": "application/json"},
             json.dumps({"message": f"Target type '{target_type}' not supported."}).encode())
+
+
+def _network_load_balancer_target(target, tg):
+    """(target, target group) behind a Network Load Balancer whose address the ip target is, else None."""
+    from ministack.services import ec2
+
+    lb = ec2.network_load_balancer_at(target["Id"])
+    if not lb:
+        return None
+    port = target.get("Port") or tg["Port"]
+    for listener in _listeners.values():
+        if listener["LoadBalancerArn"].split(":loadbalancer/", 1)[1] != lb or listener.get("Port") != port:
+            continue
+        # The data plane reads the listener's default rule, which ModifyListener keeps in step.
+        rule = next((r for r in _rules.values() if r.get("ListenerArn") == listener["ListenerArn"]
+                     and r.get("IsDefault")), None)
+        actions = (rule or {}).get("Actions") or listener.get("DefaultActions") or []
+        forward = next((a for a in actions if (a.get("Type") or "").lower() == "forward"), None)
+        behind_arn = _forward_target_group(forward) if forward else ""
+        behind = _targets.get(behind_arn)
+        if not behind:
+            return None
+        chosen = random.choice(behind)
+        hop = {"Id": chosen["Id"], "Port": chosen.get("Port") or _tgs[behind_arn]["Port"]}
+        # A TLS listener ends the client's TLS; its target group's protocol then sets the hop.
+        if (listener.get("Protocol") or "").upper() == "TLS":
+            return hop, dict(tg, Protocol="HTTPS" if (_tgs[behind_arn].get("Protocol") or "").upper() == "TLS" else "HTTP")
+        return hop, tg
+    return None
 
 
 async def _invoke_lambda_target(function_ref, tg_arn, method, path, headers, body, query_params, raw_query_string=None):
@@ -2886,7 +3159,8 @@ async def _dispatch_request(lb, method, path, headers, body, query_params, port,
                 response = await _execute_actions(actions, method, path,
                                                   target_headers, body, query_params, port,
                                                   lb_arn=lb.get("LoadBalancerArn", ""), target_host=target_host,
-                                                  raw_query_string=raw_query_string, raw_path=raw_path)
+                                                  raw_query_string=raw_query_string, raw_path=raw_path,
+                                                  transforms=rule.get("Transforms"))
                 return _with_listener_response_headers(l_arn, _with_alb_server(response, l_arn))
 
     return _with_alb_server((502, {"Content-Type": "application/json"},

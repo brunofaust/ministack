@@ -22,7 +22,7 @@ RUN pip install --no-cache-dir --no-compile \
         "boto3>=1.43.108" \
         "jsonata-python>=0.7.0" \
         "graphql-core==3.2.12" \
-        "botocore==1.43.124" \
+        "botocore==1.44.19" \
         "docutils>=0.18.1,<=0.19" \
         "colorama>=0.2.5,<0.4.7" \
         "rsa>=3.1.2,<4.8" \

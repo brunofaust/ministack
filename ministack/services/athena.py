@@ -2,7 +2,7 @@
 # Copies or substantial portions, including AI-assisted ports or rewrites, must retain this notice (see LICENSE).
 """
 Athena Service Emulator.
-JSON-based API via X-Amz-Target (AmazonAthena).
+JSON API via X-Amz-Target (AmazonAthena), and REST-JSON routes as botocore 1.44.17 and later send them.
 Uses DuckDB to actually execute SQL queries against S3 data (CSV/JSON/Parquet).
 Supports: StartQueryExecution, GetQueryExecution, GetQueryResults,
           StopQueryExecution, ListQueryExecutions,
@@ -18,16 +18,18 @@ import asyncio
 import copy
 import csv
 import datetime
+import decimal
 import io
 import json
 import logging
 import os
 import re
 import shutil
+import struct
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.responses import (
@@ -37,6 +39,7 @@ from ministack.core.responses import (
     get_account_id,
     get_region,
     new_uuid,
+    request_scope,
     set_request_region,
     to_output_shape,
 )
@@ -248,7 +251,11 @@ _DUCKDB_TYPE_MAP = {
     "DATE": "date",
     "TIME": "time",
     "TIMESTAMP": "timestamp",
-    "TIMESTAMP WITH TIME ZONE": "timestamp",
+    "TIMESTAMP_S": "timestamp",
+    "TIMESTAMP_MS": "timestamp",
+    "TIMESTAMP_NS": "timestamp",
+    "TIMESTAMP WITH TIME ZONE": "timestamp with time zone",
+    "JSON": "json",
     "INTERVAL": "varchar",
     "LIST": "array",
     "STRUCT": "row",
@@ -293,6 +300,136 @@ def _validate_tag_resource_arn(arn):
             f"Invalid ResourceARN: {arn}",
             400,
         )
+    return None
+
+
+# The REST-JSON routes of botocore's athena 2017-05-18 model (1.44.17 on): (method, URI, operation,
+# query string members as (wire name, member, type)). Older SDKs send X-Amz-Target and a JSON body.
+_REST_ROUTES = (
+    ("POST", "/batch-get-named-queries", "BatchGetNamedQuery", ()),
+    ("POST", "/workgroups/{WorkGroup}/batch-get-prepared-statements", "BatchGetPreparedStatement", ()),
+    ("POST", "/batch-get-query-executions", "BatchGetQueryExecution", ()),
+    ("POST", "/capacity-reservations/{Name}/cancel", "CancelCapacityReservation", ()),
+    ("POST", "/capacity-reservations", "CreateCapacityReservation", ()),
+    ("POST", "/data-catalogs", "CreateDataCatalog", ()),
+    ("POST", "/named-queries", "CreateNamedQuery", ()),
+    ("POST", "/workgroups/{WorkGroup}/notebooks", "CreateNotebook", ()),
+    ("POST", "/workgroups/{WorkGroup}/prepared-statements", "CreatePreparedStatement", ()),
+    ("POST", "/sessions/{SessionId}/presigned-notebook-url", "CreatePresignedNotebookUrl", ()),
+    ("POST", "/system-tables/configurations", "CreateSystemTableConfiguration", ()),
+    ("POST", "/workgroups", "CreateWorkGroup", ()),
+    ("DELETE", "/capacity-reservations/{Name}", "DeleteCapacityReservation", ()),
+    ("DELETE", "/data-catalogs/{Name}", "DeleteDataCatalog", (('DeleteCatalogOnly', 'DeleteCatalogOnly', 'boolean'),)),
+    ("DELETE", "/named-queries/{NamedQueryId}", "DeleteNamedQuery", ()),
+    ("DELETE", "/notebooks/{NotebookId}", "DeleteNotebook", ()),
+    ("DELETE", "/workgroups/{WorkGroup}/prepared-statements/{StatementName}", "DeletePreparedStatement", ()),
+    ("DELETE", "/system-tables/configurations/{TableName}", "DeleteSystemTableConfiguration", ()),
+    ("DELETE", "/workgroups/{WorkGroup}", "DeleteWorkGroup", (('RecursiveDeleteOption', 'RecursiveDeleteOption', 'boolean'),)),
+    ("GET", "/notebooks/{NotebookId}/export", "ExportNotebook", ()),
+    ("GET", "/calculations/{CalculationExecutionId}", "GetCalculationExecution", ()),
+    ("GET", "/calculations/{CalculationExecutionId}/code", "GetCalculationExecutionCode", ()),
+    ("GET", "/calculations/{CalculationExecutionId}/status", "GetCalculationExecutionStatus", ()),
+    ("GET", "/capacity-reservations/{CapacityReservationName}/assignment-configuration", "GetCapacityAssignmentConfiguration", ()),
+    ("GET", "/capacity-reservations/{Name}", "GetCapacityReservation", ()),
+    ("GET", "/data-catalogs/{Name}", "GetDataCatalog", (('WorkGroup', 'WorkGroup', 'string'),)),
+    ("GET", "/data-catalogs/{CatalogName}/databases/{DatabaseName}", "GetDatabase", (('WorkGroup', 'WorkGroup', 'string'),)),
+    ("GET", "/named-queries/{NamedQueryId}", "GetNamedQuery", ()),
+    ("GET", "/notebooks/{NotebookId}/metadata", "GetNotebookMetadata", ()),
+    ("GET", "/workgroups/{WorkGroup}/prepared-statements/{StatementName}", "GetPreparedStatement", ()),
+    ("GET", "/query-executions/{QueryExecutionId}", "GetQueryExecution", ()),
+    ("GET", "/query-executions/{QueryExecutionId}/result-stream", "GetQueryResultStream", ()),
+    ("GET", "/query-executions/{QueryExecutionId}/results", "GetQueryResults", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('QueryResultType', 'QueryResultType', 'string'))),
+    ("GET", "/query-executions/{QueryExecutionId}/runtime-statistics", "GetQueryRuntimeStatistics", ()),
+    ("GET", "/resource-dashboard/{ResourceARN}", "GetResourceDashboard", ()),
+    ("GET", "/sessions/{SessionId}", "GetSession", ()),
+    ("GET", "/sessions/{SessionId}/endpoint", "GetSessionEndpoint", ()),
+    ("GET", "/sessions/{SessionId}/status", "GetSessionStatus", ()),
+    ("GET", "/system-tables/configurations/{TableName}", "GetSystemTableConfiguration", ()),
+    ("GET", "/data-catalogs/{CatalogName}/databases/{DatabaseName}/tables/{TableName}", "GetTableMetadata", (('WorkGroup', 'WorkGroup', 'string'),)),
+    ("GET", "/workgroups/{WorkGroup}", "GetWorkGroup", ()),
+    ("POST", "/workgroups/{WorkGroup}/notebooks/import", "ImportNotebook", ()),
+    ("GET", "/application-dpu-sizes", "ListApplicationDPUSizes", (('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/sessions/{SessionId}/calculations", "ListCalculationExecutions", (('StateFilter', 'StateFilter', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/capacity-reservations", "ListCapacityReservations", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/data-catalogs", "ListDataCatalogs", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'))),
+    ("GET", "/data-catalogs/{CatalogName}/databases", "ListDatabases", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'), ('AttributesToGet', 'AttributesToGet', 'list'))),
+    ("GET", "/engine-versions", "ListEngineVersions", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/sessions/{SessionId}/executors", "ListExecutors", (('ExecutorStateFilter', 'ExecutorStateFilter', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/named-queries", "ListNamedQueries", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'))),
+    ("POST", "/workgroups/{WorkGroup}/notebooks/list", "ListNotebookMetadata", ()),
+    ("GET", "/notebooks/{NotebookId}/sessions", "ListNotebookSessions", (('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/workgroups/{WorkGroup}/prepared-statements", "ListPreparedStatements", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/query-executions", "ListQueryExecutions", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'))),
+    ("GET", "/workgroups/{WorkGroup}/sessions", "ListSessions", (('StateFilter', 'StateFilter', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/system-tables/statuses", "ListSystemTableStatuses", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/data-catalogs/{CatalogName}/databases/{DatabaseName}/tables", "ListTableMetadata", (('Expression', 'Expression', 'string'), ('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'), ('AttributesToGet', 'AttributesToGet', 'list'))),
+    ("GET", "/tags/{ResourceARN}", "ListTagsForResource", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/workgroups", "ListWorkGroups", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("PUT", "/capacity-reservations/{CapacityReservationName}/assignment-configuration", "PutCapacityAssignmentConfiguration", ()),
+    ("POST", "/sessions/{SessionId}/calculations", "StartCalculationExecution", ()),
+    ("POST", "/query-executions", "StartQueryExecution", ()),
+    ("POST", "/workgroups/{WorkGroup}/sessions", "StartSession", ()),
+    ("POST", "/calculations/{CalculationExecutionId}/stop", "StopCalculationExecution", ()),
+    ("POST", "/query-executions/{QueryExecutionId}/stop", "StopQueryExecution", ()),
+    ("POST", "/tags/{ResourceARN}", "TagResource", ()),
+    ("POST", "/sessions/{SessionId}/terminate", "TerminateSession", ()),
+    ("DELETE", "/tags/{ResourceARN}", "UntagResource", (('TagKeys', 'TagKeys', 'list'),)),
+    ("PATCH", "/capacity-reservations/{Name}", "UpdateCapacityReservation", ()),
+    ("PATCH", "/data-catalogs/{Name}", "UpdateDataCatalog", ()),
+    ("PATCH", "/named-queries/{NamedQueryId}", "UpdateNamedQuery", ()),
+    ("PATCH", "/notebooks/{NotebookId}", "UpdateNotebook", ()),
+    ("PATCH", "/notebooks/{NotebookId}/metadata", "UpdateNotebookMetadata", ()),
+    ("PATCH", "/workgroups/{WorkGroup}/prepared-statements/{StatementName}", "UpdatePreparedStatement", ()),
+    ("PATCH", "/system-tables/configurations/{TableName}", "UpdateSystemTableConfiguration", ()),
+    ("PATCH", "/workgroups/{WorkGroup}", "UpdateWorkGroup", ()),
+)
+
+
+def _compile_rest_routes():
+    compiled = []
+    for method, uri, operation, query in _REST_ROUTES:
+        labels = re.findall(r"\{(\w+)\}", uri)
+        # An ARN label may arrive with its slashes decoded.
+        pattern = re.compile("^" + re.sub(r"\\\{(\w+)\\\}", lambda m: f"(?P<{m.group(1)}>{'.+' if m.group(1) == 'ResourceARN' else '[^/]+'})",
+                                          re.escape(uri)) + "/?$")
+        compiled.append((method, pattern, operation, query, len(uri.split("/")) * 10 - len(labels)))
+    compiled.sort(key=lambda route: -route[4])
+    return compiled
+
+
+_COMPILED_REST_ROUTES = _compile_rest_routes()
+
+
+def rest_json_request(method, path, query_params, body):
+    """``(X-Amz-Target, JSON body)`` for a REST-JSON request, or None when no route matches."""
+    for route_method, pattern, operation, query, _ in _COMPILED_REST_ROUTES:
+        match = pattern.match(path) if route_method == method else None
+        if not match:
+            continue
+        try:
+            data = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            data = None
+        if not isinstance(data, dict):
+            return f"AmazonAthena.{operation}", body
+        data.update({label: unquote(value) for label, value in match.groupdict().items()})
+        for wire, member, kind in query:
+            values = (query_params or {}).get(wire)
+            if not values:
+                continue
+            values = values if isinstance(values, list) else [values]
+            if kind == "list":
+                data[member] = list(values)
+            elif kind == "integer":
+                try:
+                    data[member] = int(values[0])
+                except ValueError:
+                    data[member] = values[0]
+            elif kind == "boolean":
+                data[member] = str(values[0]).lower() == "true"
+            else:
+                data[member] = values[0]
+        return f"AmazonAthena.{operation}", json.dumps(data).encode()
     return None
 
 
@@ -351,10 +488,31 @@ async def handle_request(method, path, headers, body, query_params):
 
     handler = handlers.get(action)
     if not handler:
-        return error_response_json(
-            "InvalidAction", f"Unknown Athena action: {action}", 400
-        )
+        return 400, {"Content-Type": "application/x-amz-json-1.1"}, b'{"__type":"UnknownOperationException"}'
     return handler(data)
+
+
+_REST_ERROR_SUFFIX = ":http://internal.amazon.com/coral/com.amazonaws.aws751.webservice/"
+
+
+def wire_response(status, headers, body, rest):
+    """Athena answers in the protocol the request came in: JSON 1.1 keeps ``__type`` in the body and sends
+    no error type header, REST-JSON answers application/json with the type only in x-amzn-ErrorType."""
+    ct = headers.get("Content-Type", "")
+    if not isinstance(body, (bytes, bytearray)) or "json" not in ct:
+        return body
+    headers["Content-Type"] = "application/json" if rest else "application/x-amz-json-1.1"
+    code = headers.pop("x-amzn-errortype", None)
+    if status < 400 or not rest:
+        return body
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return body
+    code = data.pop("__type", None) or code
+    if code:
+        headers["x-amzn-ErrorType"] = code + _REST_ERROR_SUFFIX
+    return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
 # ---- SQL scanning ----
@@ -839,16 +997,15 @@ def _start_query_execution(data):
     wg_config = _workgroups.get(workgroup, {}).get("Configuration", {})
     wg_output = wg_config.get("ResultConfiguration", {}).get("OutputLocation")
     client_output = data.get("ResultConfiguration", {}).get("OutputLocation")
+    managed = _managed_results(wg_config)
+    if managed and client_output:
+        return _managed_and_result_configuration()
     # An enforced workgroup overrides the client-side result location
     if wg_config.get("EnforceWorkGroupConfiguration"):
         output_location = wg_output or client_output
     else:
         output_location = client_output or wg_output
-    managed = wg_config.get("ManagedQueryResultsConfiguration") or {}
-    if not output_location and managed.get("Enabled"):
-        # Athena-managed results: AWS owns the storage and needs no location from the caller.
-        output_location = f"s3://aws-athena-query-results-{get_account_id()}-{get_region()}/"
-    if not output_location:
+    if not output_location and not managed:
         return error_response_json(
             "InvalidRequestException",
             "No output location provided. An output location is required either through the "
@@ -880,7 +1037,6 @@ def _start_query_execution(data):
         "QueryExecutionId": query_id,
         "Query": query,
         "StatementType": _detect_statement_type(query),
-        "ResultConfiguration": result_config,
         "QueryExecutionContext": {"Database": db, "Catalog": catalog},
         "Status": {
             "State": "QUEUED",
@@ -906,6 +1062,10 @@ def _start_query_execution(data):
         "_column_types": None,
         "_error": None,
     }
+    if managed:
+        execution["ManagedQueryResultsConfiguration"] = managed
+    else:
+        execution["ResultConfiguration"] = result_config
     if data.get("ResultReuseConfiguration"):
         execution["ResultReuseConfiguration"] = data["ResultReuseConfiguration"]
     if data.get("ExecutionParameters"):
@@ -987,24 +1147,22 @@ async def _run_duckdb(query, database, catalog=None):
                 _attach_s3_table_buckets(conn, s3_table_buckets)
             if "read_avro(" in rewritten:
                 conn.execute("INSTALL avro; LOAD avro;")
+            try:
+                conn.execute("SET TimeZone = 'UTC'")
+            except duckdb.Error:
+                pass
             result = conn.execute(rewritten)
-            columns = []
-            column_types = []
-            if result.description:
-                for desc in result.description:
-                    columns.append(desc[0])
-                    raw_type = desc[1] if len(desc) > 1 else "VARCHAR"
-                    if isinstance(raw_type, str):
-                        type_key = raw_type.upper().split("(")[0].strip()
-                    else:
-                        type_key = str(raw_type).upper().split("(")[0].strip()
-                    athena_type = _DUCKDB_TYPE_MAP.get(type_key, "varchar")
-                    column_types.append(athena_type)
+            description = result.description or []
+            columns = [desc[0] for desc in description]
+            duck_types = [desc[1] if len(desc) > 1 else "VARCHAR" for desc in description]
+            projected = _wire_projection(rewritten, duck_types)
+            if projected:
+                result = conn.execute(projected)
             rows = result.fetchall()
             return {
                 "columns": columns,
-                "column_types": column_types,
-                "rows": [list(r) for r in rows],
+                "column_types": [_athena_column_type(t) for t in duck_types],
+                "rows": [[None if v is None else _datum_text(v, t) for v, t in zip(r, duck_types)] for r in rows],
             }
         finally:
             conn.close()
@@ -1061,7 +1219,8 @@ async def _rewrite_data_paths(query, database, catalog=None):
         # the HTTP handler. The store is account-scoped via AccountScopedDict
         # and reads the current request's contextvar, so multi-tenancy is
         # preserved without crafting synthetic Authorization headers.
-        table_data = glue_svc._tables.get(f"{db_name}/{ref.table}")
+        with _catalog_scope(ref_catalog):
+            table_data = glue_svc._tables.get(f"{db_name}/{ref.table}")
         if not table_data:
             continue
         s3_location = (table_data.get("StorageDescriptor") or {}).get("Location")
@@ -1085,6 +1244,12 @@ def _hidden(relative_key):
     return any(part.startswith(("_", ".")) for part in relative_key.split("/"))
 
 
+def _catalog_scope(catalog):
+    """The scope of the Glue catalog a data catalog names: a GLUE catalog's catalog-id account, else the caller's."""
+    account = ((_data_catalogs.get(catalog or "") or {}).get("Parameters") or {}).get("catalog-id")
+    return request_scope(account or get_account_id(), get_region())
+
+
 def _materialize_table_files(location, workdirs):
     """Copy every object under the table LOCATION out of the S3 store into a
     per-query directory, keeping relative paths for Hive partition folders.
@@ -1097,18 +1262,21 @@ def _materialize_table_files(location, workdirs):
     bucket_name, prefix = parsed.netloc, parsed.path.lstrip("/")
     if prefix and not prefix.endswith("/"):
         prefix += "/"
-    bucket = s3_svc._buckets.get(bucket_name)
-    if bucket is None:
+    # Bucket names are global: the data is read from whichever account owns the bucket.
+    owner = s3_svc._bucket_owner_for_caller(bucket_name)
+    if owner is None:
         return []
-    keys = sorted(k for k in list(bucket["objects"].keys())
-                  if k.startswith(prefix) and not k.endswith("/") and not _hidden(k[len(prefix):]))
+    with request_scope(owner, get_region()):
+        bucket = s3_svc._buckets.get(bucket_name)
+        keys = sorted(k for k in list(bucket["objects"].keys())
+                      if k.startswith(prefix) and not k.endswith("/") and not _hidden(k[len(prefix):]))
+        blobs = [(key, s3_svc._get_object_data(bucket_name, key)) for key in keys]
     if not keys:
         return []
     root = tempfile.mkdtemp(prefix="ministack-athena-")
     workdirs.append(root)
     files = []
-    for key in keys:
-        data = s3_svc._get_object_data(bucket_name, key)
+    for key, data in blobs:
         if data is None:
             continue
         path = os.path.join(root, key[len(prefix):])
@@ -1119,9 +1287,114 @@ def _materialize_table_files(location, workdirs):
     return files
 
 
-def _datum_text(value):
+def _athena_column_type(duck_type):
+    text = str(duck_type).upper().strip()
+    if text.endswith("]"):
+        return "array"
+    if text.startswith("DECIMAL"):
+        return text.lower().replace(" ", "")
+    return _DUCKDB_TYPE_MAP.get(text.split("(")[0].strip(), "varchar")
+
+
+def _has_time_zone(duck_type):
+    return "TIME ZONE" in str(duck_type).upper()
+
+
+def _wire_projection(query, duck_types):
+    """A re-select that hands Python TIMESTAMPTZ as UTC wall time (no pytz needed) and INTERVAL
+    with its months kept apart, or None when no column needs it."""
+    if not any(_has_time_zone(t) or getattr(t, "id", None) == "interval" for t in duck_types):
+        return None
+    first = next((text for kind, text, _, _ in _sql_tokens(query) if kind != "punct" or text != "("), "")
+    if first not in ("select", "with", "values", "from"):
+        return None
+    exprs = []
+    for i, duck_type in enumerate(duck_types, 1):
+        if _has_time_zone(duck_type):
+            stripped = re.sub(r"TIMESTAMP WITH TIME ZONE", "TIMESTAMP", str(duck_type), flags=re.IGNORECASE)
+            exprs.append(f"CAST(#{i} AS {stripped})")
+        elif getattr(duck_type, "id", None) == "interval":
+            exprs.append(
+                f"{{'months': datepart('year', #{i}) * 12 + datepart('month', #{i}), 'days': datepart('day', #{i}), "
+                f"'micros': datepart('hour', #{i}) * 3600000000 + datepart('minute', #{i}) * 60000000 "
+                f"+ datepart('microsecond', #{i})}}"
+            )
+        else:
+            exprs.append(f"#{i}")
+    return f"SELECT {', '.join(exprs)} FROM (\n{query.strip().rstrip(';')}\n)"
+
+
+def _fraction(micros):
+    if micros == 0:
+        return ""
+    if micros % 1000 == 0:
+        return f".{micros // 1000:03d}"
+    return f".{micros:06d}"
+
+
+def _real_text(value):
+    packed = struct.pack("f", value)
+    for digits in range(1, 10):
+        candidate = float(f"{value:.{digits}g}")
+        if struct.pack("f", candidate) == packed:
+            return repr(candidate)
+    return repr(value)
+
+
+def _children(duck_type):
+    try:
+        return list(duck_type.children)
+    except Exception:
+        return []
+
+
+def _datum_text(value, duck_type=None):
+    if value is None:
+        return "null"
+    type_id = getattr(duck_type, "id", None)
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, datetime.datetime):
+        text = (f"{value.year:04d}-{value.month:02d}-{value.day:02d} "
+                f"{value.hour:02d}:{value.minute:02d}:{value.second:02d}{_fraction(value.microsecond)}")
+        return f"{text} UTC" if _has_time_zone(duck_type) else text
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, datetime.time):
+        return f"{value.hour:02d}:{value.minute:02d}:{value.second:02d}{_fraction(value.microsecond)}"
+    if type_id == "interval" and isinstance(value, dict):
+        months, days, micros = value["months"], value["days"], value["micros"]
+        if months and not days and not micros:
+            return f"{months // 12}-{months % 12}"
+        millis = days * 86400000 + micros // 1000
+        value = datetime.timedelta(milliseconds=millis)
+    if isinstance(value, datetime.timedelta):
+        millis = value.days * 86400000 + value.seconds * 1000 + value.microseconds // 1000
+        sign = "-" if millis < 0 else ""
+        days, rest = divmod(abs(millis), 86400000)
+        hours, rest = divmod(rest, 3600000)
+        minutes, rest = divmod(rest, 60000)
+        seconds, millis = divmod(rest, 1000)
+        return f"{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
+    if isinstance(value, decimal.Decimal):
+        return format(value, "f")
+    if isinstance(value, float):
+        return _real_text(value) if type_id == "float" else repr(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return " ".join(f"{b:02x}" for b in bytes(value))
+    children = _children(duck_type)
+    if isinstance(value, (list, tuple)):
+        child = children[0][1] if children else None
+        return "[" + ", ".join(_datum_text(v, child) for v in value) + "]"
+    if isinstance(value, dict):
+        if type_id == "map":
+            key_type, value_type = (children[0][1], children[1][1]) if len(children) == 2 else (None, None)
+            if list(value) == ["key", "value"] and isinstance(value["key"], list):
+                value = dict(zip(value["key"], value["value"]))
+            return "{" + ", ".join(
+                f"{_datum_text(k, key_type)}={_datum_text(v, value_type)}" for k, v in value.items()) + "}"
+        field_types = dict(children)
+        return "{" + ", ".join(f"{k}={_datum_text(v, field_types.get(k))}" for k, v in value.items()) + "}"
     return str(value)
 
 
@@ -1363,6 +1636,8 @@ async def _save_query_results(query_id):
     metadata_text = ",".join(results['columns']) + "\n" + ",".join(col_types)
     metadata_content = metadata_text.encode("utf-8")
 
+    if "ResultConfiguration" not in execution:
+        return
     output_location = execution["ResultConfiguration"]["OutputLocation"]
     p = urlparse(output_location)
     bucket_name = p.netloc
@@ -1447,7 +1722,9 @@ def _get_query_execution(data):
     execution = _executions.get(query_id)
     if not execution:
         return error_response_json(
-            "InvalidRequestException", f"Query {query_id} not found", 400
+            "InvalidRequestException", f"QueryExecution {query_id} was not found", 400,
+            extra={"AthenaErrorCode": "QUERY_EXECUTION_NOT_FOUND", "ErrorCode": "QUERY_EXECUTION_NOT_FOUND"},
+            message_key="Message",
         )
     return json_response({"QueryExecution": _execution_out(execution)})
 
@@ -1465,9 +1742,9 @@ def _get_query_results(data):
     state = execution["Status"]["State"]
     if state == "FAILED":
         return error_response_json(
-            "InvalidRequestException",
-            f"Query has failed: {execution['Status'].get('StateChangeReason', 'Unknown')}",
-            400,
+            "InvalidRequestException", "Query did not finish successfully. Final query state: FAILED", 400,
+            extra={"AthenaErrorCode": "INVALID_QUERY_EXECUTION_STATE", "ErrorCode": "INVALID_QUERY_EXECUTION_STATE"},
+            message_key="Message",
         )
     if state != "SUCCEEDED":
         return error_response_json(
@@ -1486,12 +1763,12 @@ def _get_query_results(data):
         except ValueError:
             pass
 
-    page_rows = rows[start_idx : start_idx + max_results]
-
     result_rows = []
-    # Only a DML result's first page carries Athena's header row of column names.
+    # Only a DML result's first page carries Athena's header row of column names, and it counts toward MaxResults.
     if execution.get("StatementType") == "DML" and start_idx == 0:
         result_rows.append({"Data": [{"VarCharValue": col} for col in columns]})
+    end_idx = start_idx + max_results - len(result_rows)
+    page_rows = rows[start_idx:end_idx]
     for row in page_rows:
         result_rows.append(
             # A NULL is a Datum with no VarCharValue.
@@ -1502,6 +1779,7 @@ def _get_query_results(data):
     for i, col in enumerate(columns):
         ctype = column_types[i] if i < len(column_types) else "varchar"
         precision, scale = _type_precision_scale(ctype)
+        ctype = ctype.split("(")[0]
         column_info.append(
             {
                 "CatalogName": "hive",
@@ -1513,7 +1791,7 @@ def _get_query_results(data):
                 "Precision": precision,
                 "Scale": scale,
                 "Nullable": "UNKNOWN",
-                "CaseSensitive": ctype == "varchar",
+                "CaseSensitive": ctype in ("varchar", "char"),
             }
         )
 
@@ -1525,31 +1803,26 @@ def _get_query_results(data):
         "UpdateCount": 0,
     }
 
-    end_idx = start_idx + max_results
     if end_idx < len(rows):
         response["NextToken"] = str(end_idx)
 
     return json_response(response)
 
 
+_PRECISION = {
+    "timestamp": 3, "timestamp with time zone": 3, "time": 3, "integer": 10, "int": 10, "bigint": 19,
+    "smallint": 5, "tinyint": 3, "double": 17, "float": 17, "varchar": 2147483647, "varbinary": 1073741824,
+}
+
+
 def _type_precision_scale(athena_type):
-    if athena_type in ("integer", "int"):
-        return 10, 0
-    if athena_type == "bigint":
-        return 19, 0
-    if athena_type == "smallint":
-        return 5, 0
-    if athena_type == "tinyint":
-        return 3, 0
-    if athena_type == "double":
-        return 17, 0
-    if athena_type == "float":
-        return 7, 0
-    if athena_type == "boolean":
-        return 0, 0
-    if athena_type == "decimal":
+    base, _, params = athena_type.partition("(")
+    numbers = [int(n) for n in re.findall(r"\d+", params)]
+    if base in ("decimal", "char") and numbers:
+        return numbers[0], numbers[1] if base == "decimal" and len(numbers) > 1 else 0
+    if base == "decimal":
         return 38, 0
-    return 0, 0
+    return _PRECISION.get(base, 0), 0
 
 
 def _stop_query_execution(data):
@@ -1577,6 +1850,8 @@ def _create_workgroup(data):
         return error_response_json(
             "InvalidRequestException", f"WorkGroup {name} already exists", 400
         )
+    if _results_conflict(data.get("Configuration", {})):
+        return _managed_and_result_configuration()
     _workgroups[name] = {
         "Name": name,
         "State": "ENABLED",
@@ -1602,13 +1877,37 @@ def _delete_workgroup(data):
     return json_response({})
 
 
+def _managed_results(config):
+    managed = config.get("ManagedQueryResultsConfiguration") or {}
+    if not managed.get("Enabled"):
+        return None
+    return {k: managed[k] for k in ("Enabled", "EncryptionConfiguration") if k in managed}
+
+
+def _results_conflict(config):
+    return bool(_managed_results(config) and (config.get("ResultConfiguration") or {}).get("OutputLocation"))
+
+
+def _managed_and_result_configuration():
+    return error_response_json(
+        "InvalidRequestException", "ManagedQueryResultsConfiguration and ResultConfiguration cannot be set together.",
+        400, extra={"AthenaErrorCode": "INVALID_INPUT", "ErrorCode": "INVALID_INPUT"}, message_key="Message",
+    )
+
+
+def _workgroup_not_found():
+    return error_response_json(
+        "InvalidRequestException", "WorkGroup is not found.", 400,
+        extra={"AthenaErrorCode": "INVALID_INPUT", "ErrorCode": "INVALID_INPUT"},
+        message_key="Message", content_type="application/x-amz-json-1.1",
+    )
+
+
 def _get_workgroup(data):
     name = data.get("WorkGroup")
     wg = _workgroups.get(name)
     if not wg:
-        return error_response_json(
-            "InvalidRequestException", f"WorkGroup {name} not found", 400
-        )
+        return _workgroup_not_found()
     return json_response({"WorkGroup": to_output_shape("athena", "WorkGroup", wg)})
 
 
@@ -1632,12 +1931,18 @@ def _update_workgroup(data):
     name = data.get("WorkGroup")
     wg = _workgroups.get(name)
     if not wg:
-        return error_response_json(
-            "InvalidRequestException", f"WorkGroup {name} not found", 400
-        )
+        return _workgroup_not_found()
     if "ConfigurationUpdates" in data:
         updates = data["ConfigurationUpdates"]
-        config = wg.setdefault("Configuration", {})
+        config = copy.deepcopy(wg.get("Configuration") or {})
+        if "ManagedQueryResultsConfigurationUpdates" in updates:
+            managed = config.setdefault("ManagedQueryResultsConfiguration", {})
+            mqu = updates["ManagedQueryResultsConfigurationUpdates"]
+            for key in ("Enabled", "EncryptionConfiguration"):
+                if key in mqu:
+                    managed[key] = mqu[key]
+            if mqu.get("RemoveEncryptionConfiguration"):
+                managed.pop("EncryptionConfiguration", None)
         if "ResultConfigurationUpdates" in updates:
             rc = config.setdefault("ResultConfiguration", {})
             rcu = updates["ResultConfigurationUpdates"]
@@ -1658,6 +1963,9 @@ def _update_workgroup(data):
         ):
             if ck in updates:
                 config[ck] = updates[ck]
+        if _results_conflict(config):
+            return _managed_and_result_configuration()
+        wg["Configuration"] = config
     if "Description" in data:
         wg["Description"] = data["Description"]
     if "State" in data:
@@ -1894,7 +2202,8 @@ def _get_database(data):
     from ministack.services import glue as glue_svc
     if data.get("CatalogName", "AwsDataCatalog") not in _data_catalogs:
         return error_response_json("MetadataException", f"Catalog {data.get('CatalogName')} not found", 400)
-    db = glue_svc._databases.get(data.get("DatabaseName", ""))
+    with _catalog_scope(data.get("CatalogName")):
+        db = glue_svc._databases.get(data.get("DatabaseName", ""))
     if not db:
         return error_response_json("MetadataException", f"Database {data.get('DatabaseName')} not found", 400)
     return json_response({"Database": _athena_database(db)})
@@ -1904,7 +2213,8 @@ def _list_databases(data):
     from ministack.services import glue as glue_svc
     if data.get("CatalogName", "AwsDataCatalog") not in _data_catalogs:
         return error_response_json("MetadataException", f"Catalog {data.get('CatalogName')} not found", 400)
-    databases = [_athena_database(db) for db in glue_svc._databases.values()]
+    with _catalog_scope(data.get("CatalogName")):
+        databases = [_athena_database(db) for db in glue_svc._databases.values()]
     token = data.get("NextToken") or "0"
     if not token.isdigit():
         return error_response_json("InvalidRequestException", "Invalid NextToken", 400)
@@ -1942,7 +2252,8 @@ def _get_table_metadata(data):
     from ministack.services import glue as glue_svc
     db = data.get("DatabaseName", "default")
     table = data.get("TableName", "")
-    t = glue_svc._tables.get(f"{db}/{table}")
+    with _catalog_scope(data.get("CatalogName")):
+        t = glue_svc._tables.get(f"{db}/{table}")
     if t:
         return json_response({"TableMetadata": _glue_table_to_metadata(t)})
     # Unknown table — keep the prior lenient empty shape.
@@ -1956,8 +2267,9 @@ def _get_table_metadata(data):
 def _list_table_metadata(data):
     from ministack.services import glue as glue_svc
     db = data.get("DatabaseName", "default")
-    tables = [_glue_table_to_metadata(t) for k, t in glue_svc._tables.items()
-              if k.startswith(f"{db}/")]
+    with _catalog_scope(data.get("CatalogName")):
+        tables = [_glue_table_to_metadata(t) for k, t in glue_svc._tables.items()
+                  if k.startswith(f"{db}/")]
     return json_response({"TableMetadataList": tables})
 
 

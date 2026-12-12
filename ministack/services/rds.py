@@ -102,6 +102,8 @@ DOCKER_NETWORK = os.environ.get("DOCKER_NETWORK", "")
 # ministack deployments, host-side clients of a containerised ministack).
 # Off by default: existing in-network behavior unchanged.
 RDS_PUBLIC_ENDPOINT = os.environ.get("MINISTACK_RDS_PUBLIC_ENDPOINT", "0").lower() in ("1", "true", "yes")
+# Without Docker, instances and clusters report this host (a database you run) instead of MINISTACK_HOST.
+RDS_HOST = os.environ.get("RDS_HOST", "").strip()
 # Opt-in: per-instance Aurora PostgreSQL reader containers backed by real
 # streaming replication (#1325). Scoped to aurora-postgresql by name and by
 # gate: Aurora MySQL readers keep aliasing the single shared container, and
@@ -551,6 +553,7 @@ def get_state():
 
 def load_persisted_state(data) -> None:
     _restore_state(data, resume_runtime=True)
+    _point_unbacked_endpoints_at_rds_host()
 
 
 def _restore_state(data, *, resume_runtime=False):
@@ -1347,7 +1350,8 @@ def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tl
 
     PostgreSQL and MySQL get a certificate copied in before they start, so a
     client verifying the server with our CA connects. PostgreSQL plaintext
-    clients keep working, as they do on AWS without rds.force_ssl.
+    clients keep working, as they do on AWS without rds.force_ssl, except
+    rds_iam members, who need TLS (_PG_IAM_AUTH_SCRIPT).
     """
     postgres = engine in ("postgres", "aurora-postgresql")
     if postgres or _is_mysql_engine(engine):
@@ -1440,7 +1444,7 @@ def _start_cluster_shared_container(cluster_id, cluster, remove_stale=False):
     master_pass = cluster.get("_MasterUserPassword", "password")
     db_name = cluster.get("DatabaseName") or "mydb"
     endpoint = {
-        "Address": _MINISTACK_HOST,
+        "Address": _external_host() or _MINISTACK_HOST,
         "Port": int(cluster.get("Port") or _default_port(engine)),
         "HostedZoneId": cluster.get("HostedZoneId", "Z2R2ITUGPM61AM"),
     }
@@ -2849,6 +2853,36 @@ def _get_ministack_network(docker_client):
     return None
 
 
+def _external_host():
+    """RDS_HOST, when it is set and Docker is not available."""
+    if RDS_HOST and _get_docker() is None:
+        return RDS_HOST
+    return None
+
+
+def _warn_if_unreachable(host, port, resource_id):
+    def probe():
+        try:
+            socket.create_connection((host, int(port)), timeout=2).close()
+        except (OSError, ValueError):
+            logger.warning("RDS: %s points at RDS_HOST %s:%s, which is not answering", resource_id, host, port)
+
+    threading.Thread(target=probe, name="ministack-rds-host-probe", daemon=True).start()
+
+
+def _point_unbacked_endpoints_at_rds_host():
+    host = _external_host()
+    if not host:
+        return
+    for instance in _instances.all_values():
+        if not instance.get("_docker_container_id"):
+            instance["Endpoint"] = {**(instance.get("Endpoint") or {}), "Address": host}
+    for cluster in _clusters.all_values():
+        cluster["Endpoint"] = cluster["ReaderEndpoint"] = host
+        if cluster.get("_shared_endpoint"):
+            cluster["_shared_endpoint"]["Address"] = host
+
+
 def _reported_endpoint(host, port, host_port):
     """The endpoint DescribeDB* report for a container on MiniStack's network."""
     if RDS_PUBLIC_ENDPOINT:
@@ -3227,7 +3261,10 @@ def _iam_broker_host():
 
 
 # rds_iam members authenticate through MiniStack's IAM broker; on AWS "IAM
-# authentication takes precedence over password authentication" for them.
+# authentication takes precedence over password authentication" for them,
+# and only over TLS (real AWS, Aurora PostgreSQL 17.9 and RDS for PostgreSQL
+# 18.3: pg_hba.conf has `hostssl all +rds_iam all pam` then
+# `host all +rds_iam all reject`).
 _PG_IAM_AUTH_SCRIPT = """set -eu
 i=0
 until pg_isready -q -h 127.0.0.1 -p 5432; do
@@ -3242,8 +3279,9 @@ BEGIN
 END
 $do$;
 SQL
-{ printf 'host all +rds_iam all ldap ldapserver=%s ldapport=%s ldapprefix="cap=%s,uid=" # ministack-rds-iam\\n' \\
+{ printf 'hostssl all +rds_iam all ldap ldapserver=%s ldapport=%s ldapprefix="cap=%s,uid=" # ministack-rds-iam\\n' \\
     "$MINISTACK_IAM_HOST" "$MINISTACK_IAM_PORT" "$MINISTACK_IAM_CAPABILITY"
+  printf 'host all +rds_iam all reject # ministack-rds-iam\\n'
   grep -v ' # ministack-rds-iam$' "$PGDATA/pg_hba.conf" || true; } > /tmp/ministack-pg_hba.conf
 cat /tmp/ministack-pg_hba.conf > "$PGDATA/pg_hba.conf"
 rm -f /tmp/ministack-pg_hba.conf
@@ -5578,8 +5616,11 @@ def _create_db_instance_impl(p):
 
     arn = f"arn:aws:rds:{get_region()}:{get_account_id()}:db:{db_id}"
     dbi_resource_id = f"db-{new_uuid().replace('-', '')[:20].upper()}"
-    endpoint_host = _MINISTACK_HOST
+    external_host = _external_host()
+    endpoint_host = external_host or _MINISTACK_HOST
     endpoint_port = port
+    if external_host and not cluster_id_param:
+        _warn_if_unreachable(external_host, port, db_id)
     host_port = None
     docker_container_id = None
     docker_volume_name = None
@@ -6709,7 +6750,7 @@ def _record_reboot_event(instance):
         _events[new_uuid()] = {
             "SourceIdentifier": instance["DBInstanceIdentifier"],
             "SourceType": "db-instance", "SourceArn": instance.get("DBInstanceArn", ""),
-            "Message": "DB instance restarted.", "Date": now,
+            "Message": "DB instance restarted", "Date": now,
             "EventCategories": ["availability"],
         }
 
@@ -6871,6 +6912,14 @@ def _finish_instance_reboot(instance, cluster):
 # Read Replica (stub)
 # ---------------------------------------------------------------------------
 
+def _unbacked_endpoint(inherited_port):
+    """Endpoint of an instance no container backs: RDS_HOST with the inherited port, else today's stub."""
+    external_host = _external_host()
+    if external_host and inherited_port:
+        return {"Address": external_host, "Port": int(inherited_port), "HostedZoneId": "Z2R2ITUGPM61AM"}
+    return {"Address": _MINISTACK_HOST, "Port": _next_port(), "HostedZoneId": "Z2R2ITUGPM61AM"}
+
+
 def _create_read_replica(p):
     source_id = _p(p, "SourceDBInstanceIdentifier")
     replica_id = _p(p, "DBInstanceIdentifier")
@@ -6898,11 +6947,7 @@ def _create_read_replica(p):
         "DbiResourceId": f"db-{new_uuid().replace('-', '')[:20].upper()}",
         "InstanceCreateTime": _format_time(time.time()),
         "ReadReplicaDBInstanceIdentifiers": [],
-        "Endpoint": {
-            "Address": _MINISTACK_HOST,
-            "Port": _next_port(),
-            "HostedZoneId": "Z2R2ITUGPM61AM",
-        },
+        "Endpoint": _unbacked_endpoint((source.get("Endpoint") or {}).get("Port")),
         "TagList": [],
         "_docker_container_id": None,
     })
@@ -6944,11 +6989,7 @@ def _restore_from_snapshot(p):
         "DBInstanceStatus": "available",
         "MasterUsername": snap.get("MasterUsername", "admin"),
         "DBName": snap.get("DBName", ""),
-        "Endpoint": {
-            "Address": _MINISTACK_HOST,
-            "Port": _next_port(),
-            "HostedZoneId": "Z2R2ITUGPM61AM",
-        },
+        "Endpoint": _unbacked_endpoint(snap.get("Port")),
         "AllocatedStorage": snap.get("AllocatedStorage", 20),
         "InstanceCreateTime": _format_time(time.time()),
         "PreferredBackupWindow": "03:00-04:00",
@@ -7271,8 +7312,9 @@ def _create_db_cluster_impl(p):
         "DatabaseName": database_name,
         "NetworkType": _p(p, "NetworkType") or "IPV4",
         "EngineLifecycleSupport": _p(p, "EngineLifecycleSupport") or "open-source-rds-extended-support",
-        "Endpoint": f"{cluster_id}.cluster-{unique_suffix}.{get_region()}.rds.amazonaws.com",
-        "ReaderEndpoint": f"{cluster_id}.cluster-ro-{unique_suffix}.{get_region()}.rds.amazonaws.com",
+        "Endpoint": _external_host() or f"{cluster_id}.cluster-{unique_suffix}.{get_region()}.rds.amazonaws.com",
+        "ReaderEndpoint": (_external_host()
+                           or f"{cluster_id}.cluster-ro-{unique_suffix}.{get_region()}.rds.amazonaws.com"),
         "Port": port,
         "MultiAZ": _p(p, "MultiAZ") == "true",
         "AvailabilityZones": az_list,
@@ -7336,6 +7378,8 @@ def _create_db_cluster_impl(p):
         })
     _cluster_param_group(cluster["DBClusterParameterGroup"])  # a default group exists once a cluster uses it
     _clusters[cluster_id] = cluster
+    if _external_host():
+        _warn_if_unreachable(_external_host(), port, cluster_id)
     if global_cluster:
         is_first_member = not global_cluster.get("GlobalClusterMembers")
         _attach_cluster_to_global(global_cluster, cluster, is_writer=is_first_member)
