@@ -441,6 +441,26 @@ def test_s3vectors_rejects_foreign_index_arns_for_all_data_operations():
         assert s3vectors._get_index({"indexArn": index_arn})[0] == 200
 
 
+def test_s3vectors_default_index_mode_is_stored_on_the_bucket():
+    """PutVectorBucketDefaultIndexMode keeps ENHANCED, refuses CLASSIC and an unknown bucket."""
+    import asyncio
+
+    from ministack.services import s3vectors
+
+    s3vectors.reset()
+    s3vectors._create_vector_bucket({"vectorBucketName": "modes"})
+
+    def put(bucket, mode):
+        body = json.dumps({"vectorBucketName": bucket, "defaultIndexMode": mode}).encode()
+        return asyncio.run(s3vectors.handle_request("POST", "/PutVectorBucketDefaultIndexMode", {}, body, {}))[0]
+
+    assert put("modes", "ENHANCED") == 200
+    assert put("modes", "CLASSIC") == 400
+    assert put("absent", "ENHANCED") == 404
+    bucket = _payload(s3vectors._get_vector_bucket({"vectorBucketName": "modes"}))["vectorBucket"]
+    assert bucket["defaultIndexMode"] == "ENHANCED"
+
+
 def test_s3vectors_non_post_methods_never_mutate():
     """Every S3 Vectors operation rejects GET, PUT, and DELETE."""
     import asyncio

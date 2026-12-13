@@ -32,6 +32,7 @@ operation is a ``POST`` to a single FIXED path, with the resource identity
   POST /GetVectorBucket            GetVectorBucket
   POST /DeleteVectorBucket         DeleteVectorBucket
   POST /ListVectorBuckets          ListVectorBuckets
+  POST /PutVectorBucketDefaultIndexMode  PutVectorBucketDefaultIndexMode
   POST /PutVectorBucketPolicy      PutVectorBucketPolicy
   POST /GetVectorBucketPolicy      GetVectorBucketPolicy
   POST /DeleteVectorBucketPolicy   DeleteVectorBucketPolicy
@@ -306,6 +307,19 @@ def _delete_vector_bucket(data):
     _bucket_policies.pop(arn, None)
     del _vector_buckets[name]
     logger.info("S3Vectors: deleted vector bucket %s", name)
+    return json_response({})
+
+
+def _put_vector_bucket_default_index_mode(data):
+    """Store the mode; only ENHANCED, because this emulator has no CLASSIC index to create."""
+    ref = _bucket_ref_from_data(data)
+    arn = _existing_bucket_arn(ref)
+    if not arn:
+        return _bucket_not_found(ref or "<unspecified>")
+    mode = data.get("defaultIndexMode")
+    if mode != "ENHANCED":
+        return error_response_json("ValidationException", f"Unsupported defaultIndexMode: {mode!r}", 400)
+    _find_bucket_by_arn(arn)["defaultIndexMode"] = mode
     return json_response({})
 
 
@@ -909,6 +923,7 @@ _OPERATIONS = {
     "/GetVectorBucket": _get_vector_bucket,
     "/DeleteVectorBucket": _delete_vector_bucket,
     "/ListVectorBuckets": _list_vector_buckets,
+    "/PutVectorBucketDefaultIndexMode": _put_vector_bucket_default_index_mode,
     "/PutVectorBucketPolicy": _put_vector_bucket_policy,
     "/GetVectorBucketPolicy": _get_vector_bucket_policy,
     "/DeleteVectorBucketPolicy": _delete_vector_bucket_policy,
