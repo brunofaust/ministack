@@ -66,6 +66,7 @@ import os
 import re
 import shutil
 import threading
+import time
 
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.persistence import PERSIST_STATE, STATE_DIR, load_state
@@ -75,7 +76,6 @@ from ministack.core.responses import (
     get_account_id,
     get_region,
     json_response,
-    now_iso,
 )
 
 logger = logging.getLogger("s3vectors")
@@ -260,7 +260,7 @@ def _create_vector_bucket(data):
     _vector_buckets[name] = {
         "vectorBucketName": name,
         "vectorBucketArn": arn,
-        "creationTime": now_iso(),
+        "creationTime": int(time.time()),
         "encryptionConfiguration": encryption,
     }
     logger.info("S3Vectors: created vector bucket %s", name)
@@ -378,7 +378,7 @@ def _create_index(data):
         "vectorBucketName": bucket_name,
         "indexName": index_name,
         "indexArn": arn,
-        "creationTime": now_iso(),
+        "creationTime": int(time.time()),
         "dataType": data_type,
         "dimension": dimension,
         "distanceMetric": distance_metric,
