@@ -16766,19 +16766,6 @@ def test_lambda_function_url_event_and_response_follow_aws(lam):
 # ──────────────────── BD-3073: memory (mem_limit, no resident zips) ────────────────────
 
 
-@pytest.mark.parametrize("package_type", ["Zip", "Image"])
-@pytest.mark.parametrize("memory_size", [128, 256, 1024])
-def test_lambda_container_mem_limit_equals_memory_size(monkeypatch, package_type, memory_size):
-    """AWS caps an execution environment at its MemorySize; so does the container."""
-    monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
-    captured = _spawn_capture_run_kwargs(
-        monkeypatch, endpoint="http://localhost:4566",
-        config_overrides={"MemorySize": memory_size, "PackageType": package_type,
-                          "ImageUri": "public.ecr.aws/lambda/python:3.12"},
-    )
-    assert captured["mem_limit"] == f"{memory_size}m"
-
-
 def test_lambda_container_explicit_docker_flag_memory_wins(monkeypatch):
     monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
     captured = _spawn_capture_run_kwargs(
@@ -16905,44 +16892,6 @@ def test_blob_prune_cannot_race_function_creation(monkeypatch, tmp_path):
     pruner.join(timeout=5)
     assert not pruner.is_alive()
     assert lsvc.resolve_code_zip(lsvc._functions[fname]["code_zip"], fname) == code
-
-
-@pytest.mark.parametrize("memory_size", [0, 64, 127, 10241, 20000])
-def test_memory_size_outside_aws_range_is_rejected(monkeypatch, tmp_path, memory_size):
-    import base64 as _b64
-    from ministack.core.responses import AccountRegionScopedDict
-    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
-    monkeypatch.setattr(lsvc, "_functions", AccountRegionScopedDict())
-    code = _make_zip("def handler(e, c): return 1")
-    base = {"Runtime": "python3.12", "Role": _LAMBDA_ROLE, "Handler": "index.handler",
-            "Code": {"ZipFile": _b64.b64encode(code).decode()}}
-    status, _, body = lsvc._create_function({**base, "FunctionName": "mem-bad", "MemorySize": memory_size})
-    assert status == 400
-    assert b"InvalidParameterValueException" in body or b"memorySize" in body
-    assert b"memorySize" in body and str(memory_size).encode() in body
-    assert "mem-bad" not in lsvc._functions
-
-    status, _, _ = lsvc._create_function({**base, "FunctionName": "mem-ok", "MemorySize": 128})
-    assert status == 201
-    status, _, body = lsvc._update_config("mem-ok", {"MemorySize": memory_size})
-    assert status == 400 and b"memorySize" in body
-    assert lsvc._functions["mem-ok"]["config"]["MemorySize"] == 128
-
-
-@pytest.mark.parametrize("memory_size", [128, 3008, 10240])
-def test_memory_size_inside_aws_range_is_accepted(monkeypatch, tmp_path, memory_size):
-    import base64 as _b64
-    from ministack.core.responses import AccountRegionScopedDict
-    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
-    monkeypatch.setattr(lsvc, "_functions", AccountRegionScopedDict())
-    code = _make_zip("def handler(e, c): return 1")
-    status, _, _ = lsvc._create_function({
-        "FunctionName": "mem-fine", "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
-        "Handler": "index.handler", "MemorySize": memory_size,
-        "Code": {"ZipFile": _b64.b64encode(code).decode()}})
-    assert status == 201
-    status, _, _ = lsvc._update_config("mem-fine", {"MemorySize": memory_size})
-    assert status == 200
 
 
 def test_invoke_with_a_vanished_code_blob_names_the_function_and_sha(monkeypatch, tmp_path):

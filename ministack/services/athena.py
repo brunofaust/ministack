@@ -1135,9 +1135,6 @@ async def _run_duckdb(query, database, catalog=None):
     def _execute_blocking():
         conn = duckdb.connect(":memory:")
         try:
-            # Athena renders TIMESTAMP WITH TIME ZONE values in UTC; DuckDB
-            # defaults to the host's zone, which would leak into results.
-            conn.execute("SET TimeZone = 'UTC'")
             # DuckDB 2.0's type_pushdown makes the CSV reader's TRY_CAST strict; 1.x has no such optimizer.
             try:
                 conn.execute("SET disabled_optimizers = 'type_pushdown'")
@@ -1170,28 +1167,6 @@ async def _run_duckdb(query, database, catalog=None):
                 shutil.rmtree(workdir, ignore_errors=True)
 
     return await asyncio.to_thread(_execute_blocking)
-
-
-def _render_cell(value):
-    """Render one result cell the way Athena's GetQueryResults does.
-
-    Athena hands every value back as text: timestamps as
-    ``YYYY-MM-DD HH:MM:SS.mmm`` (millisecond precision), ``TIMESTAMP WITH
-    TIME ZONE`` values with a trailing `` UTC``, dates as ISO-8601, NULL as
-    an empty string. DuckDB's ``str(datetime)`` would give microseconds and
-    a ``+00:00`` offset, which Athena consumers do not parse.
-    """
-    if value is None:
-        return ""
-    if isinstance(value, datetime.datetime):
-        zone = value.tzinfo
-        if zone is not None:
-            value = value.astimezone(datetime.timezone.utc)
-        text = value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        return f"{text} UTC" if zone is not None else text
-    if isinstance(value, datetime.date):
-        return value.isoformat()
-    return _datum_text(value)
 
 
 async def _rewrite_data_paths(query, database, catalog=None):
@@ -1641,12 +1616,6 @@ async def _save_query_results(query_id):
     output_location = execution["ResultConfiguration"]["OutputLocation"]
     p = urlparse(output_location)
     bucket_name = p.netloc
-    # A workgroup with Athena-managed results (no OutputLocation) falls back to
-    # the default location; real Athena owns that storage, so nothing created
-    # the bucket here and every query failed "while writing to S3". _ensure_bucket
-    # only LOOKS UP a bucket, so create the default one on first use.
-    if s3_svc._ensure_bucket(bucket_name) is None:
-        s3_svc._create_bucket(bucket_name, b"")
     # OutputLocation already ends in <id>.csv
     csv_key = p.path.lstrip("/")
     meta_key = f"{csv_key}.metadata"
@@ -1772,7 +1741,7 @@ def _get_query_results(data):
     for row in page_rows:
         result_rows.append(
             # A NULL is a Datum with no VarCharValue.
-            {"Data": [{} if v is None else {"VarCharValue": _render_cell(v)} for v in row]}
+            {"Data": [{} if v is None else {"VarCharValue": _datum_text(v)} for v in row]}
         )
 
     column_info = []

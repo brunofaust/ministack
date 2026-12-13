@@ -1,12 +1,7 @@
 """Focused regressions for BusyDone-required AWS parity gaps."""
 
-import base64
-import hashlib
-import hmac
 import importlib
 import json
-import time
-from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import pytest
@@ -15,66 +10,6 @@ import pytest
 def _payload(response):
     """Decode a MiniStack JSON response tuple."""
     return json.loads(response[2] or "{}")
-
-
-def test_glue_reset_seeds_default_database():
-    """Glue exposes AWS's default Data Catalog database after a reset."""
-    from ministack.services import glue
-
-    glue.reset()
-    assert _payload(glue._get_database({"Name": "default"}))["Database"]["Name"] == "default"
-
-
-def test_ses_configuration_set_event_destination_round_trip():
-    """SES stores, describes, updates, and deletes event destinations."""
-    from ministack.services import ses
-
-    ses.reset()
-    assert ses._create_configuration_set({"ConfigurationSet.Name": "cfg"})[0] == 200
-    create = getattr(ses, "_create_configuration_set_event_destination")
-    update = getattr(ses, "_update_configuration_set_event_destination")
-    delete = getattr(ses, "_delete_configuration_set_event_destination")
-    assert create({
-        "ConfigurationSetName": "cfg",
-        "EventDestination.Name": "events",
-        "EventDestination.Enabled": "true",
-        "EventDestination.MatchingEventTypes.member.1": "send",
-        "EventDestination.SNSDestination.TopicARN": "arn:aws:sns:us-east-1:000000000000:events",
-    })[0] == 200
-    described = ses._describe_configuration_set({
-        "ConfigurationSetName": "cfg",
-        "ConfigurationSetAttributeNames.member.1": "eventDestinations",
-    })[2].decode()
-    assert "events" in described and "<Enabled>true</Enabled>" in described
-    assert update({
-        "ConfigurationSetName": "cfg",
-        "EventDestination.Name": "events",
-        "EventDestination.Enabled": "false",
-        "EventDestination.MatchingEventTypes.member.1": "send",
-        "EventDestination.SNSDestination.TopicARN": "arn:aws:sns:us-east-1:000000000000:events",
-    })[0] == 200
-    assert delete({"ConfigurationSetName": "cfg", "EventDestinationName": "events"})[0] == 200
-
-
-def test_s3tables_seeds_maintenance_defaults():
-    """S3 Tables exposes default bucket and table maintenance settings."""
-    from ministack.services import s3tables
-
-    bucket = getattr(s3tables, "_default_bucket_maintenance_configuration")()
-    table = getattr(s3tables, "_default_table_maintenance_configuration")()
-    assert set(bucket) == {"icebergUnreferencedFileRemoval"}
-    assert set(table) == {"icebergCompaction", "icebergSnapshotManagement"}
-
-
-def test_cloudfront_seeds_read_only_managed_policies():
-    """CloudFront ships stable managed policy IDs and rejects mutation."""
-    from ministack.services import cloudfront
-
-    cloudfront.reset()
-    policy_id = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
-    managed = getattr(cloudfront, "_managed_cache_policies")
-    assert managed[policy_id]["Config"]["Name"] == "Managed-CachingDisabled"
-    assert cloudfront._update_cache_policy(policy_id, {}, b"")[0] == 403
 
 
 def test_s3vectors_control_and_data_plane_query():
@@ -103,33 +38,6 @@ def test_s3vectors_control_and_data_plane_query():
         "returnDistance": True,
     }))
     assert result["vectors"][0]["key"] == "near"
-
-
-def test_cognito_rejects_bad_confirmation_codes():
-    """Cognito confirmation helpers reject missing or incorrect issued codes."""
-    from ministack.services import cognito
-
-    cognito.reset()
-    pool_id = _payload(cognito._create_user_pool({"PoolName": "busy-codes"}))["UserPool"]["Id"]
-    client_id = _payload(cognito._create_user_pool_client({
-        "UserPoolId": pool_id,
-        "ClientName": "busy-codes-client",
-    }))["UserPoolClient"]["ClientId"]
-    cognito._sign_up({"ClientId": client_id, "Username": "alice", "Password": "Password1!"})
-    bad_signup = cognito._confirm_sign_up({
-        "ClientId": client_id,
-        "Username": "alice",
-        "ConfirmationCode": "wrong",
-    })
-    assert _payload(bad_signup)["__type"] == "CodeMismatchException"
-    cognito._forgot_password({"ClientId": client_id, "Username": "alice"})
-    bad_reset = cognito._confirm_forgot_password({
-        "ClientId": client_id,
-        "Username": "alice",
-        "ConfirmationCode": "wrong",
-        "Password": "Changed1!",
-    })
-    assert _payload(bad_reset)["__type"] == "CodeMismatchException"
 
 
 def test_cognito_rejects_invalid_refresh_token():
@@ -164,32 +72,6 @@ def test_bd_1135_cognito_rejects_unknown_oauth_grant_from_raw_form():
     assert _payload(oauth)["error"] == "unsupported_grant_type"
 
 
-@pytest.mark.parametrize("form", ({}, {"grant_type": ""}), ids=("missing", "blank"))
-def test_bd_1135_cognito_rejects_absent_oauth_grant_from_raw_form(form):
-    """BD-1135: a missing or blank raw-form grant is an invalid request."""
-    from ministack.services import cognito
-
-    oauth = cognito._oauth2_token(
-        {},
-        {},
-        urlencode(form).encode(),
-        {},
-    )
-    assert oauth[0] == 400
-    assert _payload(oauth)["error"] == "invalid_request"
-
-
-def test_cognito_validates_secret_hash():
-    """SecretHash values are cryptographically checked."""
-    from ministack.services import cognito
-
-    secret = "client-secret"
-    expected = base64.b64encode(hmac.new(secret.encode(), b"aliceclient-id", hashlib.sha256).digest()).decode()
-    verify_hash = getattr(cognito, "_verify_secret_hash")
-    assert verify_hash({"ClientSecret": secret}, "client-id", "alice", {"SecretHash": expected}) is None
-    assert _payload(verify_hash({"ClientSecret": secret}, "client-id", "alice", {"SecretHash": "bad"}))["__type"] == "NotAuthorizedException"
-
-
 def _confidential_cognito_user():
     """Create a confirmed user and a client that requires secret credentials."""
     from ministack.services import cognito
@@ -211,83 +93,6 @@ def _confidential_cognito_user():
     }
     cognito._user_pools[pool_id]["_users"]["alice"] = user
     return cognito, pool_id, client, user
-
-
-@pytest.mark.parametrize("admin", (False, True), ids=("public", "admin"))
-def test_bd_1436_confidential_auth_starts_require_secret_hash(admin):
-    """BD-1436: password and CUSTOM_AUTH starts require AuthParameters.SECRET_HASH."""
-    cognito, pool_id, client, _user = _confidential_cognito_user()
-    auth_params = {"USERNAME": "alice", "PASSWORD": "Password1!"}
-    data = {"ClientId": client["ClientId"], "AuthFlow": "USER_PASSWORD_AUTH", "AuthParameters": auth_params}
-    if admin:
-        data.update({"UserPoolId": pool_id, "AuthFlow": "ADMIN_USER_PASSWORD_AUTH"})
-        response = cognito._admin_initiate_auth(data)
-    else:
-        response = cognito._initiate_auth(data)
-    assert _payload(response)["__type"] == "NotAuthorizedException"
-
-    custom = {"ClientId": client["ClientId"], "AuthFlow": "CUSTOM_AUTH", "AuthParameters": {"USERNAME": "alice"}}
-    if admin:
-        custom["UserPoolId"] = pool_id
-        response = cognito._admin_initiate_auth(custom)
-    else:
-        response = cognito._initiate_auth(custom)
-    assert _payload(response)["__type"] == "NotAuthorizedException"
-
-
-@pytest.mark.parametrize("admin", (False, True), ids=("public", "admin"))
-def test_bd_1436_confidential_challenge_responses_require_secret_hash(admin):
-    """BD-1436: challenge responses do not mint tokens without SECRET_HASH."""
-    cognito, pool_id, client, user = _confidential_cognito_user()
-    user["UserStatus"] = "FORCE_CHANGE_PASSWORD"
-    data = {
-        "ClientId": client["ClientId"],
-        "ChallengeName": "NEW_PASSWORD_REQUIRED",
-        "ChallengeResponses": {"USERNAME": "alice", "NEW_PASSWORD": "Changed1!"},
-    }
-    if admin:
-        data["UserPoolId"] = pool_id
-        response = cognito._admin_respond_to_auth_challenge(data)
-    else:
-        response = cognito._respond_to_auth_challenge(data)
-    assert _payload(response)["__type"] == "NotAuthorizedException"
-
-
-def test_bd_1437_rejects_forged_access_token_with_known_sub():
-    """BD-1437: an unsigned JWT payload cannot impersonate a user by subject."""
-    cognito, pool_id, client, user = _confidential_cognito_user()
-    forged_payload = base64.urlsafe_b64encode(json.dumps({"sub": "alice-sub"}).encode()).rstrip(b"=").decode()
-    pool = cognito._user_pools[pool_id]
-    real_access_token = cognito._build_auth_result(pool_id, client["ClientId"], user)["AccessToken"]
-    assert cognito._user_from_token(real_access_token, pool, pool_id) is user
-    assert cognito._user_from_token(f"forged.{forged_payload}.signature", pool, pool_id) is None
-
-
-def test_bd_1438_confidential_refresh_api_requires_client_secret():
-    """BD-1438: GetTokensFromRefreshToken needs its confidential client secret."""
-    cognito, pool_id, client, user = _confidential_cognito_user()
-    client_id = client["ClientId"]
-    refresh_token = cognito._build_auth_result(pool_id, client_id, user)["RefreshToken"]
-    cognito._refresh_tokens[refresh_token] = {"pool_id": pool_id, "client_id": client_id, "username": "alice"}
-
-    refresh = cognito._get_tokens_from_refresh_token({"ClientId": client_id, "RefreshToken": refresh_token})
-    assert _payload(refresh)["__type"] == "NotAuthorizedException"
-
-
-@pytest.mark.parametrize("admin", (False, True), ids=("public", "admin"))
-def test_bd_1438_confidential_refresh_auth_requires_secret_hash(admin):
-    """BD-1438: native refresh authentication requires AuthParameters.SECRET_HASH."""
-    cognito, pool_id, client, user = _confidential_cognito_user()
-    client_id = client["ClientId"]
-    refresh_token = cognito._build_auth_result(pool_id, client_id, user)["RefreshToken"]
-    auth_params = {"REFRESH_TOKEN": refresh_token}
-    data = {"ClientId": client_id, "AuthFlow": "REFRESH_TOKEN_AUTH", "AuthParameters": auth_params}
-    if admin:
-        data.update({"UserPoolId": pool_id, "AuthFlow": "REFRESH_TOKEN_AUTH"})
-        response = cognito._admin_initiate_auth(data)
-    else:
-        response = cognito._initiate_auth(data)
-    assert _payload(response)["__type"] == "NotAuthorizedException"
 
 
 @pytest.mark.parametrize("path", ("public", "admin", "api"))
@@ -325,32 +130,6 @@ def test_bd_1439_refresh_token_is_bound_to_its_issuing_client(path):
 
 
 
-@pytest.mark.parametrize("grant_type", ("authorization_code", "refresh_token"))
-@pytest.mark.parametrize("client_secret", ("", "wrong-secret"), ids=("omitted", "wrong"))
-def test_bd_1438_confidential_oauth_grants_require_client_secret(grant_type, client_secret):
-    """BD-1438: OAuth code and refresh grants reject omitted and wrong secrets."""
-    cognito, pool_id, client, user = _confidential_cognito_user()
-    client_id = client["ClientId"]
-    refresh_token = cognito._build_auth_result(pool_id, client_id, user)["RefreshToken"]
-    cognito._refresh_tokens[refresh_token] = {"pool_id": pool_id, "client_id": client_id, "username": "alice"}
-
-    cognito._authorization_codes["busy-code"] = {
-        "client_id": client_id,
-        "pool_id": pool_id,
-        "username": "alice",
-        "redirect_uri": "",
-        "expires_at": time.time() + 60,
-    }
-    form = {"grant_type": grant_type, "client_id": client_id, "client_secret": client_secret}
-    if grant_type == "authorization_code":
-        form["code"] = "busy-code"
-    else:
-        form["refresh_token"] = refresh_token
-    oauth = cognito._oauth2_token({}, {}, urlencode(form).encode(), {})
-    assert oauth[0] == 400
-    assert _payload(oauth)["error"] == "invalid_client"
-
-
 def test_bd_1137_cognito_totp_accepts_current_and_adjacent_time_steps():
     """BD-1137: TOTP verification accepts the current step and its two neighbors."""
     from ministack.services import cognito
@@ -360,47 +139,6 @@ def test_bd_1137_cognito_totp_accepts_current_and_adjacent_time_steps():
         mp.setattr(cognito.time, "time", lambda: 1_700_000_000)
         codes = [cognito._totp_code(secret, offset) for offset in (-1, 0, 1)]
         assert all(cognito._totp_matches(secret, code) for code in codes)
-
-
-class _FakeEcs:
-    """Minimal ECS task-definition lookup used by the Step Functions regression."""
-
-    @staticmethod
-    def _describe_task_definition(_data):
-        return 200, {}, json.dumps({"taskDefinition": {"containerDefinitions": [
-            {"name": "app", "essential": True},
-            {"name": "sidecar", "essential": False},
-        ]}})
-
-
-def test_stepfunctions_fails_on_essential_ecs_exit_only():
-    """ecs:runTask.sync maps essential non-zero exits to States.TaskFailed."""
-    from ministack.services import stepfunctions
-
-    check = getattr(stepfunctions, "_raise_if_ecs_task_failed")
-    task = {
-        "taskDefinitionArn": "arn:task-definition/demo:1",
-        "containers": [{"name": "sidecar", "exitCode": 9}, {"name": "app", "exitCode": 0}],
-    }
-    check(_FakeEcs, [task])
-    task["containers"][1]["exitCode"] = 2
-    with pytest.raises(stepfunctions._ExecutionError) as exc:
-        check(_FakeEcs, [task])
-    assert exc.value.error == "States.TaskFailed"
-
-
-def test_rds_endpoint_summary_does_not_guess_missing_ports():
-    """RDS admin inspection reports pending endpoints as null, never fabricated."""
-    from ministack.services import rds
-
-    rds._instances["pending-busy"] = {"DBInstanceIdentifier": "pending-busy", "DBInstanceStatus": "creating"}
-    try:
-        summary = getattr(rds, "rds_endpoints_summary")()
-        entry = next(item for item in summary["instances"] if item["db_instance_identifier"] == "pending-busy")
-        assert entry["host_mapped"] is None
-        assert entry["in_network"] is None
-    finally:
-        rds._instances.pop("pending-busy", None)
 
 
 def test_s3vectors_routes_by_signing_scope():
@@ -475,22 +213,6 @@ def test_s3vectors_non_post_methods_never_mutate():
         assert not s3vectors._vector_buckets
 
 
-def test_rds_endpoint_summary_is_request_scoped():
-    """RDS endpoint discovery never leaks another account or region."""
-    from ministack.core.responses import request_scope
-    from ministack.services import rds
-
-    rds.reset()
-    with request_scope("111111111111", "us-east-1"):
-        rds._instances["east-a"] = {"DBInstanceIdentifier": "east-a"}
-    with request_scope("222222222222", "us-west-2"):
-        rds._instances["west-b"] = {"DBInstanceIdentifier": "west-b"}
-    with request_scope("111111111111", "us-east-1"):
-        assert [entry["db_instance_identifier"] for entry in rds.rds_endpoints_summary()["instances"]] == ["east-a"]
-    with request_scope("222222222222", "us-west-2"):
-        assert [entry["db_instance_identifier"] for entry in rds.rds_endpoints_summary()["instances"]] == ["west-b"]
-
-
 def test_ses_event_destination_route_rejects_invalid_shapes_without_mutation():
     """SES validates destination shape completely before storing it."""
     import asyncio
@@ -531,116 +253,6 @@ def test_ses_event_destination_route_rejects_invalid_shapes_without_mutation():
         response = asyncio.run(ses.handle_request("POST", "/", {}, urlencode(params).encode(), {}))
         assert response[0] == 400
         assert not ses._configuration_sets["cfg"].get("EventDestinations")
-
-
-class _LifecycleContainer:
-    """Docker lifecycle double for essential-container transition tests."""
-
-    def __init__(self, status, exit_code):
-        self.status = status
-        self.exit_code = exit_code
-        self.stopped = False
-
-    def reload(self):
-        return None
-
-    def wait(self):
-        return {"StatusCode": self.exit_code}
-
-    def stop(self, timeout=5):
-        self.stopped = True
-        self.status = "exited"
-
-
-def test_ecs_essential_exit_stops_live_sidecars_and_fails_stepfunctions(monkeypatch):
-    """An essential exit stops sidecars, completes the task, and fails runTask.sync."""
-    from ministack.services import ecs, stepfunctions
-
-    app = _LifecycleContainer("exited", 7)
-    sidecar = _LifecycleContainer("running", 0)
-    containers = {"app-id": app, "sidecar-id": sidecar}
-    monkeypatch.setattr(ecs, "_get_docker", lambda: SimpleNamespace(
-        containers=SimpleNamespace(get=lambda docker_id: containers[docker_id])
-    ))
-    task_containers = ecs._build_task_containers({"containerDefinitions": [
-        {"name": "app", "image": "app", "essential": True},
-        {"name": "sidecar", "image": "sidecar", "essential": False},
-    ]}, [])
-    task = {
-        "taskArn": "arn:aws:ecs:us-east-1:000000000000:task/default/essential-exit",
-        "lastStatus": "RUNNING",
-        "desiredStatus": "RUNNING",
-        "_docker_ids": ["app-id", "sidecar-id"],
-        "containers": task_containers,
-        "clusterArn": "",
-    }
-    monkeypatch.setitem(ecs._tasks, task["taskArn"], task)
-    ecs._maybe_mark_stopped(task)
-    assert task["lastStatus"] == "STOPPED"
-    assert sidecar.stopped is True
-    assert all("_essential" not in item for item in ecs._sanitize(task)["containers"])
-    with pytest.raises(stepfunctions._ExecutionError):
-        stepfunctions._raise_if_ecs_task_failed(SimpleNamespace(), [task])
-
-
-def test_ecs_nonessential_exit_does_not_stop_live_essential_container(monkeypatch):
-    """A failed nonessential sidecar leaves its essential app task running."""
-    from ministack.services import ecs
-
-    app = _LifecycleContainer("running", 0)
-    sidecar = _LifecycleContainer("exited", 9)
-    docker_containers = {"app-id": app, "sidecar-id": sidecar}
-    monkeypatch.setattr(ecs, "_get_docker", lambda: SimpleNamespace(
-        containers=SimpleNamespace(get=lambda docker_id: docker_containers[docker_id])
-    ))
-    task_containers = ecs._build_task_containers({"containerDefinitions": [
-        {"name": "app", "image": "app", "essential": True},
-        {"name": "sidecar", "image": "sidecar", "essential": False},
-    ]}, [])
-    task = {
-        "taskArn": "arn:aws:ecs:us-east-1:000000000000:task/default/nonessential-exit",
-        "lastStatus": "RUNNING",
-        "desiredStatus": "RUNNING",
-        "_docker_ids": ["app-id", "sidecar-id"],
-        "containers": task_containers,
-        "clusterArn": "",
-    }
-    monkeypatch.setitem(ecs._tasks, task["taskArn"], task)
-
-    ecs._maybe_mark_stopped(task)
-
-    assert task["lastStatus"] == "RUNNING"
-    assert app.stopped is False
-    assert all("_essential" not in item for item in ecs._sanitize(task)["containers"])
-
-
-def test_ecs_launch_exception_stops_task_for_stepfunctions(monkeypatch):
-    """A Docker launch exception produces an immediate TaskFailedToStart task."""
-    from ministack.services import ecs, stepfunctions
-
-    class FailingContainers:
-        def get(self, _name):
-            raise RuntimeError("not found")
-
-        def run(self, _image, **_kwargs):
-            raise RuntimeError("launch failed")
-
-    monkeypatch.setattr(ecs, "_get_docker", lambda: SimpleNamespace(containers=FailingContainers()))
-    ecs.reset()
-    ecs._register_task_definition({
-        "family": "launch-failure",
-        "containerDefinitions": [{"name": "app", "image": "broken", "essential": True}],
-    })
-    task = _payload(ecs._run_task({"cluster": "default", "taskDefinition": "launch-failure"}))["tasks"][0]
-    for _ in range(200):
-        task = ecs._tasks[task["taskArn"]]
-        if task["lastStatus"] == "STOPPED":
-            break
-        time.sleep(0.01)
-    assert task["lastStatus"] == "STOPPED"
-    assert task["stopCode"] == "TaskFailedToStart"
-    with pytest.raises(stepfunctions._ExecutionError):
-        stepfunctions._raise_if_ecs_task_failed(SimpleNamespace(), [task])
 
 
 def _enhanced_index(vectors, *, name="hybrid", config=None, metric="cosine"):

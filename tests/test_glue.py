@@ -1975,8 +1975,7 @@ def test_glue_legacy_account_scoped_state_falls_back_to_ambient_region():
         set_request_region(original_region)
 
 
-def test_bd_1138_glue_reset_clears_every_store_across_regions():
-    """BD-1138: reset clears the complete registered inventory in every region."""
+def test_glue_reset_clears_every_store_across_regions():
     from ministack.services import glue as gluemod
 
     account = "123456789012"
@@ -1990,12 +1989,7 @@ def test_bd_1138_glue_reset_clears_every_store_across_regions():
 
     gluemod.reset()
 
-    assert list(gluemod._databases.keys()) == ["default"]
-    assert all(
-        not store.has_any()
-        for key, store in regional_stores.items()
-        if key != "databases"
-    )
+    assert all(not store.has_any() for store in regional_stores.values())
     assert not gluemod._tags._data
 
 
@@ -2337,11 +2331,7 @@ def test_list_namespaces_returns_glue_databases():
     _svc("glue")._databases["db_a"] = {"Name": "db_a"}
     _svc("glue")._databases["db_b"] = {"Name": "db_b"}
     _, _, payload = _call("GET", "/iceberg/v1/catalogs/000000000000/namespaces")
-    assert {tuple(namespace) for namespace in payload["namespaces"]} == {
-        ("default",),
-        ("db_a",),
-        ("db_b",),
-    }
+    assert payload["namespaces"] == [["db_a"], ["db_b"]]
 
 
 def test_get_namespace_404s_when_database_missing():

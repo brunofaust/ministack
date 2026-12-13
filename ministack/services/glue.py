@@ -154,7 +154,6 @@ _catalogs = AccountRegionScopedDict()  # catalog name -> Catalog
 
 _ALL_STATE = {
     "databases": _databases,
-    "catalogs": _catalogs,
     "tables": _tables,
     "partitions": _partitions,
     "partition_indexes": _partition_indexes,
@@ -172,25 +171,8 @@ _ALL_STATE = {
     "table_column_statistics": _table_column_statistics,
     "table_optimizers": _table_optimizers,
     "partition_column_statistics": _partition_column_statistics,
+    "catalogs": _catalogs,
 }
-
-# AWS auto-provisions this database in every account and region.
-_DEFAULT_DATABASE_NAME = "default"
-
-
-def _ensure_default_database():
-    if _DEFAULT_DATABASE_NAME not in _databases:
-        _databases[_DEFAULT_DATABASE_NAME] = {
-            "Name": _DEFAULT_DATABASE_NAME,
-            "Description": "",
-            "LocationUri": None,
-            "Parameters": {},
-            "CreateTime": int(time.time()),
-            "CatalogId": get_account_id(),
-        }
-
-
-_ensure_default_database()
 
 
 def get_state():
@@ -427,7 +409,6 @@ def _handle_request_sync(method, path, headers, body, query_params):
         "DeleteUserDefinedFunction": _delete_user_defined_function,
         "GetUserDefinedFunction": _get_user_defined_function,
         "GetUserDefinedFunctions": _get_user_defined_functions,
-        # Catalogs (federated: s3tablescatalog)
         # Tags
         "TagResource": _tag_resource,
         "UntagResource": _untag_resource,
@@ -3776,9 +3757,25 @@ def _simple_glob_match(pattern, name):
 
 
 def reset():
-    for store in _ALL_STATE.values():
-        store.clear()
-    _ensure_default_database()
+    _databases.clear()
+    _tables.clear()
+    _partitions.clear()
+    _partition_indexes.clear()
+    _connections.clear()
+    _crawlers.clear()
+    _jobs.clear()
+    _job_runs.clear()
+    _tags.clear()
+    _security_configs.clear()
+    _classifiers.clear()
+    _triggers.clear()
+    _workflows.clear()
+    _workflow_runs.clear()
+    _user_defined_functions.clear()
+    _table_column_statistics.clear()
+    _partition_column_statistics.clear()
+    _table_optimizers.clear()
+    _catalogs.clear()
 
 
 async def handle_request(method, path, headers, body, query_params):
@@ -3794,7 +3791,6 @@ async def handle_request(method, path, headers, body, query_params):
     dispatch is still running. A bounded pool would queue that nested request
     behind the call waiting on it.
     """
-    _ensure_default_database()
     return await run_reentrant(
         _handle_request_sync, method, path, headers, body, query_params, thread_name="ministack-glue-dispatch"
     )

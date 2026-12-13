@@ -1918,6 +1918,8 @@ def _ecs_docker_flags():
 
     kwargs = _parse_docker_flags(flags)
     return kwargs.pop("environment", {}), kwargs
+
+
 def _task_container_labels(td, task_arn, cluster_arn, container_name):
     return {
         **container_reaper.own_labels("ecs"),
@@ -1963,7 +1965,6 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         command=cdef.get("command"),
         privileged=bool(cdef.get("privileged") or cdef.get("Privileged")),
     )
-    # ECS runs a container's own entryPoint and user, not the image's, when the definition names them.
     if cdef.get("entryPoint"):
         kwargs["entrypoint"] = cdef["entryPoint"]
     if cdef.get("user"):

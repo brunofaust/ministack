@@ -530,7 +530,6 @@ SERVICE_REGISTRY = {
     "s3": {"module": "s3"},
     "s3files": {"module": "s3files"},
     "scheduler": {"module": "scheduler"},
-    "lakeformation": {"module": "lakeformation"},
     "secretsmanager": {"module": "secretsmanager"},
     "servicediscovery": {"module": "servicediscovery"},
     "ses": {"module": "ses", "sub_modules": ("ses_v2",)},
