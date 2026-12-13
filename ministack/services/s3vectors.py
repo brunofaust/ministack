@@ -108,14 +108,10 @@ def get_state():
     }
 
 
-def restore_state(data):
+def load_persisted_state(data):
     _vector_buckets.update(data.get("vector_buckets", {}))
     _bucket_policies.update(data.get("bucket_policies", {}))
     _indexes.update(data.get("indexes", {}))
-
-
-def load_persisted_state(data):
-    restore_state(data)
 
 
 def reset():
@@ -131,7 +127,7 @@ def reset():
 
 _saved = load_state("s3vectors") if PERSIST_STATE else None
 if _saved:
-    restore_state(_saved)
+    load_persisted_state(_saved)
 else:
     # Collections without the index definitions that describe them are stale.
     shutil.rmtree(ZVEC_DIR, ignore_errors=True)
