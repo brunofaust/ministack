@@ -89,8 +89,10 @@ _vector_buckets = AccountRegionScopedDict()   # bucket_name -> bucket dict
 _bucket_policies = AccountRegionScopedDict()  # bucket_arn -> policy JSON string
 _indexes = AccountRegionScopedDict()          # "bucket_arn\x00index_name" -> index dict
 # Vectors, metadata and the full-text index of every index live in one Zvec
-# collection under ZVEC_DIR; this module keeps only the open handles.
+# collection under ZVEC_DIR; this module keeps only the open handles, least recently used first.
+# An open full-text index holds about 55 MB, so the oldest is closed past the limit and reopened on use.
 ZVEC_DIR = os.path.join(STATE_DIR, "s3vectors-zvec")
+_MAX_OPEN_COLLECTIONS = 8
 _collections = {}                             # index_arn -> open zvec.Collection
 _collections_lock = threading.RLock()
 
@@ -550,7 +552,7 @@ def _collection(index):
 
     index_arn = index["indexArn"]
     with _collections_lock:
-        collection = _collections.get(index_arn)
+        collection = _collections.pop(index_arn, None)
         if collection is None:
             path = _collection_dir(index_arn)
             if os.path.isdir(path):
@@ -558,7 +560,9 @@ def _collection(index):
             else:
                 os.makedirs(ZVEC_DIR, exist_ok=True)
                 collection = zvec.create_and_open(path, _collection_schema(index))
-            _collections[index_arn] = collection
+        _collections[index_arn] = collection
+        while len(_collections) > _MAX_OPEN_COLLECTIONS:
+            _collections.pop(next(iter(_collections))).close()
         return collection
 
 

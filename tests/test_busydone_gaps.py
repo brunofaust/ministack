@@ -333,6 +333,28 @@ def test_s3vectors_zvec_backed_data_plane_round_trip_and_persists_per_index():
     assert not os.listdir(vectors.ZVEC_DIR)
 
 
+def test_s3vectors_closes_the_least_recently_used_index_and_reopens_it_with_its_data():
+    """Open full-text indexes are bounded (about 55 MB each); a closed one answers from disk and can be deleted."""
+    vectors = importlib.import_module("ministack.services.s3vectors")
+    first = _enhanced_index(vectors, config=_HYBRID_CONFIG)
+    _put(vectors, first, [("k", [1.0, 0.0], {"body": "quick fox"})])
+    arns = [first]
+    for number in range(vectors._MAX_OPEN_COLLECTIONS + 1):
+        created = vectors._create_index({
+            "vectorBucketArn": first.split("/index/")[0], "indexName": f"more-{number}", "dataType": "float32",
+            "dimension": 2, "distanceMetric": "cosine", "metadataConfiguration": _HYBRID_CONFIG})
+        arns.append(_payload(created)["indexArn"])
+        _put(vectors, arns[-1], [("k", [0.0, 1.0], {"body": f"dog {number}"})])
+    assert list(vectors._collections) == arns[2:]
+
+    found = _payload(vectors._query_vectors({
+        "indexArn": first, "topK": 5, "queryTexts": [{"text": "fox", "metadataKey": "body"}]}))["vectors"]
+    assert [v["key"] for v in found] == ["k"]
+    assert list(vectors._collections) == [*arns[3:], first]
+    assert vectors._delete_index({"indexArn": arns[1]})[0] == 200  # closed, only on disk
+    vectors.reset()
+
+
 def test_s3vectors_filter_is_applied_before_topk_and_rejects_non_filterable_keys():
     """A filter selects among all vectors before topK, and a non-filterable key in it is a ValidationException."""
     vectors = importlib.import_module("ministack.services.s3vectors")
