@@ -943,6 +943,46 @@ def test_ecr_held_image_archive_loads_as_its_repository_uri():
                 store.pop("held", None)
 
 
+def test_ecr_held_image_archive_passes_zstd_layers_through():
+    """A zstd layer (BuildKit compression=zstd, which the containerd image store keeps and `docker push`
+    sends as it is) is copied into the archive unchanged, for `docker load` to decompress, instead of
+    leaving the image unloadable."""
+    import hashlib
+    import json as _json
+    import tarfile
+
+    from ministack.core.responses import request_scope
+    from ministack.services import ecr
+
+    def digest(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    zstd_layer = b"\x28\xb5\x2f\xfd" + b"zstd-frame-bytes"
+    config = b'{"rootfs": {"type": "layers"}}'
+    image_raw = _json.dumps({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"digest": digest(config)},
+        "layers": [{"digest": digest(zstd_layer), "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"}],
+    }).encode()
+    with request_scope("111122223333", "us-east-2"):
+        ecr._repositories["zheld"] = {"repositoryName": "zheld"}
+        ecr._layer_blobs["zheld"] = {digest(config): config, digest(zstd_layer): zstd_layer}
+        ecr._manifest_blobs["zheld"] = {digest(image_raw): image_raw}
+        ecr._images["zheld"] = [{"imageDigest": digest(image_raw), "imageTags": ["v1"],
+                                 "imageManifestMediaType": "application/vnd.oci.image.manifest.v1+json"}]
+    try:
+        uri = "111122223333.dkr.ecr.us-east-2.amazonaws.com/zheld:v1"
+        archive, config_digest = ecr.held_image_archive(uri, "arm64")
+        assert config_digest == digest(config)
+        with archive, tarfile.open(fileobj=archive) as tar:
+            manifest = _json.loads(tar.extractfile("manifest.json").read())[0]
+            assert tar.extractfile(manifest["Layers"][0]).read() == zstd_layer
+    finally:
+        with request_scope("111122223333", "us-east-2"):
+            for store in (ecr._repositories, ecr._layer_blobs, ecr._manifest_blobs, ecr._images):
+                store.pop("zheld", None)
+
+
 def test_ecr_load_held_image_reuses_an_image_the_daemon_already_holds():
     """A held image whose config digest the daemon already has is neither assembled nor loaded again; only
     the tag is re-pointed when it moved. A miss still loads the assembled archive (BD-3765)."""

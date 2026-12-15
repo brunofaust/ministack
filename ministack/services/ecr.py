@@ -1440,8 +1440,8 @@ def held_image_archive(image, architecture):
     """A ``docker load`` archive of an image this MiniStack holds, for ``architecture`` (amd64, arm64, ...).
 
     Returns ``(archive, config digest)``, the archive an open temporary file at offset 0 that the caller closes
-    (which deletes it), or None when the image is not held here or cannot be assembled (missing blobs, or a layer
-    compression Docker's loaders may not take). Layers are inflated in chunks, so memory stays bounded."""
+    (which deletes it), or None when the image is not held here or cannot be assembled (missing blobs). gzip layers
+    are inflated in chunks, so memory stays bounded; zstd layers are passed through for `docker load`."""
     import gzip
     import tarfile
     import tempfile
@@ -1473,8 +1473,6 @@ def held_image_archive(image, architecture):
             return None
         layers = []
         for layer in manifest.get("layers", []):
-            if "zstd" in layer.get("mediaType", ""):
-                return None
             layers.append(blobs[layer["digest"]])
     except (KeyError, TypeError, ValueError):
         return None
@@ -1495,6 +1493,8 @@ def held_image_archive(image, architecture):
                 with _layer_file(stored) as raw, tempfile.TemporaryFile() as inflated:
                     gzipped = raw.read(2) == b"\x1f\x8b"
                     raw.seek(0)
+                    # A zstd layer (BuildKit's compression=zstd, kept by the containerd image store) is copied
+                    # as it is: `docker load` detects and decompresses zstd itself, on both image stores.
                     source = gzip.GzipFile(fileobj=raw) if gzipped else raw
                     hasher = hashlib.sha256()
                     while chunk := source.read(1 << 20):
