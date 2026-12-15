@@ -90,6 +90,27 @@ def test_ecr_describe_images(ecr):
     assert "imageDigest" in detail
     assert "v1.0.0" in detail.get("imageTags", [])
 
+def test_ecr_describe_images_missing_tag_is_image_not_found(ecr):
+    # Real AWS (us-east-2): any imageIds entry with no image fails the whole call.
+    repo = f"describe-missing-{_uuid_mod.uuid4().hex[:8]}"
+    missing_digest = "sha256:" + "0" * 64
+    ecr.create_repository(repositoryName=repo)
+    try:
+        ecr.put_image(repositoryName=repo, imageManifest='{"schemaVersion": 2, "config": {"digest": "sha256:abc123"}}', imageTag="v1")
+        ecr.put_image(repositoryName=repo, imageManifest='{"schemaVersion": 2, "config": {"digest": "sha256:def456"}}', imageTag="keep")
+        ecr.batch_delete_image(repositoryName=repo, imageIds=[{"imageTag": "v1"}])
+        for ids, expected_id in (([{"imageTag": "v1"}], "imageDigest:'null', imageTag:'v1'"),
+                             ([{"imageTag": "keep"}, {"imageTag": "v1"}], "imageDigest:'null', imageTag:'v1'"),
+                             ([{"imageDigest": missing_digest}], f"imageDigest:'{missing_digest}', imageTag:'null'")):
+            with pytest.raises(ClientError) as exc:
+                ecr.describe_images(repositoryName=repo, imageIds=ids)
+            assert exc.value.response["Error"]["Code"] == "ImageNotFoundException"
+            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert exc.value.response["Error"]["Message"].startswith(
+                f"The image with imageId {{{expected_id}}} does not exist within the repository with name '{repo}' in the registry with id '")
+    finally:
+        ecr.delete_repository(repositoryName=repo, force=True)
+
 def test_ecr_batch_get_image(ecr):
     resp = ecr.batch_get_image(
         repositoryName="test-app",
@@ -872,7 +893,6 @@ def test_ecr_held_image_archive_loads_as_its_repository_uri():
     (layers inflated, the platform picked from an index) instead of asking the real ECR."""
     import gzip
     import hashlib
-    import io
     import json as _json
     import tarfile
 
@@ -921,6 +941,46 @@ def test_ecr_held_image_archive_loads_as_its_repository_uri():
         with request_scope("111122223333", "us-east-2"):
             for store in (ecr._repositories, ecr._layer_blobs, ecr._manifest_blobs, ecr._images):
                 store.pop("held", None)
+
+
+def test_ecr_held_image_archive_passes_zstd_layers_through():
+    """A zstd layer (BuildKit compression=zstd, which the containerd image store keeps and `docker push`
+    sends as it is) is copied into the archive unchanged, for `docker load` to decompress, instead of
+    leaving the image unloadable."""
+    import hashlib
+    import json as _json
+    import tarfile
+
+    from ministack.core.responses import request_scope
+    from ministack.services import ecr
+
+    def digest(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    zstd_layer = b"\x28\xb5\x2f\xfd" + b"zstd-frame-bytes"
+    config = b'{"rootfs": {"type": "layers"}}'
+    image_raw = _json.dumps({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"digest": digest(config)},
+        "layers": [{"digest": digest(zstd_layer), "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd"}],
+    }).encode()
+    with request_scope("111122223333", "us-east-2"):
+        ecr._repositories["zheld"] = {"repositoryName": "zheld"}
+        ecr._layer_blobs["zheld"] = {digest(config): config, digest(zstd_layer): zstd_layer}
+        ecr._manifest_blobs["zheld"] = {digest(image_raw): image_raw}
+        ecr._images["zheld"] = [{"imageDigest": digest(image_raw), "imageTags": ["v1"],
+                                 "imageManifestMediaType": "application/vnd.oci.image.manifest.v1+json"}]
+    try:
+        uri = "111122223333.dkr.ecr.us-east-2.amazonaws.com/zheld:v1"
+        archive, config_digest = ecr.held_image_archive(uri, "arm64")
+        assert config_digest == digest(config)
+        with archive, tarfile.open(fileobj=archive) as tar:
+            manifest = _json.loads(tar.extractfile("manifest.json").read())[0]
+            assert tar.extractfile(manifest["Layers"][0]).read() == zstd_layer
+    finally:
+        with request_scope("111122223333", "us-east-2"):
+            for store in (ecr._repositories, ecr._layer_blobs, ecr._manifest_blobs, ecr._images):
+                store.pop("zheld", None)
 
 
 def test_ecr_load_held_image_reuses_an_image_the_daemon_already_holds():
@@ -1407,7 +1467,8 @@ def test_ptc_fill_takes_the_host_image_like_ec2(ptc_rules, rule, image, upstream
         assert (repo["imageTagMutability"], repo["imageScanningConfiguration"], repo["encryptionConfiguration"]) == (
             "MUTABLE", {"scanOnPush": False}, {"encryptionType": "AES256"})
         assert ecr_svc.held_image_digest(image) == digest
-        _archive, config_digest = ecr_svc.held_image_archive(image, "amd64")
+        archive, config_digest = ecr_svc.held_image_archive(image, "amd64")
+        archive.close()
         assert config_digest == "sha256:" + hashlib.sha256(daemon.config).hexdigest()
         assert ecr_svc.fill_pull_through(image, docker_client=daemon) is None
     finally:
@@ -1877,3 +1938,32 @@ def test_missing_repository_and_policy_errors_name_the_registry(ecr):
 def test_batch_get_image_refuses_malformed_requests(body, code, message):
     status, answer = _ptc_call("BatchGetImage", body)
     assert (status, answer["__type"], answer.get("message") or answer.get("Message")) == (400, code, message)
+
+
+def test_put_image_repeat_on_immutable_repository_is_image_already_exists(ecr):
+    """AWS (us-east-2, captured): the same manifest under the same tag again answers ImageAlreadyExistsException;
+    another manifest under that tag stays ImageTagAlreadyExistsException."""
+    name = "immutable-repeat-" + _uuid_mod.uuid4().hex[:8]
+    ecr.create_repository(repositoryName=name, imageTagMutability="IMMUTABLE")
+
+    def manifest(digest_char):
+        return json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+                           "config": {"mediaType": "application/vnd.docker.container.image.v1+json", "size": 2,
+                                      "digest": "sha256:" + digest_char * 64}, "layers": []})
+    try:
+        ecr.put_image(repositoryName=name, imageManifest=manifest("a"), imageTag="v1")
+        digest = ecr.put_image(repositoryName=name, imageManifest=manifest("a"), imageTag="v2")["image"]["imageId"]["imageDigest"]
+        with pytest.raises(ClientError) as exc:
+            ecr.put_image(repositoryName=name, imageManifest=manifest("a"), imageTag="v2")
+        assert exc.value.response["Error"]["Code"] == "ImageAlreadyExistsException"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert exc.value.response["Error"]["Message"] == (
+            f"Image with digest '{digest}' and tag 'v2' already exists in the repository with name '{name}' "
+            "in registry with id '000000000000'")
+        with pytest.raises(ClientError) as exc:
+            ecr.put_image(repositoryName=name, imageManifest=manifest("b"), imageTag="v2")
+        assert exc.value.response["Error"]["Code"] == "ImageTagAlreadyExistsException"
+        images = ecr.describe_images(repositoryName=name)["imageDetails"]
+        assert [sorted(i["imageTags"]) for i in images] == [["v1", "v2"]]
+    finally:
+        ecr.delete_repository(repositoryName=name, force=True)

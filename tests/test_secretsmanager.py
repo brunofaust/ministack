@@ -1034,6 +1034,40 @@ def test_secretsmanager_put_secret_value_stages(sm):
     previous = sm.get_secret_value(SecretId="qa-sm-stages", VersionStage="AWSPREVIOUS")
     assert previous["SecretString"] == "v2"
 
+def test_secretsmanager_first_version_with_custom_stage_is_current(sm):
+    """The first version gets AWSCURRENT even when PutSecretValue names a custom label only."""
+    sm.create_secret(Name="qa-sm-first-custom-stage")
+    try:
+        first = sm.put_secret_value(
+            SecretId="qa-sm-first-custom-stage", SecretString="placeholder", VersionStages=["MANAGED_PLACEHOLDER"],
+        )
+        assert first["VersionStages"] == ["AWSCURRENT", "MANAGED_PLACEHOLDER"]
+        current = sm.get_secret_value(SecretId="qa-sm-first-custom-stage")
+        assert current["VersionId"] == first["VersionId"]
+        assert current["SecretString"] == "placeholder"
+
+        second = sm.put_secret_value(
+            SecretId="qa-sm-first-custom-stage", SecretString="other", VersionStages=["OTHER_LABEL"],
+        )
+        assert second["VersionStages"] == ["OTHER_LABEL"]
+        assert sm.get_secret_value(SecretId="qa-sm-first-custom-stage")["SecretString"] == "placeholder"
+    finally:
+        sm.delete_secret(SecretId="qa-sm-first-custom-stage", ForceDeleteWithoutRecovery=True)
+
+def test_secretsmanager_put_secret_value_empty_version_stages(sm):
+    """VersionStages=[] is refused before the secret is looked up."""
+    message = ("1 validation error detected: Value '[]' at 'versionStages' failed to satisfy constraint: "
+               "Member must have length greater than or equal to 1")
+    sm.create_secret(Name="qa-sm-empty-stages")
+    try:
+        for secret_id in ("qa-sm-empty-stages", "qa-sm-empty-stages-missing"):
+            with pytest.raises(ClientError) as exc:
+                _unvalidated_sm().put_secret_value(SecretId=secret_id, SecretString="v", VersionStages=[])
+            assert (_code(exc), exc.value.response["Error"]["Message"]) == ("ValidationException", message)
+        assert sm.list_secret_version_ids(SecretId="qa-sm-empty-stages")["Versions"] == []
+    finally:
+        sm.delete_secret(SecretId="qa-sm-empty-stages", ForceDeleteWithoutRecovery=True)
+
 def test_secretsmanager_list_secret_version_ids(sm):
     """ListSecretVersionIds returns all versions."""
     sm.create_secret(Name="qa-sm-versions", SecretString="initial")
@@ -1794,7 +1828,7 @@ def test_secretsmanager_rotation_schedule_and_cancel(sm, lam):
                 start = hour + dt.timedelta(hours=1)
                 while (start.weekday(), start.hour) != (0, 8):
                     start += dt.timedelta(hours=1)
-                days, end = max(1, (start.date() - now.date()).days), _window_end(start)
+                days, end = (start.date() - now.date()).days, _window_end(start)
             assert d["RotationEnabled"] is True and d["RotationRules"] == {"AutomaticallyAfterDays": days, **rules}
             assert d["NextRotationDate"] == end, rules
             assert "LastRotatedDate" not in d
@@ -1854,3 +1888,58 @@ def test_secretsmanager_rotation_schedule_and_cancel(sm, lam):
     finally:
         sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)
         lam.delete_function(FunctionName=fn)
+
+
+def test_create_secret_repeated_with_the_same_client_request_token(sm):
+    """A repeat with the same token and value returns the first secret; the token is the VersionId (AWS capture, #2841)."""
+    name, empty = f"crt-{_uuid_mod.uuid4().hex[:8]}", f"crt-empty-{_uuid_mod.uuid4().hex[:8]}"
+    t1, t2, t3 = (str(_uuid_mod.uuid4()) for _ in range(3))
+    try:
+        first = sm.create_secret(Name=name, SecretString="one", ClientRequestToken=t1)
+        assert first["VersionId"] == t1
+        again = sm.create_secret(Name=name, SecretString="one", ClientRequestToken=t1, Description="other")
+        assert (again["ARN"], again["VersionId"]) == (first["ARN"], t1)
+        with pytest.raises(ClientError) as exc:
+            sm.create_secret(Name=name, SecretString="two", ClientRequestToken=t1)
+        assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+            "ResourceExistsException", f"You can't use ClientRequestToken {t1} because that value is already in use "
+                                       f"for a version of secret {first['ARN']}.")
+        with pytest.raises(ClientError) as exc:
+            sm.create_secret(Name=name, SecretString="one", ClientRequestToken=t2)
+        assert exc.value.response["Error"]["Message"] == f"The operation failed because the secret {name} already exists."
+        assert [v["VersionId"] for v in sm.list_secret_version_ids(SecretId=name)["Versions"]] == [t1]
+        made = sm.create_secret(Name=empty, ClientRequestToken=t3)
+        assert "VersionId" not in made
+        again = sm.create_secret(Name=empty, ClientRequestToken=t3)
+        assert (again["ARN"], "VersionId" in again) == (made["ARN"], False)
+        assert sm.list_secret_version_ids(SecretId=empty)["Versions"] == []
+        with pytest.raises(ClientError) as exc:
+            sm.get_secret_value(SecretId=empty)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        with pytest.raises(ClientError) as exc:
+            sm.create_secret(Name=empty, ClientRequestToken=t2)
+        assert exc.value.response["Error"]["Code"] == "ResourceExistsException"
+        assert sm.create_secret(Name=empty, SecretString="v", ClientRequestToken=t3)["VersionId"] == t3
+        assert sm.get_secret_value(SecretId=empty)["SecretString"] == "v"
+    finally:
+        for secret in (name, empty):
+            try:
+                sm.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
+            except ClientError:
+                pass
+
+
+def test_put_secret_value_repeated_with_the_same_client_request_token(sm):
+    """A repeat with the same token and value changes nothing; another value for that version is refused (botocore)."""
+    name, token = f"crt-put-{_uuid_mod.uuid4().hex[:8]}", str(_uuid_mod.uuid4())
+    sm.create_secret(Name=name, SecretString="one")
+    try:
+        assert sm.put_secret_value(SecretId=name, SecretString="two", ClientRequestToken=token)["VersionId"] == token
+        assert sm.put_secret_value(SecretId=name, SecretString="two", ClientRequestToken=token)["VersionId"] == token
+        with pytest.raises(ClientError) as exc:
+            sm.put_secret_value(SecretId=name, SecretString="three", ClientRequestToken=token)
+        assert exc.value.response["Error"]["Code"] == "ResourceExistsException"
+        assert sm.get_secret_value(SecretId=name)["SecretString"] == "two"
+        assert len(sm.list_secret_version_ids(SecretId=name)["Versions"]) == 2
+    finally:
+        sm.delete_secret(SecretId=name, ForceDeleteWithoutRecovery=True)

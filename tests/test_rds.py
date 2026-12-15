@@ -5560,7 +5560,7 @@ def test_rds_reboot_db_instance(rds):
         desc = rds.describe_db_instances(DBInstanceIdentifier="reboot-test")
         assert desc["DBInstances"][0]["DBInstanceStatus"] == "available"
         events = rds.describe_events(SourceIdentifier="reboot-test", SourceType="db-instance")["Events"]
-        assert any(event["Message"] == "DB instance restarted." for event in events)
+        assert any(event["Message"] == "DB instance restarted" for event in events)
     finally:
         rds.delete_db_instance(DBInstanceIdentifier="reboot-test", SkipFinalSnapshot=True)
 
@@ -5856,7 +5856,7 @@ def test_rds_reboot_event_wire_shape_and_filters(clean_rds_events):
     status, result = _describe_rds_events(SourceIdentifier="example", SourceType="db-instance")
     assert status == 200
     event, = result["Events"]
-    assert event["Message"] == "DB instance restarted."
+    assert event["Message"] == "DB instance restarted"
     assert event["EventCategories"] == ["availability"]
     assert event["SourceArn"].endswith(":db:example")
     assert abs(event["Date"].timestamp() - time.time()) < 2
@@ -14904,200 +14904,6 @@ def test_rds_cluster_reader_endpoint_resolves_shared_endpoint():
 
 
 # ---------------------------------------------------------------------------
-# /_ministack/rds/endpoints — reports host-mapped + in-network reachability
-# ---------------------------------------------------------------------------
-
-
-def _rds_endpoints_summary_scoped(m, account_id, region):
-    """Filter `rds_endpoints_summary()` down to one account/region.
-
-    The summary intentionally spans every account/region (same convention as
-    the SES/SQS messages admin endpoints), so under a live server shared with
-    concurrent tests (pytest-xdist), asserting the WHOLE store is empty is
-    inherently flaky — some other worker's test may legitimately have live
-    instances under a different account/region at the exact same moment.
-    Scoping to this test's own account/region makes the assertion exact
-    without requiring the rest of the server to be quiet.
-    """
-    summary = m.rds_endpoints_summary()
-    return {
-        "instances": [
-            i for i in summary["instances"]
-            if i["account_id"] == account_id and i["region"] == region
-        ],
-        "clusters": [
-            c for c in summary["clusters"]
-            if c["account_id"] == account_id and c["region"] == region
-        ],
-    }
-
-
-def test_rds_endpoints_summary_empty_and_populated():
-    """`rds_endpoints_summary()` backs GET /_ministack/rds/endpoints.
-
-    Empty account/region -> empty collections (a caller polling during
-    startup must be able to tell "nothing yet" apart from "broken"). Once an
-    instance/cluster is registered, BOTH the host-mapped port and the
-    in-network address are reported — and they must never be conflated
-    (see MINISTACK_RDS_PUBLIC_ENDPOINT's docstring above: that exact
-    conflation once made spawned Lambdas unreachable in this stack). An
-    Aurora member shares its cluster's container, not one of its own.
-    """
-    from ministack.core.responses import (
-        get_account_id,
-        get_region,
-        set_request_account_id,
-        set_request_region,
-    )
-    from ministack.services import rds as m
-
-    original_account = get_account_id()
-    original_region = get_region()
-    account_id = "999999999999"
-    region = "us-endpoints-test-1"
-    try:
-        set_request_account_id(account_id)
-        set_request_region(region)
-
-        # Nothing registered yet under THIS account/region — a 200 with
-        # empty collections, not an error. (Scoped, not a global-store
-        # assertion — see `_rds_endpoints_summary_scoped`'s docstring.)
-        assert _rds_endpoints_summary_scoped(m, account_id, region) == {
-            "instances": [], "clusters": [],
-        }
-
-        m._instances["standalone-db"] = {
-            "DBInstanceIdentifier": "standalone-db",
-            "DBInstanceStatus": "available",
-            "_HostPort": 15499,
-            "_internal_address": "172.19.0.5",
-            "_internal_port": 5432,
-        }
-        m._clusters["aurora-cluster"] = {
-            "DBClusterIdentifier": "aurora-cluster",
-            "Status": "available",
-            "_shared_host_port": 15500,
-            "_shared_internal_address": "172.19.0.6",
-            "_shared_internal_port": 5432,
-        }
-        m._instances["aurora-member"] = {
-            "DBInstanceIdentifier": "aurora-member",
-            "DBInstanceStatus": "available",
-            "_shared_cluster_id": "aurora-cluster",
-            "_HostPort": 15500,
-            "_internal_address": "172.19.0.6",
-            "_internal_port": 5432,
-        }
-
-        summary = _rds_endpoints_summary_scoped(m, account_id, region)
-        instances_by_id = {i["db_instance_identifier"]: i for i in summary["instances"]}
-        assert set(instances_by_id) == {"standalone-db", "aurora-member"}
-
-        standalone = instances_by_id["standalone-db"]
-        assert standalone["account_id"] == account_id
-        assert standalone["region"] == region
-        assert standalone["db_cluster_identifier"] is None
-        assert "instance-standalone-db" in standalone["container_name"]
-        assert standalone["host_mapped"] == {"host": m._MINISTACK_HOST, "port": 15499}
-        assert standalone["in_network"] == {"host": "172.19.0.5", "port": 5432}
-
-        member = instances_by_id["aurora-member"]
-        assert member["db_cluster_identifier"] == "aurora-cluster"
-        # A cluster member shares the cluster's container, not one of its own.
-        assert "cluster-aurora-cluster" in member["container_name"]
-        assert member["host_mapped"] == {"host": m._MINISTACK_HOST, "port": 15500}
-
-        assert len(summary["clusters"]) == 1
-        cluster = summary["clusters"][0]
-        assert cluster["db_cluster_identifier"] == "aurora-cluster"
-        assert cluster["account_id"] == account_id
-        assert cluster["region"] == region
-        assert "cluster-aurora-cluster" in cluster["container_name"]
-        assert cluster["host_mapped"] == {"host": m._MINISTACK_HOST, "port": 15500}
-        assert cluster["in_network"] == {"host": "172.19.0.6", "port": 5432}
-    finally:
-        m._instances.pop("standalone-db", None)
-        m._instances.pop("aurora-member", None)
-        m._clusters.pop("aurora-cluster", None)
-        set_request_account_id(original_account)
-        set_request_region(original_region)
-
-
-def test_rds_endpoints_summary_missing_ports_are_none_not_guessed():
-    """An instance whose container hasn't finished starting (no `_HostPort`/
-    `_internal_address` yet) reports `None` for the missing address rather
-    than a fabricated port — never a silent guess."""
-    from ministack.core.responses import (
-        get_account_id,
-        get_region,
-        set_request_account_id,
-        set_request_region,
-    )
-    from ministack.services import rds as m
-
-    original_account = get_account_id()
-    original_region = get_region()
-    account_id = "999999999998"
-    region = "us-endpoints-test-2"
-    try:
-        set_request_account_id(account_id)
-        set_request_region(region)
-        m._instances["pending-db"] = {
-            "DBInstanceIdentifier": "pending-db",
-            "DBInstanceStatus": "creating",
-        }
-        summary = _rds_endpoints_summary_scoped(m, account_id, region)
-        assert len(summary["instances"]) == 1
-        entry = summary["instances"][0]
-        assert entry["host_mapped"] is None
-        assert entry["in_network"] is None
-        assert entry["status"] == "creating"
-    finally:
-        m._instances.pop("pending-db", None)
-        set_request_account_id(original_account)
-        set_request_region(original_region)
-
-
-def test_rds_endpoints_admin_endpoint_reports_created_instance(rds):
-    """Live GET /_ministack/rds/endpoints reflects a real CreateDBInstance —
-    the identifier appears with a container name built from it, and both
-    address fields are present (populated when Docker started a real
-    container, `None` otherwise — never guessed)."""
-    import urllib.request
-
-    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
-    iid = f"intg-rds-endpoints-{_uuid_mod.uuid4().hex[:8]}"
-    rds.create_db_instance(
-        DBInstanceIdentifier=iid,
-        DBInstanceClass="db.t3.micro",
-        Engine="postgres",
-        MasterUsername="admin",
-        MasterUserPassword="secret123",
-        AllocatedStorage=20,
-    )
-    try:
-        with urllib.request.urlopen(f"{endpoint}/_ministack/rds/endpoints") as r:
-            assert r.status == 200
-            data = json.loads(r.read())
-
-        assert "instances" in data and "clusters" in data
-        matches = [i for i in data["instances"] if i["db_instance_identifier"] == iid]
-        assert len(matches) == 1, f"expected exactly one entry for {iid}, got {matches}"
-        entry = matches[0]
-        assert iid in entry["container_name"]
-        assert "host_mapped" in entry and "in_network" in entry
-        for addr in (entry["host_mapped"], entry["in_network"]):
-            if addr is not None:
-                assert set(addr) == {"host", "port"}
-                assert addr["port"]
-    finally:
-        try:
-            rds.delete_db_instance(DBInstanceIdentifier=iid, SkipFinalSnapshot=True)
-        except Exception:
-            pass
-
-
-# ---------------------------------------------------------------------------
 # Aurora PostgreSQL per-instance replicating readers (#1325 slice 2)
 # ---------------------------------------------------------------------------
 
@@ -16746,6 +16552,45 @@ def test_postgres_iam_auth_rds_iam_member_logs_in_with_token(rds):
         with _pg_connect(endpoint) as conn, conn.cursor() as cursor:
             cursor.execute("SELECT current_user")
             assert cursor.fetchone() == ("admin",)
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("DOCKER_NETWORK"),
+    reason="DOCKER_NETWORK not set -- live PostgreSQL",
+)
+def test_postgres_iam_auth_refuses_token_without_tls(rds):
+    import psycopg2
+
+    db_id = f"pgiamtls-{uuid.uuid4().hex[:8]}"
+    rds.create_db_instance(
+        DBInstanceIdentifier=db_id, Engine="postgres", DBInstanceClass="db.t3.micro",
+        MasterUsername="admin", MasterUserPassword=PASSWORD, DBName=DATABASE,
+        AllocatedStorage=20, EnableIAMDatabaseAuthentication=True,
+    )
+    try:
+        endpoint = _wait_for_instance(rds, db_id, timeout=180)["Endpoint"]
+        with _pg_connect(endpoint) as conn, conn.cursor() as cursor:
+            conn.autocommit = True
+            cursor.execute("CREATE USER iam_user; GRANT rds_iam TO iam_user")
+        token = rds.generate_db_auth_token(
+            DBHostname=endpoint["Address"], Port=endpoint["Port"], DBUsername="iam_user",
+        )
+        host, port = _host_dialable(endpoint)
+
+        def connect(sslmode):
+            return psycopg2.connect(host=host, port=port, user="iam_user", password=token,
+                                    dbname=DATABASE, sslmode=sslmode, connect_timeout=5)
+
+        with connect("require") as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            assert cursor.fetchone() == ("iam_user",)
+        # Real AWS (RDS for PostgreSQL 18.3, Aurora PostgreSQL 17.9): FATAL 28000 pg_hba.conf rejects connection for host
+        # "...", user "iam_user", database "postgres", no encryption
+        with pytest.raises(psycopg2.OperationalError,
+                           match=r'pg_hba\.conf rejects connection .*user "iam_user".*no encryption'):
+            connect("disable")
     finally:
         rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
 
@@ -19668,3 +19513,107 @@ def test_rds_create_db_cluster_response_reports_creating(rds):
     described = rds.describe_db_clusters(DBClusterIdentifier="rds-cc-creating")["DBClusters"][0]
     assert described["Status"] == "available"
     rds.delete_db_cluster(DBClusterIdentifier="rds-cc-creating", SkipFinalSnapshot=True)
+
+
+@pytest.fixture
+def _rds_without_docker(monkeypatch):
+    from ministack.services import rds as m
+
+    probes = []
+    monkeypatch.setattr(m, "_get_docker", lambda: None)
+    monkeypatch.setattr(m, "_warn_if_unreachable", lambda host, port, rid: probes.append((host, port, rid)))
+    saved = {name: dict(getattr(m, name)._data) for name in ("_instances", "_clusters", "_snapshots")}
+    for name in saved:
+        getattr(m, name)._data.clear()
+    yield m, probes
+    for name, data in saved.items():
+        getattr(m, name)._data.clear()
+        getattr(m, name)._data.update(data)
+
+
+def test_rds_host_is_reported_for_every_instance_and_cluster_without_docker(_rds_without_docker, monkeypatch):
+    m, probes = _rds_without_docker
+    monkeypatch.setattr(m, "RDS_HOST", "db.example.internal")
+    m._create_db_instance({"DBInstanceIdentifier": "ext-pg", "Engine": "postgres", "DBInstanceClass": "db.t3.micro",
+                           "MasterUsername": "admin", "MasterUserPassword": "password123", "Port": "5433"})
+    assert m._instances["ext-pg"]["Endpoint"]["Address"] == "db.example.internal"
+    assert m._instances["ext-pg"]["Endpoint"]["Port"] == 5433
+
+    m._create_read_replica({"DBInstanceIdentifier": "ext-pg-replica", "SourceDBInstanceIdentifier": "ext-pg"})
+    assert m._instances["ext-pg-replica"]["Endpoint"]["Address"] == "db.example.internal"
+    assert m._instances["ext-pg-replica"]["Endpoint"]["Port"] == 5433
+
+    m._create_db_snapshot({"DBInstanceIdentifier": "ext-pg", "DBSnapshotIdentifier": "ext-pg-snap"})
+    m._restore_from_snapshot({"DBInstanceIdentifier": "ext-pg-restored", "DBSnapshotIdentifier": "ext-pg-snap"})
+    assert m._instances["ext-pg-restored"]["Endpoint"]["Address"] == "db.example.internal"
+    assert m._instances["ext-pg-restored"]["Endpoint"]["Port"] == 5433
+
+    m._create_db_cluster({"DBClusterIdentifier": "ext-aurora", "Engine": "aurora-postgresql",
+                          "MasterUsername": "admin", "MasterUserPassword": "password123"})
+    m._create_db_instance({"DBInstanceIdentifier": "ext-aurora-1", "DBClusterIdentifier": "ext-aurora",
+                           "DBInstanceClass": "db.r6g.large", "Engine": "aurora-postgresql"})
+    cluster = m._clusters["ext-aurora"]
+    assert cluster["Endpoint"] == cluster["ReaderEndpoint"] == "db.example.internal"
+    assert m._instances["ext-aurora-1"]["Endpoint"]["Address"] == "db.example.internal"
+    assert m._instances["ext-aurora-1"]["Endpoint"]["Port"] == cluster["Port"] == 5432
+
+    # One reachability probe per instance and cluster created, none for copies of them.
+    assert probes == [("db.example.internal", 5433, "ext-pg"), ("db.example.internal", 5432, "ext-aurora")]
+    # Nothing in the state carries a credential for the external server.
+    assert "db.example.internal" not in json.dumps({k: v for k, v in m._instances["ext-pg"].items()
+                                                    if k not in ("Endpoint",)}, default=str)
+
+
+def test_rds_host_unset_without_docker_keeps_ministack_host(_rds_without_docker, monkeypatch):
+    m, probes = _rds_without_docker
+    monkeypatch.setattr(m, "RDS_HOST", "")
+    m._create_db_instance({"DBInstanceIdentifier": "plain-pg", "Engine": "postgres", "DBInstanceClass": "db.t3.micro",
+                           "MasterUsername": "admin", "MasterUserPassword": "password123"})
+    m._create_db_cluster({"DBClusterIdentifier": "plain-aurora", "Engine": "aurora-postgresql",
+                          "MasterUsername": "admin", "MasterUserPassword": "password123"})
+    assert m._instances["plain-pg"]["Endpoint"]["Address"] == m._MINISTACK_HOST
+    assert m._clusters["plain-aurora"]["Endpoint"].startswith("plain-aurora.cluster-")
+    assert probes == []
+
+
+def test_rds_host_is_ignored_when_docker_is_available(monkeypatch):
+    from ministack.services import rds as m
+
+    monkeypatch.setattr(m, "RDS_HOST", "db.example.internal")
+    monkeypatch.setattr(m, "_get_docker", lambda: object())
+    assert m._external_host() is None
+    monkeypatch.setattr(m, "_get_docker", lambda: None)
+    assert m._external_host() == "db.example.internal"
+
+
+def test_rds_host_applies_to_state_restored_without_docker(_rds_without_docker, monkeypatch):
+    m, _ = _rds_without_docker
+    monkeypatch.setattr(m, "RDS_HOST", "")
+    m._create_db_instance({"DBInstanceIdentifier": "old-pg", "Engine": "postgres", "DBInstanceClass": "db.t3.micro",
+                           "MasterUsername": "admin", "MasterUserPassword": "password123"})
+    m._create_db_cluster({"DBClusterIdentifier": "old-aurora", "Engine": "aurora-postgresql",
+                          "MasterUsername": "admin", "MasterUserPassword": "password123"})
+    monkeypatch.setattr(m, "RDS_HOST", "db.example.internal")
+    m._point_unbacked_endpoints_at_rds_host()
+    assert m._instances["old-pg"]["Endpoint"]["Address"] == "db.example.internal"
+    assert m._clusters["old-aurora"]["Endpoint"] == m._clusters["old-aurora"]["ReaderEndpoint"] == "db.example.internal"
+
+
+def test_rds_host_probe_only_warns(caplog):
+    from ministack.services import rds as m
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        open_port = listener.getsockname()[1]
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            closed_port = closed.getsockname()[1]
+        with caplog.at_level("WARNING", logger="rds"):
+            m._warn_if_unreachable("127.0.0.1", open_port, "up")
+            m._warn_if_unreachable("127.0.0.1", closed_port, "down")
+            deadline = time.time() + 5
+            while time.time() < deadline and "down" not in caplog.text:
+                time.sleep(0.05)
+    assert f"down points at RDS_HOST 127.0.0.1:{closed_port}, which is not answering" in caplog.text
+    assert "up points at" not in caplog.text

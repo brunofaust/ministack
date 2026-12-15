@@ -133,7 +133,6 @@ def _is_spark_job(job):
 
 
 _databases = AccountRegionScopedDict()
-_catalogs = AccountRegionScopedDict()     # catalog name -> catalog dict (federated S3 Tables catalogs)
 _tables = AccountRegionScopedDict()  # "db_name/table_name" -> table dict
 _partitions = AccountRegionScopedDict()  # "db_name/table_name" -> [partition, ...]
 _partition_indexes = AccountRegionScopedDict()  # "db_name/table_name" -> [index, ...]
@@ -151,10 +150,10 @@ _user_defined_functions = AccountRegionScopedDict()  # "db_name/function_name" -
 _table_column_statistics = AccountRegionScopedDict()  # "db/table" -> {column_name: stats}
 _partition_column_statistics = AccountRegionScopedDict()  # "db/table" -> [{"Values": [...], "Stats": {col: stats}}]
 _table_optimizers = AccountRegionScopedDict()  # "db/table" -> {optimizer type: TableOptimizer}
+_catalogs = AccountRegionScopedDict()  # catalog name -> Catalog
 
 _ALL_STATE = {
     "databases": _databases,
-    "catalogs": _catalogs,
     "tables": _tables,
     "partitions": _partitions,
     "partition_indexes": _partition_indexes,
@@ -172,25 +171,8 @@ _ALL_STATE = {
     "table_column_statistics": _table_column_statistics,
     "table_optimizers": _table_optimizers,
     "partition_column_statistics": _partition_column_statistics,
+    "catalogs": _catalogs,
 }
-
-# AWS auto-provisions this database in every account and region.
-_DEFAULT_DATABASE_NAME = "default"
-
-
-def _ensure_default_database():
-    if _DEFAULT_DATABASE_NAME not in _databases:
-        _databases[_DEFAULT_DATABASE_NAME] = {
-            "Name": _DEFAULT_DATABASE_NAME,
-            "Description": "",
-            "LocationUri": None,
-            "Parameters": {},
-            "CreateTime": int(time.time()),
-            "CatalogId": get_account_id(),
-        }
-
-
-_ensure_default_database()
 
 
 def get_state():
@@ -331,6 +313,12 @@ def _handle_request_sync(method, path, headers, body, query_params):
         "GetDatabase": _get_database,
         "GetDatabases": _get_databases,
         "UpdateDatabase": _update_database,
+        # Catalogs
+        "CreateCatalog": _create_catalog,
+        "GetCatalog": _get_catalog,
+        "GetCatalogs": _get_catalogs,
+        "UpdateCatalog": _update_catalog,
+        "DeleteCatalog": _delete_catalog,
         # Tables
         "CreateTable": _create_table,
         "DeleteTable": _delete_table,
@@ -357,6 +345,7 @@ def _handle_request_sync(method, path, headers, body, query_params):
         # Partition Indexes
         "CreatePartitionIndex": _create_partition_index,
         "GetPartitionIndexes": _get_partition_indexes,
+        "DeletePartitionIndex": _delete_partition_index,
         # Column Statistics
         "UpdateColumnStatisticsForTable": _update_column_statistics_for_table,
         "GetColumnStatisticsForTable": _get_column_statistics_for_table,
@@ -420,12 +409,6 @@ def _handle_request_sync(method, path, headers, body, query_params):
         "DeleteUserDefinedFunction": _delete_user_defined_function,
         "GetUserDefinedFunction": _get_user_defined_function,
         "GetUserDefinedFunctions": _get_user_defined_functions,
-        # Catalogs (federated: s3tablescatalog)
-        "CreateCatalog": _create_catalog,
-        "GetCatalog": _get_catalog,
-        "GetCatalogs": _get_catalogs,
-        "UpdateCatalog": _update_catalog,
-        "DeleteCatalog": _delete_catalog,
         # Tags
         "TagResource": _tag_resource,
         "UntagResource": _untag_resource,
@@ -937,94 +920,6 @@ def _handle_iceberg_rest(method, path, query_params, body=None):
 # ---- Databases ----
 
 
-# ---- Catalogs ----
-# A Glue Data Catalog "catalog" resource (GA 2024-12): the S3 Tables
-# integration registers a federated catalog named `s3tablescatalog` whose
-# FederatedCatalog.Identifier is the S3 Tables bucket ARN pattern. Terraform's
-# aws_glue_catalog resource creates it, reads it back (GetCatalog), tags it
-# through the shared Tag* operations, and deletes it.
-
-def _catalog_arn(name):
-    return _arn("catalog", name)
-
-
-def _catalog_response(catalog):
-    return {k: v for k, v in catalog.items() if not k.startswith("_")}
-
-
-def _create_catalog(data):
-    name = data.get("Name")
-    catalog_input = data.get("CatalogInput") or {}
-    if not name:
-        return error_response_json("InvalidInputException", "Name is required", 400)
-    if not isinstance(catalog_input, dict) or not catalog_input:
-        return error_response_json("InvalidInputException", "CatalogInput is required", 400)
-    if name in _catalogs:
-        return error_response_json("AlreadyExistsException", f"Catalog {name} already exists", 400)
-    now = int(time.time())
-    catalog = {
-        "CatalogId": get_account_id(),
-        "Name": name,
-        "ResourceArn": _catalog_arn(name),
-        "CreateTime": now,
-        "UpdateTime": now,
-    }
-    # Echo only what the caller set: the Terraform provider compares the read
-    # against its plan and refuses a Description/Parameters that "was null,
-    # but now" an empty string/map.
-    for key in ("Description", "Parameters", "CatalogProperties", "CreateTableDefaultPermissions",
-                "CreateDatabaseDefaultPermissions", "AllowFullTableExternalDataAccess",
-                "FederatedCatalog", "TargetRedshiftCatalog"):
-        if catalog_input.get(key) not in (None, "", {}, []):
-            catalog[key] = catalog_input[key]
-    _catalogs[name] = catalog
-    if isinstance(data.get("Tags"), dict):
-        _tags[catalog["ResourceArn"]] = {str(k): str(v) for k, v in data["Tags"].items()}
-    logger.info("Glue: created catalog %s", name)
-    return json_response({})
-
-
-def _resolve_catalog(catalog_id):
-    """CatalogId is the catalog's name for a nested catalog ("<account>:<name>" also accepted)."""
-    if not catalog_id:
-        return None
-    name = catalog_id.split(":", 1)[1] if ":" in catalog_id else catalog_id
-    return _catalogs.get(name)
-
-
-def _get_catalog(data):
-    catalog = _resolve_catalog(data.get("CatalogId"))
-    if catalog is None:
-        return error_response_json("EntityNotFoundException", f"Catalog {data.get('CatalogId')} not found", 400)
-    return json_response({"Catalog": _catalog_response(catalog)})
-
-
-def _get_catalogs(data):
-    return json_response({"CatalogList": [_catalog_response(c) for c in _catalogs.values()]})
-
-
-def _update_catalog(data):
-    catalog = _resolve_catalog(data.get("CatalogId"))
-    if catalog is None:
-        return error_response_json("EntityNotFoundException", f"Catalog {data.get('CatalogId')} not found", 400)
-    catalog_input = data.get("CatalogInput") or {}
-    for key in ("Description", "Parameters", "CatalogProperties", "CreateTableDefaultPermissions",
-                "CreateDatabaseDefaultPermissions", "AllowFullTableExternalDataAccess", "FederatedCatalog"):
-        if key in catalog_input:
-            catalog[key] = catalog_input[key]
-    catalog["UpdateTime"] = int(time.time())
-    return json_response({})
-
-
-def _delete_catalog(data):
-    catalog = _resolve_catalog(data.get("CatalogId"))
-    if catalog is None:
-        return error_response_json("EntityNotFoundException", f"Catalog {data.get('CatalogId')} not found", 400)
-    del _catalogs[catalog["Name"]]
-    _tags.pop(catalog["ResourceArn"], None)
-    return json_response({})
-
-
 def _create_database(data):
     db_input = data.get("DatabaseInput", {})
     name = db_input.get("Name")
@@ -1090,6 +985,174 @@ def _update_database(data):
     return json_response({})
 
 
+# ---- Catalogs ----
+
+_CATALOG_NAME_RE = re.compile(r"^[a-z0-9_-]+$")
+
+
+def _catalog_not_found():
+    return error_response_json("EntityNotFoundException", "Catalog not found.", 400)
+
+
+def _catalog_invalid(message):
+    return error_response_json("InvalidInputException", message, 400)
+
+
+def _root_catalog():
+    acct = get_account_id()
+    return {
+        "CatalogId": acct,
+        "CatalogIdentifier": acct,
+        "CatalogProperties": {},
+        "CatalogType": "NATIVE",
+        "CreateDatabaseDefaultPermissions": [],
+        "CreateTableDefaultPermissions": [],
+        "Description": "This is the Default Catalog.",
+        "Name": acct,
+        "ResourceArn": f"arn:aws:glue:{get_region()}:{acct}:catalog",
+    }
+
+
+def _child_catalog_name(catalog_id):
+    catalog_id = catalog_id or ""
+    prefix = f"{get_account_id()}:"
+    name = catalog_id[len(prefix):] if catalog_id.startswith(prefix) else catalog_id
+    return name if name in _catalogs else None
+
+
+def _federated_catalog(federated):
+    out = dict(federated)
+    if out.get("ConnectionName") is not None and out.get("ConnectionType") is None:
+        out["ConnectionType"] = out["ConnectionName"]
+    return out
+
+
+def _create_catalog(data):
+    name = data.get("Name") or ""
+    catalog_input = data.get("CatalogInput") or {}
+    if not name:
+        return _catalog_invalid("Catalog name cannot be equal to null or empty")
+    if len(name) > 64:
+        return _catalog_invalid("Catalog name cannot exceed the length of 64")
+    if "/" in name:
+        return _catalog_invalid("Catalog name must not have forward slash")
+    if not _CATALOG_NAME_RE.match(name):
+        return _catalog_invalid("Only lowercase letters, numbers, underscores and hyphens are allowed for catalog name")
+    if name in _catalogs:
+        return error_response_json("AlreadyExistsException", "Catalog already exists.", 400)
+    federated = catalog_input.get("FederatedCatalog")
+    target = catalog_input.get("TargetRedshiftCatalog")
+    if federated is None and target is None:
+        return _catalog_invalid("Create glue native catalog is not supported.")
+    # "Accept" is the S3 Tables IAM access-control mode, whose defaults grant ALL to IAM_ALLOWED_PRINCIPALS.
+    if federated is not None and catalog_input.get("OverwriteChildResourcePermissionsWithDefault") != "Accept":
+        if catalog_input.get("CreateDatabaseDefaultPermissions") != []:
+            return _catalog_invalid("CatalogInput.createDatabaseDefaultPermissions must be empty list")
+        if catalog_input.get("CreateTableDefaultPermissions") != []:
+            return _catalog_invalid("CatalogInput.createTableDefaultPermissions must be empty list")
+    if target is not None:
+        arn_prefix = f"arn:aws:glue:{get_region()}:{get_account_id()}:catalog/"
+        target_arn = target.get("CatalogArn") or ""
+        if not target_arn.startswith(arn_prefix) or target_arn[len(arn_prefix):] not in _catalogs:
+            return _catalog_invalid("Can only create a link container pointing to a child catalog.")
+    arn = _arn("catalog", name)
+    catalog = {
+        "AllowFullTableExternalDataAccess": catalog_input.get("AllowFullTableExternalDataAccess"),
+        "CatalogId": f"{get_account_id()}:{name}",
+        "CatalogIdentifier": new_uuid().replace("-", ""),
+        "CatalogProperties": catalog_input.get("CatalogProperties") or {},
+        "CreateDatabaseDefaultPermissions": catalog_input.get("CreateDatabaseDefaultPermissions") or [],
+        "CreateTableDefaultPermissions": catalog_input.get("CreateTableDefaultPermissions") or [],
+        "CreateTime": int(time.time()),
+        "Description": catalog_input.get("Description"),
+        "Name": name,
+        "Parameters": catalog_input.get("Parameters"),
+        "ResourceArn": arn,
+    }
+    if federated is not None:
+        catalog["CatalogType"] = "FEDERATED"
+        catalog["FederatedCatalog"] = _federated_catalog(federated)
+    if target is not None:
+        catalog["TargetRedshiftCatalog"] = dict(target)
+    _catalogs[name] = catalog
+    if data.get("Tags"):
+        _tags[arn] = dict(data["Tags"])
+    return json_response({})
+
+
+def _get_catalog(data):
+    catalog_id = data.get("CatalogId")
+    if catalog_id == get_account_id():
+        return json_response({"Catalog": _root_catalog()})
+    name = _child_catalog_name(catalog_id)
+    if name is None:
+        return _catalog_not_found()
+    return json_response({"Catalog": _catalogs[name]})
+
+
+def _catalog_token(offset):
+    return base64.b64encode(json.dumps({"catalogOffset": offset}).encode()).decode()
+
+
+def _catalog_token_offset(token):
+    if token is None:
+        return 0
+    try:
+        offset = json.loads(base64.b64decode(token, validate=True))["catalogOffset"]
+    except (ValueError, KeyError, TypeError):
+        offset = None
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError
+    return offset
+
+
+def _get_catalogs(data):
+    parent = data.get("ParentCatalogId")
+    if parent is not None and parent != get_account_id():
+        if _child_catalog_name(parent) is None:
+            return _catalog_not_found()
+        return json_response({"CatalogList": []})
+    try:
+        start = _catalog_token_offset(data.get("NextToken"))
+    except ValueError:
+        return _catalog_invalid("Invalid token value")
+    if data.get("IncludeRoot"):
+        catalogs = [] if data.get("HasDatabases") and not len(_databases) else [_root_catalog()]
+    else:
+        catalogs = sorted(_catalogs.values(), key=lambda c: c["Name"])
+    max_results = data.get("MaxResults")
+    end = start + max_results if max_results else len(catalogs)
+    resp = {"CatalogList": catalogs[start:end]}
+    if end < len(catalogs):
+        resp["NextToken"] = _catalog_token(end)
+    return json_response(resp)
+
+
+def _update_catalog(data):
+    name = _child_catalog_name(data.get("CatalogId"))
+    if name is None:
+        return _catalog_not_found()
+    catalog = _catalogs[name]
+    catalog_input = data.get("CatalogInput") or {}
+    if "FederatedCatalog" in catalog:
+        federated = catalog_input.get("FederatedCatalog")
+        if federated is None or _federated_catalog(federated) != catalog["FederatedCatalog"]:
+            return _catalog_invalid("Update on FederateCatalog is not allowed.")
+    for k in ("Description", "Parameters", "CatalogProperties", "AllowFullTableExternalDataAccess"):
+        if k in catalog_input:
+            catalog[k] = catalog_input[k]
+    catalog["UpdateTime"] = int(time.time())
+    return json_response({})
+
+
+def _delete_catalog(data):
+    name = _child_catalog_name(data.get("CatalogId"))
+    if name is None:
+        return _catalog_not_found()
+    _tags.pop(_catalogs.pop(name)["ResourceArn"], None)
+    return json_response({})
+
+
 # ---- Tables ----
 
 
@@ -1102,6 +1165,19 @@ def _create_table(data):
     key = f"{db_name}/{name}"
     if key in _tables:
         return error_response_json("AlreadyExistsException", f"Table {name} already exists", 400)
+    index_inputs = data.get("PartitionIndexes") or []
+    if len(index_inputs) > 3:
+        return error_response_json(
+            "InvalidInputException", "Number of indexes in the request exceed max limit: 3", 400
+        )
+    if len({i.get("IndexName") for i in index_inputs}) < len(index_inputs):
+        return error_response_json("InvalidInputException", "Index name should be unique for each index", 400)
+    for index_input in index_inputs:
+        err = _partition_index_keys_error(table_input, index_input.get("Keys", []))
+        if err:
+            return err
+    if index_inputs:
+        _partition_indexes[key] = [_partition_index_entry(i) for i in index_inputs]
     _tables[key] = {
         "Name": name,
         "DatabaseName": db_name,
@@ -2040,30 +2116,80 @@ def _batch_update_partition(data):
 # ---- Partition Indexes ----
 
 
+def _partition_index_keys_error(table, keys):
+    partition_names = {k.get("Name") for k in table.get("PartitionKeys", [])}
+    if any(k not in partition_names for k in keys):
+        return error_response_json(
+            "InvalidInputException",
+            f"IndexKeys not a part of PartitionColumns. Verify the indexKeys : [{', '.join(keys)}]",
+            400,
+        )
+    return None
+
+
+def _partition_index_entry(index_input):
+    return {
+        "IndexName": index_input.get("IndexName", ""),
+        "Keys": [{"Name": k} for k in index_input.get("Keys", [])],
+        "IndexStatus": "ACTIVE",
+    }
+
+
 def _create_partition_index(data):
     db_name = data.get("DatabaseName")
     table_name = data.get("TableName")
+    err = _partition_table_error(db_name, table_name)
+    if err:
+        return err
     index_input = data.get("PartitionIndex", {})
     key = f"{db_name}/{table_name}"
-    if key not in _partition_indexes:
-        _partition_indexes[key] = []
-    raw_keys = index_input.get("Keys", [])
-    key_schema = [{"Name": k} if isinstance(k, str) else k for k in raw_keys]
-    _partition_indexes[key].append(
-        {
-            "IndexName": index_input.get("IndexName", ""),
-            "Keys": key_schema,
-            "IndexStatus": "ACTIVE",
-        }
-    )
+    err = _partition_index_keys_error(_tables[key], index_input.get("Keys", []))
+    if err:
+        return err
+    indexes = _partition_indexes.get(key, [])
+    if len(indexes) >= 3:
+        return error_response_json(
+            "ResourceNumberLimitExceededException", "Partition index limit exceeded. Maximum: 3", 400
+        )
+    name = index_input.get("IndexName", "")
+    if any(i["IndexName"] == name for i in indexes):
+        return error_response_json(
+            "AlreadyExistsException", f"Partition Index {name} already exists with the same name.", 400
+        )
+    _partition_indexes[key] = indexes + [_partition_index_entry(index_input)]
     return json_response({})
 
 
 def _get_partition_indexes(data):
     db_name = data.get("DatabaseName")
     table_name = data.get("TableName")
+    err = _partition_table_error(db_name, table_name)
+    if err:
+        return err
     key = f"{db_name}/{table_name}"
-    return json_response({"PartitionIndexDescriptorList": _partition_indexes.get(key, [])})
+    types = {k.get("Name"): k.get("Type") for k in _tables[key].get("PartitionKeys", [])}
+    indexes = [
+        {**i, "Keys": [{"Name": k["Name"], "Type": types.get(k["Name"])} for k in i["Keys"]]}
+        for i in _partition_indexes.get(key, [])
+    ]
+    return json_response({"PartitionIndexDescriptorList": indexes})
+
+
+def _delete_partition_index(data):
+    db_name = data.get("DatabaseName")
+    table_name = data.get("TableName")
+    err = _partition_table_error(db_name, table_name)
+    if err:
+        return err
+    key = f"{db_name}/{table_name}"
+    name = data.get("IndexName")
+    indexes = _partition_indexes.get(key, [])
+    if not any(i["IndexName"] == name for i in indexes):
+        return error_response_json(
+            "EntityNotFoundException", f"Index with the given indexName : {name} does not exist.", 400
+        )
+    _partition_indexes[key] = [i for i in indexes if i["IndexName"] != name]
+    return json_response({})
 
 
 # ---- Column Statistics ----
@@ -3631,9 +3757,25 @@ def _simple_glob_match(pattern, name):
 
 
 def reset():
-    for store in _ALL_STATE.values():
-        store.clear()
-    _ensure_default_database()
+    _databases.clear()
+    _tables.clear()
+    _partitions.clear()
+    _partition_indexes.clear()
+    _connections.clear()
+    _crawlers.clear()
+    _jobs.clear()
+    _job_runs.clear()
+    _tags.clear()
+    _security_configs.clear()
+    _classifiers.clear()
+    _triggers.clear()
+    _workflows.clear()
+    _workflow_runs.clear()
+    _user_defined_functions.clear()
+    _table_column_statistics.clear()
+    _partition_column_statistics.clear()
+    _table_optimizers.clear()
+    _catalogs.clear()
 
 
 async def handle_request(method, path, headers, body, query_params):
@@ -3649,7 +3791,6 @@ async def handle_request(method, path, headers, body, query_params):
     dispatch is still running. A bounded pool would queue that nested request
     behind the call waiting on it.
     """
-    _ensure_default_database()
     return await run_reentrant(
         _handle_request_sync, method, path, headers, body, query_params, thread_name="ministack-glue-dispatch"
     )

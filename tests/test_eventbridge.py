@@ -8,7 +8,7 @@ import zipfile
 import boto3
 import pytest
 from botocore.exceptions import ClientError
-from conftest import sqs_policy_allow_sns
+from conftest import sqs_policy_allow_events, sqs_policy_allow_sns
 
 _ENDPOINT = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
 
@@ -5330,6 +5330,33 @@ def test_eventbridge_archive_apis_validate_their_event_pattern(eb):
         "source": ["op.test"]}
 
 
+def test_eventbridge_put_rule_refuses_pattern_over_2048_characters(eb):
+    """AWS capture: 2048 characters pass and 2049 are refused, whitespace counted; 2048 characters of more
+    than 2048 UTF-8 bytes pass."""
+    bus = f"qa-eb-pattern-size-{_uuid_mod.uuid4().hex[:8]}"
+    eb.create_event_bus(Name=bus)
+
+    def pattern(n, fill="a"):
+        base = '{"source":["op.test"],"detail":{"k":[""]}}'
+        return '{"source":["op.test"],"detail":{"k":["' + fill * (n - len(base)) + '"]}}'
+
+    try:
+        eb.put_rule(Name="r2048", EventBusName=bus, EventPattern=pattern(2048), State="DISABLED")
+        eb.put_rule(Name="r2048-utf8", EventBusName=bus, EventPattern=pattern(2048, "é"), State="DISABLED")
+        for name, p in (("r2049", pattern(2049)), ("r2049-ws", pattern(2048).replace(":", ": ", 1))):
+            with pytest.raises(ClientError) as exc:
+                eb.put_rule(Name=name, EventBusName=bus, EventPattern=p, State="DISABLED")
+            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert exc.value.response["Error"]["Code"] == "InvalidEventPatternException"
+            assert exc.value.response["Error"]["Message"] == (
+                f"Parameter EventPattern for rule {name} exceeds limit of 2048.")
+        assert {r["Name"] for r in eb.list_rules(EventBusName=bus)["Rules"]} == {"r2048", "r2048-utf8"}
+    finally:
+        for r in eb.list_rules(EventBusName=bus)["Rules"]:
+            eb.delete_rule(Name=r["Name"], EventBusName=bus)
+        eb.delete_event_bus(Name=bus)
+
+
 def _raw_event(source="op.test", detail='{"k": "v"}', **extra):
     """A stored event in the shape ``_pattern_event_view`` reads."""
     return {"Source": source, "DetailType": "T", "Detail": detail,
@@ -5986,6 +6013,7 @@ def xa():
 
     url = owner_sqs.create_queue(QueueName=f"xa-q-{slug}")["QueueUrl"]
     queue_arn = owner_sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    owner_sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps(sqs_policy_allow_events(queue_arn))})
 
     def route(name):
         owner_eb.put_rule(Name=f"{name}-rule", EventBusName=name, EventPattern=json.dumps({"detail-type": ["xa"]}))
@@ -6426,6 +6454,117 @@ def test_rule_to_queue_in_another_account_needs_its_policy_under_auth(xt, auth_e
 
 
 @pytest.mark.auth_contract
+@pytest.mark.parametrize("target_input", [{}, {"InputPath": "$.detail"}, {"Input": '{"const": "x"}'}])
+def test_rule_to_queue_whose_policy_denies_events_goes_to_target_dlq(eb, sqs, auth_enabled, target_input):
+    """Captured on AWS: under AUTH=true a same-account queue whose policy denies events.amazonaws.com
+    takes nothing, and the event goes to the target's DLQ with NO_PERMISSIONS, as the target would
+    have received it (InputPath or Input applied). AUTH=false delivers."""
+    slug = _uuid_mod.uuid4().hex[:8]
+    bus, rule = f"qp-bus-{slug}", f"qp-rule-{slug}"
+    url = sqs.create_queue(QueueName=f"qp-q-{slug}")["QueueUrl"]
+    dlq = sqs.create_queue(QueueName=f"qp-dlq-{slug}")["QueueUrl"]
+    arn, dlq_arn = (sqs.get_queue_attributes(QueueUrl=u, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+                    for u in (url, dlq))
+    eb.create_event_bus(Name=bus)
+    try:
+        rule_arn = eb.put_rule(Name=rule, EventBusName=bus, EventPattern=json.dumps({"source": ["qp.test"]}))["RuleArn"]
+        sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps({
+            "Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": {"Service": "events.amazonaws.com"},
+                                                    "Action": "sqs:SendMessage", "Resource": arn}]})})
+        sqs.set_queue_attributes(QueueUrl=dlq, Attributes={"Policy": json.dumps({
+            "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"},
+                                                    "Action": "sqs:SendMessage", "Resource": dlq_arn}]})})
+        target = {"Id": "q", "Arn": arn, "DeadLetterConfig": {"Arn": dlq_arn}, **target_input}
+        eb.put_targets(Rule=rule, EventBusName=bus, Targets=[target])
+        resp = eb.put_events(Entries=[{"EventBusName": bus, "Source": "qp.test", "DetailType": "qp",
+                                       "Detail": json.dumps({"marker": slug})}])
+        assert resp["FailedEntryCount"] == 0
+        received = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", [])
+        failed = sqs.receive_message(QueueUrl=dlq, MaxNumberOfMessages=10, WaitTimeSeconds=1,
+                                     MessageAttributeNames=["All"]).get("Messages", [])
+        if not auth_enabled:
+            assert len(received) == 1 and failed == []
+            return
+        assert received == []
+        [msg] = failed
+        body = json.loads(msg["Body"])
+        if "InputPath" in target_input:
+            assert body == {"marker": slug}
+        elif "Input" in target_input:
+            assert body == {"const": "x"}
+        else:
+            assert body["id"] == resp["Entries"][0]["EventId"]
+        attrs = {k: v["StringValue"] for k, v in msg["MessageAttributes"].items()}
+        assert attrs["ERROR_CODE"] == "NO_PERMISSIONS"
+        assert attrs["ERROR_MESSAGE"].startswith(
+            f"User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: {arn} with an explicit deny "
+            "in a resource-based policy (Service: AmazonSQS; Status Code: 403; Error Code: AccessDenied; Request ID: ")
+        assert (attrs["RULE_ARN"], attrs["TARGET_ARN"]) == (rule_arn, arn)
+    finally:
+        eb.remove_targets(Rule=rule, EventBusName=bus, Ids=["q"])
+        eb.delete_rule(Name=rule, EventBusName=bus)
+        eb.delete_event_bus(Name=bus)
+        for u in (url, dlq):
+            sqs.delete_queue(QueueUrl=u)
+
+
+@pytest.mark.auth_contract
+@pytest.mark.parametrize("policy", ["none", "other-principal", "other-rule", "this-rule"])
+def test_rule_to_queue_whose_policy_does_not_allow_events_goes_to_target_dlq(eb, sqs, auth_enabled, policy):
+    """Captured on AWS: under AUTH=true a same-account queue with no policy, or a policy that does not
+    allow events.amazonaws.com for this rule, takes nothing; the DLQ gets NO_PERMISSIONS. AUTH=false delivers."""
+    slug = _uuid_mod.uuid4().hex[:8]
+    bus, rule = f"qn-bus-{slug}", f"qn-rule-{slug}"
+    url = sqs.create_queue(QueueName=f"qn-q-{slug}")["QueueUrl"]
+    dlq = sqs.create_queue(QueueName=f"qn-dlq-{slug}")["QueueUrl"]
+    arn, dlq_arn = (sqs.get_queue_attributes(QueueUrl=u, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+                    for u in (url, dlq))
+    eb.create_event_bus(Name=bus)
+
+    def allow(resource, principal, source=None):
+        st = {"Effect": "Allow", "Principal": principal, "Action": "sqs:SendMessage", "Resource": resource}
+        if source:
+            st["Condition"] = {"ArnEquals": {"aws:SourceArn": source}}
+        return json.dumps({"Version": "2012-10-17", "Statement": [st]})
+
+    try:
+        rule_arn = eb.put_rule(Name=rule, EventBusName=bus, EventPattern=json.dumps({"source": ["qn.test"]}))["RuleArn"]
+        events = {"Service": "events.amazonaws.com"}
+        queue_policy = {"none": None, "other-principal": allow(arn, {"AWS": "arn:aws:iam::000000000000:root"}),
+                        "other-rule": allow(arn, events, rule_arn.rsplit("/", 1)[0] + "/some-other-rule"),
+                        "this-rule": allow(arn, events, rule_arn)}[policy]
+        if queue_policy:
+            sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": queue_policy})
+        sqs.set_queue_attributes(QueueUrl=dlq, Attributes={"Policy": allow(dlq_arn, events)})
+        eb.put_targets(Rule=rule, EventBusName=bus,
+                       Targets=[{"Id": "q", "Arn": arn, "DeadLetterConfig": {"Arn": dlq_arn}, "InputPath": "$.detail"}])
+        eb.put_events(Entries=[{"EventBusName": bus, "Source": "qn.test", "DetailType": "qn",
+                                "Detail": json.dumps({"marker": slug})}])
+        received = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", [])
+        failed = sqs.receive_message(QueueUrl=dlq, MaxNumberOfMessages=10, WaitTimeSeconds=1,
+                                     MessageAttributeNames=["All"]).get("Messages", [])
+        if not auth_enabled or policy == "this-rule":
+            assert [json.loads(m["Body"]) for m in received] == [{"marker": slug}] and failed == []
+            return
+        assert received == []
+        [msg] = failed
+        assert json.loads(msg["Body"]) == {"marker": slug}
+        attrs = {k: v["StringValue"] for k, v in msg["MessageAttributes"].items()}
+        assert attrs["ERROR_CODE"] == "NO_PERMISSIONS"
+        assert attrs["ERROR_MESSAGE"].startswith(
+            f"User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: {arn} because no "
+            "resource-based policy allows the sqs:sendmessage action (Service: AmazonSQS; Status Code: 403; "
+            "Error Code: AccessDenied; Request ID: ")
+        assert (attrs["RULE_ARN"], attrs["TARGET_ARN"]) == (rule_arn, arn)
+    finally:
+        eb.remove_targets(Rule=rule, EventBusName=bus, Ids=["q"])
+        eb.delete_rule(Name=rule, EventBusName=bus)
+        eb.delete_event_bus(Name=bus)
+        for u in (url, dlq):
+            sqs.delete_queue(QueueUrl=u)
+
+
+@pytest.mark.auth_contract
 def test_rule_does_not_deliver_to_queue_in_another_account_and_region(xt, auth_enabled):
     """Rule and target must share a region; a target in another account and region is accepted but not reached."""
     other = _xa_client("sqs", _XA_PUBLISHER)
@@ -6492,6 +6631,7 @@ def fwd():
         arn = events.create_event_bus(Name=name)["EventBusArn"]
         url = sqs.create_queue(QueueName=name)["QueueUrl"]
         queue_arn = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+        sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps(sqs_policy_allow_events(queue_arn))})
         events.put_rule(Name=f"{name}-sink", EventBusName=name, EventPattern=json.dumps({"detail-type": ["fwd"]}))
         events.put_targets(Rule=f"{name}-sink", EventBusName=name, Targets=[{"Id": "q", "Arn": queue_arn}])
         if policy is not None:
@@ -6923,3 +7063,64 @@ def test_rule_to_log_group_target_needs_a_resource_policy(auth_enabled):
     assert put(1) == ([] if auth_enabled else [1])
     _allow_events_to_write(logs, f"eb-logs-{suffix}", arn)
     assert put(2) == ([2] if auth_enabled else [1, 2])
+
+
+def test_eventbridge_put_events_refuses_entries_once_the_bus_key_is_disabled(monkeypatch):
+    """AWS capture: PutEvents keeps accepting entries for a while after DisableKey on the bus key, then
+    fails each one with KMSEncryptionException "<key arn> is disabled."."""
+    from ministack.core.responses import get_account_id
+    from ministack.services import eventbridge as _eb
+    from ministack.services import kms as _kms
+
+    arn = f"arn:aws:kms:us-east-1:{get_account_id()}:key/k"
+    monkeypatch.setitem(_eb._event_buses, "kms-bus", {"Name": "kms-bus", "KmsKeyIdentifier": arn})
+    monkeypatch.setattr(_kms, "held_key_state_error", lambda key: ("DisabledException", f"{key} is disabled."))
+    disabled_for = {"s": 60}
+    monkeypatch.setattr(_kms, "held_key_disabled_for", lambda key: disabled_for["s"])
+
+    assert _eb._bus_key_entry_error("kms-bus") is None
+    disabled_for["s"] = 120
+    assert _eb._bus_key_entry_error("kms-bus") == {
+        "ErrorCode": "KMSEncryptionException", "ErrorMessage": f"{arn} is disabled."}
+    disabled_for["s"] = None
+    assert _eb._bus_key_entry_error("kms-bus") is None
+
+
+@pytest.mark.parametrize("answers, retries, calls, dlq", [
+    ([(400, "no")], 2, 1, ("INVALID_PARAMETER", "ApiDestination returned HTTP status 400 with payload: no", None)),
+    ([(302, "moved")], 2, 1, ("SDK_CLIENT_ERROR", "ApiDestination returned HTTP status 302 with payload: moved", None)),
+    ([(401, "no")], 2, 1, ("SDK_CLIENT_ERROR", "Unable to invoke ApiDestination endpoint: The request failed because "
+                           "the credentials included for the connection are not authorized for the API destination.",
+                           None)),
+    ([(500, "no")], 0, 1, ("UNKNOWN", "ApiDestination returned HTTP status 500 with payload: no",
+                           {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "0"})),
+    ([(500, "no")] * 3, 2, 3, ("UNKNOWN", "ApiDestination returned HTTP status 500 with payload: no",
+                               {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "2"})),
+    ([TimeoutError()] * 2, 1, 2, ("UNKNOWN", "Unable to invoke ApiDestination endpoint: Timeout calling endpoint "
+                                  "for API Destination: socket closed.",
+                                  {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "1"})),
+    ([(503, "busy"), (503, "busy"), (200, "ok")], 5, 3, None),
+])
+def test_eventbridge_api_destination_retries_then_dead_letter_queue(monkeypatch, answers, retries, calls, dlq):
+    """AWS capture: retryable failures are retried within the RetryPolicy, then go to the target's DLQ with the
+    retry attributes; a 400 goes there at once."""
+    from ministack.services import eventbridge as _eb
+
+    pending, sent = list(answers), []
+
+    def send(request, auth_headers):
+        answer = pending.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(_eb, "_api_destination_send_sync", send)
+    monkeypatch.setattr(_eb, "_connection_auth_headers", lambda *a, **k: {})
+    monkeypatch.setattr(_eb, "_API_DEST_RETRY_BASE_SECONDS", 0)
+    monkeypatch.setattr(_eb, "_send_to_target_dlq", lambda target, event, rule, failure, retry=None:
+                        sent.append((failure.code, failure.message, retry)))
+    target = {"Arn": "arn", "RetryPolicy": {"MaximumRetryAttempts": retries}}
+    _eb._deliver_to_api_destination("d", {}, {"AuthorizationType": "API_KEY"}, None, target, {}, "{}")
+
+    assert len(answers) - len(pending) == calls
+    assert sent == ([dlq] if dlq else [])

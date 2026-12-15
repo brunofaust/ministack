@@ -20,7 +20,6 @@ Supports: CreateBucket, DeleteBucket, ListBuckets, HeadBucket,
           PutObjectLegalHold, GetObjectLegalHold),
           Replication (PutBucketReplication, GetBucketReplication,
           DeleteBucketReplication),
-          Intelligent-Tiering configuration (Put, Get, Delete, List),
           Range requests (206 Partial Content),
           Content-MD5 validation, encoding-type=url,
           x-amz-metadata-directive, x-amz-copy-source-if-match preconditions.
@@ -104,7 +103,6 @@ _bucket_tags = AccountScopedDict()
 _bucket_versioning = AccountScopedDict()
 _bucket_encryption = AccountScopedDict()
 _bucket_lifecycle = AccountScopedDict()
-_bucket_intelligent_tiering = AccountScopedDict()
 _bucket_cors = AccountScopedDict()
 # Multi-Region Access Points. Keyed by ALIAS rather than name, because the alias
 # is what the data plane is addressed by: `<alias>.mrap.accesspoint.s3-global.amazonaws.com`.
@@ -409,6 +407,7 @@ _removed_versions = AccountScopedDict()
 
 _bucket_object_lock = AccountScopedDict()
 _bucket_replication = AccountScopedDict()
+_bucket_intelligent_tiering = AccountScopedDict()  # bucket -> {config id: config}
 _MALFORMED_XML = "The XML you provided was not well-formed or did not validate against our published schema"
 _object_retention = AccountScopedDict()
 _object_legal_hold = AccountScopedDict()
@@ -436,7 +435,6 @@ _PERSISTED_BUCKET_DICTS = {
     "bucket_policies": _bucket_policies,
     "bucket_encryption": _bucket_encryption,
     "bucket_lifecycle": _bucket_lifecycle,
-    "bucket_intelligent_tiering": _bucket_intelligent_tiering,
     "bucket_cors": _bucket_cors,
     "bucket_acl": _bucket_acl,
     "bucket_websites": _bucket_websites,
@@ -445,6 +443,7 @@ _PERSISTED_BUCKET_DICTS = {
     "bucket_request_payment_config": _bucket_request_payment_config,
     "bucket_object_lock": _bucket_object_lock,
     "bucket_replication": _bucket_replication,
+    "bucket_intelligent_tiering": _bucket_intelligent_tiering,
     # An access point outliving a restart matters more than most: its alias is
     # baked into client configuration, so member buckets coming back without the
     # alias fronting them fails where a missing bucket would not.
@@ -2548,11 +2547,21 @@ def _resolve_part_checksums(body: bytes, headers: dict, upload: dict):
 
     Returns ``(checksums_dict, error_response_or_None)``.
     """
+    algorithm = upload.get("checksum_algorithm")
+    if algorithm:
+        named = [alg.upper() for alg in _S3_CHECKSUM_HEADERS if headers.get(f"x-amz-checksum-{alg}")]
+        sdk = (headers.get("x-amz-sdk-checksum-algorithm") or "").upper().replace("_", "")
+        actual = next((alg for alg in named + ([sdk] if sdk else []) if alg != algorithm), None)
+        if actual is None and not named and not sdk and upload.get("checksum_type") != "FULL_OBJECT":
+            actual = "null"
+        if actual:
+            return {}, _error("InvalidRequest", f"Checksum Type mismatch occurred, expected checksum Type: "
+                                                f"{algorithm.lower()}, actual checksum Type: {actual.lower()}", 400)
+
     checksums, err = _resolve_object_checksums(body, headers)
     if err:
         return {}, err
 
-    algorithm = upload.get("checksum_algorithm")
     if algorithm and algorithm not in checksums:
         computed = _compute_s3_checksum(algorithm, body)
         if computed is not None:
@@ -3108,8 +3117,6 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _get_bucket_acl(bucket)
         if "lifecycle" in query_params:
             return _get_bucket_lifecycle(bucket)
-        if "intelligent-tiering" in query_params:
-            return _get_bucket_intelligent_tiering(bucket, query_params)
         if "accelerate" in query_params:
             return _get_bucket_accelerate(bucket)
         if "request-payment" in query_params:
@@ -3122,6 +3129,10 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _get_bucket_replication(bucket)
         if "ownershipControls" in query_params:
             return _get_bucket_ownership_controls(bucket)
+        if "intelligent-tiering" in query_params:
+            if "id" in query_params:
+                return _get_bucket_intelligent_tiering(bucket, query_params)
+            return _list_bucket_intelligent_tiering(bucket, query_params)
         if "publicAccessBlock" in query_params:
             return _get_public_access_block(bucket)
         return _list_objects_v1(bucket, query_params)
@@ -3139,8 +3150,6 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _put_bucket_encryption(bucket, body)
         if "lifecycle" in query_params:
             return _put_bucket_lifecycle(bucket, body, headers)
-        if "intelligent-tiering" in query_params:
-            return _put_bucket_intelligent_tiering(bucket, body, query_params)
         if "cors" in query_params:
             return _put_bucket_cors(bucket, body)
         if "acl" in query_params:
@@ -3159,6 +3168,8 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _put_bucket_replication(bucket, body)
         if "ownershipControls" in query_params:
             return _put_bucket_ownership_controls(bucket, body)
+        if "intelligent-tiering" in query_params:
+            return _put_bucket_intelligent_tiering(bucket, body, query_params)
         if "publicAccessBlock" in query_params:
             return _put_public_access_block(bucket, body)
         return _create_bucket(bucket, body, headers, endpoint_region=_signed_region(headers, query_params))
@@ -3172,8 +3183,6 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _delete_bucket_cors(bucket)
         if "lifecycle" in query_params:
             return _delete_bucket_lifecycle(bucket)
-        if "intelligent-tiering" in query_params:
-            return _delete_bucket_intelligent_tiering(bucket, query_params)
         if "encryption" in query_params:
             return _delete_bucket_encryption(bucket)
         if "website" in query_params:
@@ -3182,6 +3191,8 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _delete_bucket_replication(bucket)
         if "ownershipControls" in query_params:
             return _delete_bucket_ownership_controls(bucket)
+        if "intelligent-tiering" in query_params:
+            return _delete_bucket_intelligent_tiering(bucket, query_params)
         if "publicAccessBlock" in query_params:
             return _delete_public_access_block(bucket)
         return _delete_bucket(bucket)
@@ -3456,10 +3467,6 @@ def _delete_bucket(name: str):
     _bucket_versioning.pop(name, None)
     _bucket_encryption.pop(name, None)
     _bucket_lifecycle.pop(name, None)
-    for config_key in [
-        config_key for config_key in _bucket_intelligent_tiering if config_key[0] == name
-    ]:
-        del _bucket_intelligent_tiering[config_key]
     _bucket_cors.pop(name, None)
     _bucket_acl.pop(name, None)
     _bucket_websites.pop(name, None)
@@ -3468,6 +3475,7 @@ def _delete_bucket(name: str):
     _bucket_request_payment_config.pop(name, None)
     _bucket_object_lock.pop(name, None)
     _bucket_replication.pop(name, None)
+    _bucket_intelligent_tiering.pop(name, None)
     for k in [k for k in _object_tags if k[0] == name]:
         del _object_tags[k]
     for k in [k for k in _removed_versions if k[0] == name]:
@@ -4008,231 +4016,6 @@ def _delete_bucket_lifecycle(name: str):
     if name not in _buckets:
         return _no_such_bucket(name)
     _bucket_lifecycle.pop(name, None)
-    return 204, {}, b""
-
-
-def _xml_local_name(element: Element) -> str:
-    """Return an element's namespace-independent local name."""
-    return element.tag.rsplit("}", 1)[-1]
-
-
-def _direct_xml_children(element: Element, name: str) -> list[Element]:
-    """Return direct children with the requested local name."""
-    return [child for child in element if _xml_local_name(child) == name]
-
-
-def _valid_intelligent_tiering_tag(element: Element) -> bool:
-    """Validate the fixed Key/Value shape used by an intelligent-tiering tag."""
-    children = list(element)
-    return (
-        [_xml_local_name(child) for child in children] == ["Key", "Value"]
-        and all(not list(child) for child in children)
-        and children[0].text is not None
-    )
-
-
-def _valid_intelligent_tiering_filter(element: Element) -> bool:
-    """Validate the exclusive Prefix, Tag, or And filter union."""
-    children = list(element)
-    if len(children) != 1:
-        return False
-    predicate = children[0]
-    predicate_name = _xml_local_name(predicate)
-    if predicate_name == "Prefix":
-        return not list(predicate)
-    if predicate_name == "Tag":
-        return _valid_intelligent_tiering_tag(predicate)
-    if predicate_name != "And":
-        return False
-    predicates = list(predicate)
-    names = [_xml_local_name(child) for child in predicates]
-    return (
-        len(predicates) >= 2
-        and set(names) <= {"Prefix", "Tag"}
-        and names.count("Prefix") <= 1
-        and all(
-            not list(child) if _xml_local_name(child) == "Prefix" else _valid_intelligent_tiering_tag(child)
-            for child in predicates
-        )
-    )
-
-
-def _append_intelligent_tiering_filter(source: Element, target: Element) -> None:
-    """Serialize one already-validated filter without generic recursion."""
-    predicate = list(source)[0]
-    predicate_name = _xml_local_name(predicate)
-    output_predicate = SubElement(target, predicate_name)
-    if predicate_name == "Prefix":
-        output_predicate.text = predicate.text or ""
-        return
-    if predicate_name == "Tag":
-        for child in predicate:
-            SubElement(output_predicate, _xml_local_name(child)).text = child.text or ""
-        return
-    for child in predicate:
-        output_child = SubElement(output_predicate, _xml_local_name(child))
-        if _xml_local_name(child) == "Prefix":
-            output_child.text = child.text or ""
-        else:
-            for tag_part in child:
-                SubElement(output_child, _xml_local_name(tag_part)).text = tag_part.text or ""
-
-
-def _append_intelligent_tiering_configuration(source: Element, target: Element) -> None:
-    """Serialize an already-validated configuration in the AWS response order."""
-    SubElement(target, "Id").text = _direct_xml_children(source, "Id")[0].text
-    filters = _direct_xml_children(source, "Filter")
-    if filters:
-        _append_intelligent_tiering_filter(filters[0], SubElement(target, "Filter"))
-    SubElement(target, "Status").text = _direct_xml_children(source, "Status")[0].text
-    for tiering in _direct_xml_children(source, "Tiering"):
-        output_tiering = SubElement(target, "Tiering")
-        SubElement(output_tiering, "AccessTier").text = _direct_xml_children(tiering, "AccessTier")[0].text
-        SubElement(output_tiering, "Days").text = _direct_xml_children(tiering, "Days")[0].text
-
-
-def _intelligent_tiering_error(name: str, config_id: str):
-    """Return S3's missing intelligent-tiering configuration response."""
-    return _error(
-        "NoSuchConfiguration",
-        "The specified configuration does not exist.",
-        404,
-        f"/{name}?intelligent-tiering&id={config_id}",
-    )
-
-
-def _get_bucket_intelligent_tiering(name: str, query_params: dict):
-    """Get one configuration by ID, or list configurations when ID is absent."""
-    if name not in _buckets:
-        return _no_such_bucket(name)
-    config_id = _qp(query_params, "id")
-    if not config_id:
-        return _list_bucket_intelligent_tiering(name, query_params)
-    config = _bucket_intelligent_tiering.get((name, config_id))
-    if config is None:
-        return _intelligent_tiering_error(name, config_id)
-    return 200, {"Content-Type": "application/xml"}, config
-
-
-def _list_bucket_intelligent_tiering(name: str, query_params: dict):
-    """List a bucket's intelligent-tiering configurations in stable ID order."""
-    continuation = _qp(query_params, "continuation-token")
-    configurations = sorted(
-        (
-            (config_id, config)
-            for (bucket_name, config_id), config in _bucket_intelligent_tiering.items()
-            if bucket_name == name and config_id > continuation
-        ),
-        key=lambda item: item[0],
-    )
-    page = configurations[:100]
-    is_truncated = len(configurations) > len(page)
-    root = Element("ListBucketIntelligentTieringConfigurationsOutput", xmlns=S3_NS)
-    if continuation:
-        SubElement(root, "ContinuationToken").text = continuation
-    for _, config in page:
-        parsed = fromstring(config)
-        output_config = SubElement(root, "IntelligentTieringConfiguration")
-        _append_intelligent_tiering_configuration(parsed, output_config)
-    SubElement(root, "IsTruncated").text = "true" if is_truncated else "false"
-    if is_truncated:
-        SubElement(root, "NextContinuationToken").text = page[-1][0]
-    return 200, {"Content-Type": "application/xml"}, _xml_body(root)
-
-
-def _put_bucket_intelligent_tiering(name: str, body: bytes, query_params: dict):
-    """Validate and persist an intelligent-tiering configuration by ID."""
-    if name not in _buckets:
-        return _no_such_bucket(name)
-    config_id = _qp(query_params, "id")
-    try:
-        root = fromstring(body)
-    except ParseError:
-        return _error("MalformedXML", "The XML you provided was not well-formed or did not validate", 400, f"/{name}")
-
-    children = list(root)
-    child_names = [_xml_local_name(child) for child in children]
-    body_ids = _direct_xml_children(root, "Id")
-    statuses = _direct_xml_children(root, "Status")
-    filters = _direct_xml_children(root, "Filter")
-    tierings = _direct_xml_children(root, "Tiering")
-    expected_child_names = ["Id"]
-    if filters:
-        expected_child_names.append("Filter")
-    expected_child_names.extend(["Status", *(["Tiering"] * len(tierings))])
-    if (
-        not config_id
-        or _xml_local_name(root) != "IntelligentTieringConfiguration"
-        or set(child_names) - {"Id", "Filter", "Status", "Tiering"}
-        or child_names != expected_child_names
-        or len(body_ids) != 1
-        or body_ids[0].text != config_id
-        or list(body_ids[0])
-        or len(statuses) != 1
-        or statuses[0].text not in {"Enabled", "Disabled"}
-        or list(statuses[0])
-        or len(filters) > 1
-        or (filters and not _valid_intelligent_tiering_filter(filters[0]))
-        or not 1 <= len(tierings) <= 2
-    ):
-        return _error("InvalidArgument", "Invalid Argument", 400, f"/{name}")
-
-    configured_access_tiers = set()
-    for tiering in tierings:
-        tiering_children = list(tiering)
-        tiering_child_names = [_xml_local_name(child) for child in tiering_children]
-        days_elements = _direct_xml_children(tiering, "Days")
-        access_tiers = _direct_xml_children(tiering, "AccessTier")
-        if (
-            set(tiering_child_names) - {"Days", "AccessTier"}
-            or len(days_elements) != 1
-            or len(access_tiers) != 1
-            or list(days_elements[0])
-            or list(access_tiers[0])
-        ):
-            return _error("InvalidArgument", "Invalid Argument", 400, f"/{name}")
-        days = days_elements[0]
-        access_tier = access_tiers[0]
-        try:
-            days_value = int(days.text) if days.text is not None else 0
-        except ValueError:
-            days_value = 0
-        minimum_days = 180 if access_tier.text == "DEEP_ARCHIVE_ACCESS" else 90
-        if (
-            days_value < minimum_days
-            or days_value > 730
-            or access_tier.text not in {"ARCHIVE_ACCESS", "DEEP_ARCHIVE_ACCESS"}
-            or access_tier.text in configured_access_tiers
-        ):
-            return _error("InvalidArgument", "Invalid Argument", 400, f"/{name}")
-        configured_access_tiers.add(access_tier.text)
-
-    key = (name, config_id)
-    bucket_config_count = sum(
-        1 for bucket_name, _ in _bucket_intelligent_tiering if bucket_name == name
-    )
-    if key not in _bucket_intelligent_tiering and bucket_config_count >= 1000:
-        return _error(
-            "TooManyConfigurations",
-            "You have attempted to create more configurations than allowed",
-            400,
-            f"/{name}",
-        )
-
-    canonical = Element("IntelligentTieringConfiguration", xmlns=S3_NS)
-    _append_intelligent_tiering_configuration(root, canonical)
-    _bucket_intelligent_tiering[key] = _xml_body(canonical)
-    return 200, {}, b""
-
-
-def _delete_bucket_intelligent_tiering(name: str, query_params: dict):
-    """Delete an intelligent-tiering configuration; absent IDs are idempotent."""
-    if name not in _buckets:
-        return _no_such_bucket(name)
-    config_id = _qp(query_params, "id")
-    if not config_id:
-        return _error("InvalidArgument", "Invalid Argument", 400, f"/{name}")
-    _bucket_intelligent_tiering.pop((name, config_id), None)
     return 204, {}, b""
 
 
@@ -6269,6 +6052,10 @@ def _append_object_parts(root: Element, record: dict, headers: dict) -> None:
     """Emit the ObjectParts (ListParts) block. Multipart-completed objects carry
     retained `parts`; single-PUT objects have no parts and list an empty page."""
     op = SubElement(root, "ObjectParts")
+    parts = record.get("parts") or []
+    if parts and record.get("checksum_type") == "FULL_OBJECT":
+        SubElement(op, "PartsCount").text = str(len(parts))
+        return
     try:
         max_parts = int(headers.get("x-amz-max-parts", 1000))
     except (TypeError, ValueError):
@@ -6280,7 +6067,6 @@ def _append_object_parts(root: Element, record: dict, headers: dict) -> None:
     SubElement(op, "PartNumberMarker").text = str(marker)
     SubElement(op, "MaxParts").text = str(max_parts)
 
-    parts = record.get("parts") or []
     after = [p for p in parts if p["PartNumber"] > marker]
     page = after[:max_parts] if max_parts >= 0 else after
     truncated = len(after) > len(page)
@@ -6352,7 +6138,7 @@ def _get_object_attributes(bucket_name: str, key: str, headers: dict, query_para
         for alg, val in checksums.items():
             SubElement(cks, f"Checksum{alg}").text = val
         if checksums:
-            SubElement(cks, "ChecksumType").text = "COMPOSITE" if record.get("parts") else "FULL_OBJECT"
+            SubElement(cks, "ChecksumType").text = record.get("checksum_type") or "FULL_OBJECT"
     if "ObjectParts" in requested:
         _append_object_parts(root, record, headers)
     if "StorageClass" in requested:
@@ -6518,11 +6304,8 @@ def _object_record_from_version(v: dict) -> dict:
 def _version_entry_from_record(obj: dict, version_id: str, data) -> dict:
     """A version-index entry projected from a current-object record.
 
-    With S3_PERSIST the body lives on disk (the object file while current, a
-    ``.versions`` file once displaced; ``_version_body`` reads whichever holds
-    it), so the entry keeps metadata only. Holding ``data`` here pinned every
-    version of every object on the heap although the object itself was spilled
-    (BD-3073: a versioned 794 MiB bucket stayed resident under S3_PERSIST=1)."""
+    Under S3_PERSIST the body stays on disk, where ``_version_body`` reads it; holding it here
+    kept every version of every object on the heap (BD-3073)."""
     return {
         "version_id": version_id,
         "last_modified": obj["last_modified"],
@@ -6682,6 +6465,23 @@ def _replication_destination(bucket_name: str, key: str, rule: dict, role: str):
     return dest_name, dest_account, dest_bucket
 
 
+def _replica_kms_key(obj: dict, rule: dict) -> tuple[str | None, bool]:
+    """The key an SSE-KMS source's replica is encrypted under, as ``(ReplicaKmsKeyID | None, usable)``.
+    ``usable`` is False when KMS refuses the key as disabled, pending deletion or pending import, looked up in
+    the key's own account and Region (recorded on AWS, us-east-2: the replica's key is the rule's ReplicaKmsKeyID,
+    and a disabled or pending-deletion key turns the source FAILED with no replica written)."""
+    key_ref = ((rule.get("Destination") or {}).get("EncryptionConfiguration") or {}).get("ReplicaKmsKeyID")
+    sse = _stored_sse_headers(obj).get("x-amz-server-side-encryption")
+    if not key_ref or sse != "aws:kms":
+        return None, True
+    from ministack.services.kms import resolve_key_for_s3
+
+    spec = parse_arn(key_ref)  # PutBucketReplication stores only a KMS key or alias ARN
+    with request_scope(spec.account_id, spec.region):
+        err = resolve_key_for_s3(key_ref)[1]
+    return key_ref, not err or err[0] not in ("KMS.DisabledException", "KMS.KMSInvalidStateException")
+
+
 def _maybe_replicate_delete_marker(bucket_name: str, key: str) -> None:
     """Replicate a delete marker the way AWS does: always for a V1 rule (no
     ``Filter``), and for a V2 rule only with ``DeleteMarkerReplication`` Enabled
@@ -6720,14 +6520,16 @@ def _maybe_replicate(bucket_name: str, key: str, obj: dict, data, tags: dict | N
     source FAILED, which is how AWS reports a replica it could not write.
     A destination owned by another account also requires the destination's
     bucket policy to grant the replication role; otherwise AWS fails the
-    replica the same way. ``tags`` are the tags the write stores, matched
-    against tag-filtered rules.
+    replica the same way. An SSE-KMS source fails too when KMS refuses the
+    rule's ``ReplicaKmsKeyID`` (disabled or pending deletion). ``tags`` are
+    the tags the write stores, matched against tag-filtered rules.
     """
     rule, role = _replication_rule_for(bucket_name, key, tags)
     if rule is None:
         return
     target = _replication_destination(bucket_name, key, rule, role)
-    if target is None:
+    replica_key, key_usable = _replica_kms_key(obj, rule)
+    if target is None or not key_usable:
         obj["replication_status"] = "FAILED"
         return
     dest_name, dest_account, dest_bucket = target
@@ -6737,6 +6539,9 @@ def _maybe_replicate(bucket_name: str, key: str, obj: dict, data, tags: dict | N
     replica["replication_status"] = "REPLICA"
     replica.pop("version_id", None)
     replica.pop("_replica", None)
+    # An SSE-KMS replica is encrypted with the rule's ReplicaKmsKeyID, not the source object's key.
+    if replica_key:
+        replica["preserved_headers"][_SSE_KMS_KEY_HEADER] = replica_key
     if dest.get("StorageClass"):
         replica["storage_class"] = dest["StorageClass"]
     prior = dest_bucket["objects"].get(key)
@@ -8899,6 +8704,120 @@ def _delete_bucket_replication(bucket_name: str):
 
 
 # ---------------------------------------------------------------------------
+# Bucket Intelligent-Tiering configurations
+# ---------------------------------------------------------------------------
+
+_INTELLIGENT_TIERING_DAYS = {"ARCHIVE_ACCESS": 90, "DEEP_ARCHIVE_ACCESS": 180}
+_CONFIG_ID_RE = re.compile(r"^[a-zA-Z0-9\-_.]+$")
+
+
+def _no_such_configuration() -> tuple:
+    return _error("NoSuchConfiguration", "The specified configuration does not exist.", 404)
+
+
+def _put_bucket_intelligent_tiering(bucket_name: str, body: bytes, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config_id = _qp(query_params, "id")
+    try:
+        root = fromstring(body)
+    except Exception:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    status = _child_text(root, "Status")
+    tier_els = [c for c in root if _local_tag(c) == "Tiering"]
+    if _child_text(root, "Id") != config_id or status not in ("Enabled", "Disabled") or not tier_els:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    tierings = []
+    for tier_el in tier_els:
+        tier, days = _child_text(tier_el, "AccessTier"), _child_text(tier_el, "Days")
+        if tier not in _INTELLIGENT_TIERING_DAYS or not days.strip().lstrip("-").isdigit():
+            return _error("MalformedXML", _MALFORMED_XML, 400)
+        tierings.append({"AccessTier": tier, "Days": int(days)})
+    rule_filter = None
+    filter_el = _child(root, "Filter")
+    if filter_el is not None:
+        rule_filter = _parse_replication_filter(filter_el)
+        if len(rule_filter) != 1:
+            return _error("MalformedXML", _MALFORMED_XML, 400)
+        and_op = rule_filter.get("And")
+        if and_op is not None and ("Prefix" in and_op) + len(and_op.get("Tags", [])) < 2:
+            return _error("InvalidAnd", "Number of Prefixes and Tags combined cannot be less than 2. "
+                          "And cannot contain less than 2 elements.", 400)
+    if not 0 < len(config_id) <= 64:
+        return _error("InvalidConfigId",
+                      "Config Id should be more than 1 character and less than 64 characters in length.", 400)
+    if not _CONFIG_ID_RE.match(config_id):
+        return _error("InvalidConfigId", "Config Id does not match the pattern ^[a-zA-Z0-9\\-_.]+$", 400)
+    days_by_tier: dict = {}
+    for tiering in tierings:
+        tier, days = tiering["AccessTier"], tiering["Days"]
+        if tier in days_by_tier:
+            return _error("InvalidAccessTier", "All Access Tiers in a configuration must be unique. "
+                          f"Found duplicate entry for {tier}.", 400)
+        if days < _INTELLIGENT_TIERING_DAYS[tier]:
+            return _error("InvalidAccessTier", f"Days specified in {tier} tier should not be less than "
+                          f"{_INTELLIGENT_TIERING_DAYS[tier]}.", 400)
+        if days > 730:
+            return _error("InvalidAccessTier", f"Days specified in {tier} tier should not be more than 730.", 400)
+        days_by_tier[tier] = days
+    if days_by_tier.get("DEEP_ARCHIVE_ACCESS", 731) <= days_by_tier.get("ARCHIVE_ACCESS", 0):
+        return _error("InvalidAccessTier", "Days specified in DEEP_ARCHIVE_ACCESS should be greater than "
+                      "days specified in ARCHIVE_ACCESS", 400)
+    config = {"Id": config_id, "Status": status, "Tierings": tierings}
+    if rule_filter is not None:
+        config["Filter"] = rule_filter
+    _bucket_intelligent_tiering[bucket_name] = {**_bucket_intelligent_tiering.get(bucket_name, {}),
+                                                config_id: config}
+    return 204, {}, b""
+
+
+def _intelligent_tiering_xml(parent, config: dict) -> None:
+    SubElement(parent, "Id").text = config["Id"]
+    if "Filter" in config:
+        _replication_filter_xml(SubElement(parent, "Filter"), config["Filter"])
+    SubElement(parent, "Status").text = config["Status"]
+    for tiering in config["Tierings"]:
+        tier_el = SubElement(parent, "Tiering")
+        SubElement(tier_el, "AccessTier").text = tiering["AccessTier"]
+        SubElement(tier_el, "Days").text = str(tiering["Days"])
+
+
+def _get_bucket_intelligent_tiering(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config = _bucket_intelligent_tiering.get(bucket_name, {}).get(_qp(query_params, "id"))
+    if config is None:
+        return _no_such_configuration()
+    root = Element("IntelligentTieringConfiguration", xmlns=S3_NS)
+    _intelligent_tiering_xml(root, config)
+    return 200, {}, _xml_body(root)
+
+
+def _list_bucket_intelligent_tiering(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    # No listing is ever truncated, so no token we accept exists.
+    if "continuation-token" in query_params:
+        return _error("MalformedContinuationToken", "The continuation-token you provided invalid.", 400)
+    root = Element("ListIntelligentTieringConfigurationsResult", xmlns=S3_NS)
+    SubElement(root, "IsTruncated").text = "false"
+    configs = _bucket_intelligent_tiering.get(bucket_name, {})
+    for config_id in sorted(configs):
+        _intelligent_tiering_xml(SubElement(root, "IntelligentTieringConfiguration"), configs[config_id])
+    return 200, {}, _xml_body(root)
+
+
+def _delete_bucket_intelligent_tiering(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    configs = dict(_bucket_intelligent_tiering.get(bucket_name, {}))
+    if configs.pop(_qp(query_params, "id"), None) is None:
+        return _no_such_configuration()
+    _bucket_intelligent_tiering[bucket_name] = configs
+    return 204, {}, b""
+
+
+# ---------------------------------------------------------------------------
 # List objects
 # ---------------------------------------------------------------------------
 
@@ -9276,6 +9195,20 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     checksum_algorithm, csum_err = _resolve_multipart_checksum_algorithm(headers)
     if csum_err:
         return csum_err
+    checksum_type = (headers.get("x-amz-checksum-type") or "").upper() or None
+    if checksum_type and not checksum_algorithm:
+        return _error("InvalidRequest",
+                      "The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header.", 400)
+    if checksum_type == "FULL_OBJECT" and checksum_algorithm not in (None, "CRC32", "CRC32C", "CRC64NVME"):
+        return _error("InvalidRequest", f"The FULL_OBJECT checksum type cannot be used with the "
+                                        f"{checksum_algorithm.lower()} checksum algorithm.", 400)
+    if checksum_algorithm == "CRC64NVME":
+        if checksum_type == "COMPOSITE":
+            return _error("InvalidRequest",
+                          "The COMPOSITE checksum type cannot be used with the crc64nvme checksum algorithm.", 400)
+        checksum_type = "FULL_OBJECT"
+    elif checksum_algorithm:
+        checksum_type = checksum_type or "COMPOSITE"
 
     # x-amz-tagging is validated here, as PutObject does, and stored on the
     # upload until CompleteMultipartUpload cuts the object's version.
@@ -9309,6 +9242,7 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
         "kms_key": sse_headers.get(_SSE_KMS_KEY_HEADER),
         "storage_class": storage_class,
         "checksum_algorithm": checksum_algorithm,
+        "checksum_type": checksum_type if checksum_algorithm else None,
         "tags": tags,
         "lock_headers": {h: headers[h] for h in _OBJECT_LOCK_HEADERS if headers.get(h)},
         "canned_acl": canned_acl,
@@ -9325,7 +9259,7 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     csum_headers = {}
     if checksum_algorithm:
         csum_headers["x-amz-checksum-algorithm"] = checksum_algorithm
-        csum_headers["x-amz-checksum-type"] = "COMPOSITE"
+        csum_headers["x-amz-checksum-type"] = checksum_type
     return (200, {"Content-Type": "application/xml", **sse_headers, **csum_headers}, _xml_body(root))
 
 
@@ -9641,13 +9575,17 @@ def _complete_multipart_upload(
                 f"/{bucket_name}/{key}",
             )
 
-    composite = _composite_checksum(checksum_algorithm, part_digests)
+    full_object = upload.get("checksum_type") == "FULL_OBJECT"
+    if full_object:
+        composite = _compute_s3_checksum(checksum_algorithm, b"".join(combined_parts))
+    else:
+        composite = _composite_checksum(checksum_algorithm, part_digests)
     if checksum_algorithm:
         requested = (headers or {}).get(f"x-amz-checksum-{checksum_algorithm.lower()}")
         if requested and requested != composite:
             return _error(
                 "BadDigest",
-                f"The {checksum_algorithm} you specified did not match the " f"calculated checksum.",
+                f"The {checksum_algorithm.lower()} you specified did not match the calculated checksum.",
                 400,
                 f"/{bucket_name}/{key}",
             )
@@ -9668,7 +9606,7 @@ def _complete_multipart_upload(
         "storage_class": upload.get("storage_class") or "STANDARD",
         "parts": part_records,
         "checksums": {checksum_algorithm: composite} if composite else {},
-        "checksum_type": "COMPOSITE" if composite else None,
+        "checksum_type": ("FULL_OBJECT" if full_object else "COMPOSITE") if composite else None,
     }
     prior_obj = bucket["objects"].get(key)
     bucket["objects"][key] = obj
@@ -9732,7 +9670,7 @@ def _complete_multipart_upload(
     SubElement(root, "ETag").text = final_etag
     if composite:
         SubElement(root, f"Checksum{checksum_algorithm}").text = composite
-        SubElement(root, "ChecksumType").text = "COMPOSITE"
+        SubElement(root, "ChecksumType").text = obj["checksum_type"]
     response = (200, resp_headers, _xml_body(root))
     # Retain the response so an idempotent retry (same upload id) replays it
     # rather than 404ing; the versioning block above is NOT re-run on replay,
@@ -9881,11 +9819,15 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
         SubElement(p, "LastModified").text = part.get("last_modified", now_iso())
         SubElement(p, "ETag").text = part["etag"]
         SubElement(p, "Size").text = str(part["size"])
-        for alg, value in (part.get("checksums") or {}).items():
-            SubElement(p, f"Checksum{alg}").text = value
+        if upload.get("checksum_algorithm"):
+            for alg, value in (part.get("checksums") or {}).items():
+                SubElement(p, f"Checksum{alg}").text = value
 
     page = sorted_parts[:max_parts]
     SubElement(root, "NextPartNumberMarker").text = str(page[-1] if page else 0)
+    if upload.get("checksum_algorithm"):
+        SubElement(root, "ChecksumAlgorithm").text = upload["checksum_algorithm"]
+        SubElement(root, "ChecksumType").text = upload.get("checksum_type") or "COMPOSITE"
 
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
 
@@ -11273,12 +11215,12 @@ def handle_object_lambda_control(method: str, path: str, headers: dict, body: by
 def reset():
     """Wipe all in-memory state (used by /_ministack/reset)."""
     global _buckets, _bucket_policies, _bucket_notifications, _bucket_tags
-    global _bucket_versioning, _bucket_encryption, _bucket_lifecycle
-    global _bucket_intelligent_tiering, _bucket_cors
+    global _bucket_versioning, _bucket_encryption, _bucket_lifecycle, _bucket_cors
     global _bucket_acl, _bucket_websites, _bucket_logging_config
     global _bucket_accelerate_config, _bucket_request_payment_config
     global _object_tags, _multipart_uploads, _object_versions, _object_acl, _object_annotations, _removed_versions
     global _bucket_object_lock, _bucket_replication, _object_retention, _object_legal_hold
+    global _bucket_intelligent_tiering
     for d in (
         _buckets,
         _bucket_policies,
@@ -11287,7 +11229,6 @@ def reset():
         _bucket_versioning,
         _bucket_encryption,
         _bucket_lifecycle,
-        _bucket_intelligent_tiering,
         _bucket_cors,
         _bucket_acl,
         _bucket_websites,
@@ -11301,6 +11242,7 @@ def reset():
         _completed_multipart_uploads,
         _bucket_object_lock,
         _bucket_replication,
+        _bucket_intelligent_tiering,
         _object_retention,
         _object_legal_hold,
         _object_versions,

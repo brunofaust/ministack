@@ -81,7 +81,7 @@ def _read_sqs_queue(physical_id, props):
 
 
 def _read_ssm_parameter(physical_id, props):
-    record = _ssm._parameters.get(physical_id)
+    record = _ssm._lookup_parameter(physical_id)[1]
     if record is None:
         return None
     out = {
@@ -189,7 +189,7 @@ def _read_log_group(physical_id, props):
 
 
 def _read_secret(physical_id, props):
-    secret = _sm._secrets.get(physical_id)
+    _key, secret = _sm._resolve(physical_id)
     if secret is None:
         return None
     return {
