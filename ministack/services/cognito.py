@@ -2924,6 +2924,8 @@ def _run_idp_handler(handler, action: str, data: dict):
         return handler(data)
     except (_PreTokenRejected, _PreTokenUnavailable) as e:
         return _pretoken_error(e)
+    except (_CustomMessageRejected, _CustomMessageInvalid) as e:
+        return _custom_message_error(e)
     except _PostAuthenticationInvalid as e:
         return error_response_json("InvalidLambdaResponseException", str(e), 400)
 
@@ -4549,7 +4551,8 @@ def _custom_message_error(exc):
 
 def _apply_custom_message_trigger(pool: dict, trigger_source: str, username: str,
                                   user_attrs: dict, client_metadata=None,
-                                  username_parameter: str = "{username}") -> dict:
+                                  username_parameter: str | None = "{username}",
+                                  client_id: str | None = None) -> dict:
     """Invoke the pool's CustomMessage Lambda and return its ``response`` block.
 
     Fail-closed like AWS, where a CustomMessage Lambda that throws fails the
@@ -4568,7 +4571,7 @@ def _apply_custom_message_trigger(pool: dict, trigger_source: str, username: str
         "userName": username or "",
         "callerContext": {
             "awsSdkVersion": "aws-sdk-unknown-unknown",
-            "clientId": "CLIENT_ID_NOT_APPLICABLE",
+            "clientId": client_id or "CLIENT_ID_NOT_APPLICABLE",
         },
         "request": {
             "userAttributes": {k: v for k, v in (user_attrs or {}).items()
@@ -4635,6 +4638,33 @@ def _deliver_invitation_email(pool, username, attr_dict, subject, body, sender=N
     )
 
 
+# The code emails whose text a CustomMessage Lambda may replace, by the trigger name their caller gives.
+_CUSTOM_MESSAGE_CODE_TRIGGERS = frozenset({"SignUp", "ResendCode", "ForgotPassword"})
+# AWS discards a longer emailMessage without an error and sends the default message.
+_CUSTOM_MESSAGE_MAX_CHARS = 20_000
+
+
+def _custom_code_message(pool, attr_dict, sender) -> tuple:
+    """The (subject, body) templates a CustomMessage Lambda returns for a code email, None where it sets none.
+
+    Raises ``_CustomMessageRejected`` when the Lambda fails, and
+    ``_CustomMessageInvalid`` when its ``emailMessage`` has no code placeholder.
+    """
+    if not sender or sender["trigger"] not in _CUSTOM_MESSAGE_CODE_TRIGGERS:
+        return None, None
+    custom = _apply_custom_message_trigger(
+        pool, f"CustomMessage_{sender['trigger']}", sender["user_name"],
+        {**attr_dict, "cognito:user_status": sender["user_status"]},
+        sender.get("client_metadata"), username_parameter=None, client_id=sender.get("client_id"),
+    )
+    body = custom.get("emailMessage")
+    if body and len(body) > _CUSTOM_MESSAGE_MAX_CHARS:
+        return None, None
+    if body and "{####}" not in body:
+        raise _CustomMessageInvalid("CustomMessage emailMessage must contain {####}.")
+    return custom.get("emailSubject"), body
+
+
 def _send_verification_email(pool, username, attr_dict, code, attribute_name="email", sender=None, by_link=None):
     email = (attr_dict or {}).get("email")
     if not email:
@@ -4648,6 +4678,8 @@ def _send_verification_email(pool, username, attr_dict, code, attribute_name="em
             "DefaultEmailOption"
         ) == "CONFIRM_WITH_LINK"
     subject_tpl, body_tpl = _resolve_verification_template(pool, by_link=by_link)
+    custom_subject, custom_body = _custom_code_message(pool, attr_dict, sender)
+    subject_tpl, body_tpl = custom_subject or subject_tpl, custom_body or body_tpl
     display = _template_username(pool, username, attr_dict)
     subject = _expand_template(subject_tpl, display, code)
     body = _expand_template(body_tpl, display, code)

@@ -8001,6 +8001,93 @@ def test_cognito_custom_message_failure_fails_admin_create_user(cognito_idp, lam
         lam.delete_function(FunctionName=fname)
 
 
+_CUSTOM_CODE_HANDLER = (
+    "def handler(event, context):\n"
+    "    p = event['request']\n"
+    "    kind = (p.get('clientMetadata') or {}).get('kind', 'ok')\n"
+    "    if kind == 'boom':\n"
+    "        raise Exception('custom message failed')\n"
+    "    if kind == 'silent':\n"
+    "        return event\n"
+    "    assert p['usernameParameter'] is None\n"
+    "    source = event['triggerSource']\n"
+    "    event['response']['emailSubject'] = source\n"
+    "    event['response']['emailMessage'] = {\n"
+    "        'ok': p['userAttributes']['email'] + ' code ' + p['codeParameter'],\n"
+    "        'no-code': 'nothing to enter',\n"
+    "        'too-long': p['codeParameter'] + 'x' * 20001,\n"
+    "    }[kind]\n"
+    "    return event\n"
+)
+
+
+def _custom_code_client(cognito_idp, lam):
+    pid, fname = _custom_message_pool(cognito_idp, lam, _CUSTOM_CODE_HANDLER, AutoVerifiedAttributes=["email"])
+    client = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
+    return pid, fname, client
+
+
+def _sign_up(cognito_idp, client, email, kind="ok"):
+    return cognito_idp.sign_up(
+        ClientId=client, Username=email.split("@")[0], Password="TempPw1!aa",
+        UserAttributes=[{"Name": "email", "Value": email}], ClientMetadata={"kind": kind})
+
+
+def test_cognito_custom_message_replaces_code_emails(cognito_idp, lam):
+    """SignUp, ResendConfirmationCode and ForgotPassword send the Lambda's text with the real code, which works."""
+    pid, fname, client = _custom_code_client(cognito_idp, lam)
+    try:
+        email = f"cc-{_uuid_mod.uuid4().hex[:8]}@example.com"
+        name = email.split("@")[0]
+        _sign_up(cognito_idp, client, email)
+        cognito_idp.resend_confirmation_code(ClientId=client, Username=name)
+        sent = _messages_to(email, "CognitoVerificationMessage")
+        assert [m["Subject"] for m in sent] == ["CustomMessage_SignUp", "CustomMessage_ResendCode"]
+        prefix, code = (sent[1]["BodyText"] or sent[1]["BodyHtml"]).rsplit(" ", 1)
+        assert prefix == f"{email} code"
+        cognito_idp.confirm_sign_up(ClientId=client, Username=name, ConfirmationCode=code)
+
+        cognito_idp.forgot_password(ClientId=client, Username=name)
+        reset = _messages_to(email, "CognitoVerificationMessage")[-1]
+        assert reset["Subject"] == "CustomMessage_ForgotPassword"
+        cognito_idp.confirm_forgot_password(
+            ClientId=client, Username=name, Password="NewPw1!aa",
+            ConfirmationCode=(reset["BodyText"] or reset["BodyHtml"]).rsplit(" ", 1)[1])
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.parametrize("kind", ["silent", "too-long"])
+def test_cognito_custom_message_keeps_the_default_code_email(cognito_idp, lam, kind):
+    """A Lambda that sets no text, or one over 20,000 characters, leaves the default message."""
+    pid, fname, client = _custom_code_client(cognito_idp, lam)
+    try:
+        email = f"cd-{_uuid_mod.uuid4().hex[:8]}@example.com"
+        _sign_up(cognito_idp, client, email, kind)
+        [message] = _messages_to(email, "CognitoVerificationMessage")
+        assert message["Subject"] == "Your verification code"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.parametrize(("kind", "error"), [
+    ("boom", "UserLambdaValidationException"), ("no-code", "InvalidLambdaResponseException")])
+def test_cognito_custom_message_failure_fails_the_code_request(cognito_idp, lam, kind, error):
+    """A throwing Lambda, or a message without the code, fails the call and sends nothing."""
+    pid, fname, client = _custom_code_client(cognito_idp, lam)
+    try:
+        email = f"cf-{_uuid_mod.uuid4().hex[:8]}@example.com"
+        with pytest.raises(ClientError) as exc:
+            _sign_up(cognito_idp, client, email, kind)
+        assert exc.value.response["Error"]["Code"] == error
+        assert _messages_to(email, "CognitoVerificationMessage") == []
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+        lam.delete_function(FunctionName=fname)
+
+
 def test_cognito_custom_message_without_required_placeholders_is_rejected(cognito_idp, lam):
     """An emailMessage missing {username} or {####} fails AdminCreateUser with
     InvalidLambdaResponseException and leaves no user behind."""

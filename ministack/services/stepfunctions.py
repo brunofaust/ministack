@@ -2174,6 +2174,12 @@ def _execute_task(state_def, raw_input, execution, ctx):
     resource = state_def.get("Resource", "")
     is_callback = ".waitForTaskToken" in resource
     query_language = _state_query_language(state_def, ctx)
+    if "TimeoutSecondsPath" in state_def:
+        path = state_def["TimeoutSecondsPath"]
+        timeout = _resolve_path_or_ctx(path, _apply_input_path(state_def, raw_input, ctx), ctx)
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+            raise _ExecutionError("States.Runtime", f"TimeoutSecondsPath '{path}' does not select a positive integer")
+        state_def = {**state_def, "TimeoutSeconds": timeout}
 
     # SFN mock config — return canned response if configured (AWS SFN Local format)
     _mock_throw = None

@@ -3756,6 +3756,35 @@ def test_sfn_task_timeout_seconds_applies_to_lambda_invoke(sfn, lam):
     assert json.loads(desc["output"]) == "timed-out"
 
 
+@pytest.mark.parametrize(("limit", "output"), [(1, "timed-out"), ("soon", "refused")])
+def test_sfn_task_timeout_seconds_path_reads_the_limit_from_the_input(sfn, sqs, limit, output):
+    """TimeoutSecondsPath bounds the task by the input's value; a value that is not a positive integer fails the state."""
+    name = f"sfn-timeout-path-{_uuid_mod.uuid4().hex[:8]}"
+    queue_url = sqs.create_queue(QueueName=name)["QueueUrl"]
+    definition = json.dumps({
+        "StartAt": "Wait",
+        "States": {
+            "Wait": {
+                "Type": "Task",
+                "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+                "Parameters": {"QueueUrl": queue_url, "MessageBody": {"token.$": "$$.Task.Token"}},
+                "TimeoutSecondsPath": "$.limit",
+                "Catch": [{"ErrorEquals": ["States.Timeout"], "Next": "TimedOut"}],
+                "End": True,
+            },
+            "TimedOut": {"Type": "Pass", "Result": "timed-out", "End": True},
+        },
+    })
+    sm = sfn.create_state_machine(name=name, definition=definition, roleArn="arn:aws:iam::000000000000:role/R")
+    ex = sfn.start_execution(stateMachineArn=sm["stateMachineArn"], input=json.dumps({"limit": limit}))
+
+    desc = _wait_sfn(sfn, ex["executionArn"])
+    if output == "refused":
+        assert (desc["status"], desc["error"]) == ("FAILED", "States.Runtime")
+    else:
+        assert (desc["status"], json.loads(desc["output"])) == ("SUCCEEDED", output)
+
+
 def test_sfn_definition_timeout_seconds_times_out_the_execution(sfn):
     """An execution that runs past the definition's TimeoutSeconds ends TIMED_OUT, as captured on AWS."""
     name = f"sfn-exec-timeout-{_uuid_mod.uuid4().hex[:8]}"

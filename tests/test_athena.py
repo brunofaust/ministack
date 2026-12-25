@@ -1827,3 +1827,24 @@ def test_athena_query_results_render_like_athena(athena):
         if athena_type is not None:
             assert (column["Type"], column["Precision"], column["Scale"], column["CaseSensitive"]) == (
                 athena_type, precision, scale, athena_type == "varchar"), column["Name"]
+
+
+def test_athena_json_extract_scalar(athena):
+    """json_extract_scalar reads a scalar as text; an object, an array, a JSON null and a missing path are NULL."""
+    document = '{"s": "x", "n": 5, "b": true, "o": {"k": 1}, "a": [1], "z": null}'
+    select = ", ".join(f"json_extract_scalar('{document}', '$.{key}') AS {key}" for key in ("s", "n", "b", "o", "a", "z", "gone"))
+    query_id = athena.start_query_execution(QueryString=f"SELECT {select}")["QueryExecutionId"]
+    execution = _finish(athena, query_id)
+    assert execution["Status"]["State"] == "SUCCEEDED", execution["Status"]
+    _, row = athena.get_query_results(QueryExecutionId=query_id)["ResultSet"]["Rows"]
+    assert row["Data"] == [{"VarCharValue": "x"}, {"VarCharValue": "5"}, {"VarCharValue": "true"}, {}, {}, {}, {}]
+
+
+def test_athena_arbitrary_skips_nulls(athena):
+    """arbitrary returns a non-null value of the group when there is one."""
+    query = "SELECT arbitrary(v) AS v FROM (VALUES (1, NULL), (1, 'done'), (2, NULL)) AS t (g, v) GROUP BY g ORDER BY g"
+    query_id = athena.start_query_execution(QueryString=query)["QueryExecutionId"]
+    execution = _finish(athena, query_id)
+    assert execution["Status"]["State"] == "SUCCEEDED", execution["Status"]
+    rows = athena.get_query_results(QueryExecutionId=query_id)["ResultSet"]["Rows"]
+    assert [row["Data"] for row in rows[1:]] == [[{"VarCharValue": "done"}], [{}]]
