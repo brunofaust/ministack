@@ -1838,3 +1838,13 @@ def test_athena_json_extract_scalar(athena):
     assert execution["Status"]["State"] == "SUCCEEDED", execution["Status"]
     _, row = athena.get_query_results(QueryExecutionId=query_id)["ResultSet"]["Rows"]
     assert row["Data"] == [{"VarCharValue": "x"}, {"VarCharValue": "5"}, {"VarCharValue": "true"}, {}, {}, {}, {}]
+
+
+def test_athena_arbitrary_skips_nulls(athena):
+    """arbitrary returns a non-null value of the group when there is one."""
+    query = "SELECT arbitrary(v) AS v FROM (VALUES (1, NULL), (1, 'done'), (2, NULL)) AS t (g, v) GROUP BY g ORDER BY g"
+    query_id = athena.start_query_execution(QueryString=query)["QueryExecutionId"]
+    execution = _finish(athena, query_id)
+    assert execution["Status"]["State"] == "SUCCEEDED", execution["Status"]
+    rows = athena.get_query_results(QueryExecutionId=query_id)["ResultSet"]["Rows"]
+    assert [row["Data"] for row in rows[1:]] == [[{"VarCharValue": "done"}], [{}]]
