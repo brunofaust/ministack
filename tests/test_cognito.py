@@ -497,7 +497,7 @@ def test_cognito_password_auth_reset_required_user_is_refused_until_reset(cognit
     assert "AccessToken" in sign_in("IvyPass2!")["AuthenticationResult"]
 
 def test_cognito_signup_and_confirm(cognito_idp):
-    pid = cognito_idp.create_user_pool(PoolName="SignupPool")["UserPool"]["Id"]
+    pid = cognito_idp.create_user_pool(PoolName="SignupPool", AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
     cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="SignupApp")["UserPoolClient"]["ClientId"]
 
     resp = cognito_idp.sign_up(
@@ -541,8 +541,9 @@ def test_cognito_forgot_password_and_confirm(cognito_idp):
     assert "AuthenticationResult" in auth
 
 
-def test_cognito_confirmation_codes_checked_under_auth(monkeypatch):
-    _, call = _idp_in_process(monkeypatch, auth=True)
+@pytest.mark.parametrize("auth", [True, False])
+def test_cognito_confirmation_codes_checked(monkeypatch, auth):
+    _, call = _idp_in_process(monkeypatch, auth=auth)
     pid, cid, _ = _password_client_with_users(call, "alice", "bob")
     mismatch = ("CodeMismatchException", "Invalid verification code provided, please try again.")
     expired = ("ExpiredCodeException", "Invalid code provided, please request a code again.")
@@ -572,19 +573,51 @@ def test_cognito_confirmation_codes_checked_under_auth(monkeypatch):
     assert reset("bob", "000000") == mismatch
     assert reset("bob", "000000", password="weak") == mismatch
     assert "AuthenticationResult" in sign_in("bob", "Passw0rd!")
+    assert reset("bob", "654321", password="weak")[0] == "InvalidPasswordException"
+    tokens = sign_in("bob", "Passw0rd!")["AuthenticationResult"]
+    assert "AuthenticationResult" in call("InitiateAuth", ClientId=cid, AuthFlow="REFRESH_TOKEN_AUTH",
+                                          AuthParameters={"REFRESH_TOKEN": tokens["RefreshToken"]})
     assert reset("bob", "654321") == {}
+    assert sign_in("bob", "Passw0rd!")[0] == "NotAuthorizedException"
     assert "AuthenticationResult" in sign_in("bob", "Passw0rd!2")
     assert reset("bob", "654321") == expired
 
 
-def test_cognito_confirmation_codes_not_checked_without_auth(monkeypatch):
-    _, call = _idp_in_process(monkeypatch, auth=False)
-    pid, cid, _ = _password_client_with_users(call, "alice")
-    call("SignUp", ClientId=cid, Username="carol", Password="Passw0rd!")
-    assert call("ConfirmSignUp", ClientId=cid, Username="carol", ConfirmationCode="000000") == {}
-    assert call("AdminGetUser", UserPoolId=pid, Username="carol")["UserStatus"] == "CONFIRMED"
-    assert call("ConfirmForgotPassword", ClientId=cid, Username="alice", ConfirmationCode="000000",
-                Password="Passw0rd!2") == {}
+@pytest.mark.parametrize("admin", [True, False])
+@pytest.mark.parametrize("auth", [True, False])
+def test_cognito_new_password_challenge_checks_session_and_password(monkeypatch, auth, admin):
+    mod, call = _idp_in_process(monkeypatch, auth=auth)
+    monkeypatch.setattr(mod, "_challenge_sessions", {})
+    pid, cid, _ = _password_client_with_users(call)
+    for name in ("alice", "bob"):
+        call("AdminCreateUser", UserPoolId=pid, Username=name, TemporaryPassword="Temp0rary!", MessageAction="SUPPRESS")
+
+    def sign_in(name, password):
+        return call("InitiateAuth", ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                    AuthParameters={"USERNAME": name, "PASSWORD": password})
+
+    def answer(session, password="Passw0rd!2", name="alice"):
+        request = {"ClientId": cid, "ChallengeName": "NEW_PASSWORD_REQUIRED", "Session": session,
+                   "ChallengeResponses": {"USERNAME": name, "NEW_PASSWORD": password}}
+        return (call("AdminRespondToAuthChallenge", UserPoolId=pid, **request) if admin
+                else call("RespondToAuthChallenge", **request))
+
+    invalid = ("NotAuthorizedException", "Invalid session for the user, session can only be used once.")
+    session = sign_in("alice", "Temp0rary!")["Session"]
+    assert answer("forged-session-of-some-length") == invalid
+    assert answer(sign_in("bob", "Temp0rary!")["Session"]) == invalid
+    assert answer(session, "weak")[0] == "InvalidPasswordException"
+    assert call("AdminGetUser", UserPoolId=pid, Username="alice")["UserStatus"] == "FORCE_CHANGE_PASSWORD"
+    assert "AuthenticationResult" in answer(session)
+    assert call("AdminGetUser", UserPoolId=pid, Username="alice")["UserStatus"] == "CONFIRMED"
+    assert answer(session) == invalid
+    assert sign_in("alice", "Temp0rary!")[0] == "NotAuthorizedException"
+    assert "AuthenticationResult" in sign_in("alice", "Passw0rd!2")
+
+    late = sign_in("bob", "Temp0rary!")["Session"]
+    mod._challenge_sessions[late]["expires_at"] = 0
+    assert answer(late, name="bob") == (
+        "NotAuthorizedException", "Invalid session for the user, session is expired.")
 
 
 def test_cognito_admin_update_user_attributes(cognito_idp):
@@ -11481,12 +11514,12 @@ def test_cognito_prevent_user_existence_errors_masks_confirm_forgot_password(cog
 
 
 def test_cognito_prevent_user_existence_errors_masks_confirm_sign_up(cognito_idp):
-    """ConfirmSignUp for an unknown username looks like a bad code too."""
+    """ConfirmSignUp for an unknown username looks like one whose code has expired."""
     _pid, cid = _pool_with_client(cognito_idp, "ENABLED")
 
     with pytest.raises(ClientError) as exc:
         cognito_idp.confirm_sign_up(ClientId=cid, Username="unknown@example.test", ConfirmationCode="000000")
-    assert exc.value.response["Error"]["Code"] == "CodeMismatchException"
+    assert exc.value.response["Error"]["Code"] == "ExpiredCodeException"
 
 
 def test_cognito_prevent_user_existence_errors_delivery_details_identical(cognito_idp):
@@ -12513,8 +12546,10 @@ def test_cognito_secret_hash_dispatch_prevents_side_effects(monkeypatch, action,
         hash_container, hash_key = payload["AuthParameters"], "SECRET_HASH"
     elif action.endswith("RespondToAuthChallenge"):
         mod._user_pools[pid]["_users"]["existing"]["UserStatus"] = "FORCE_CHANGE_PASSWORD"
+        session, stored = mod._create_challenge_session(pid, cid, "existing")
+        stored["challenge_name"] = "NEW_PASSWORD_REQUIRED"
         payload.update({
-            "ChallengeName": "NEW_PASSWORD_REQUIRED", "Session": "test-session",
+            "ChallengeName": "NEW_PASSWORD_REQUIRED", "Session": session,
             "ChallengeResponses": {"USERNAME": "existing", "NEW_PASSWORD": "Changed1!"},
         })
         hash_container, hash_key = payload["ChallengeResponses"], "SECRET_HASH"
@@ -14111,11 +14146,11 @@ def test_phone_number_auto_verification_needs_sms_configuration(cognito_idp):
 
 
 @pytest.mark.auth_contract
-def test_confirm_sign_up_verifies_the_email_and_resend_needs_auto_verification(auth_enabled, cognito_idp):
+def test_confirm_sign_up_verifies_the_email_and_resend_needs_auto_verification(cognito_idp):
     verifying = cognito_idp.create_user_pool(PoolName=f"confirm-{_uuid_mod.uuid4().hex[:8]}", AutoVerifiedAttributes=["email"])["UserPool"]["Id"]
     plain = cognito_idp.create_user_pool(PoolName=f"plain-{_uuid_mod.uuid4().hex[:8]}")["UserPool"]["Id"]
     try:
-        for pid, verified_after in ((verifying, "true"), (plain, "false")):
+        for pid in (verifying, plain):
             cid = cognito_idp.create_user_pool_client(UserPoolId=pid, ClientName="app")["UserPoolClient"]["ClientId"]
             email = f"confirm-{_uuid_mod.uuid4().hex[:8]}@example.com"
             signed_up = cognito_idp.sign_up(ClientId=cid, Username="signer", Password="Probe-Passw0rd!",
@@ -14128,17 +14163,15 @@ def test_confirm_sign_up_verifies_the_email_and_resend_needs_auto_verification(a
                     cognito_idp.resend_confirmation_code(ClientId=cid, Username="signer")
                 assert exc.value.response["Error"] == {**exc.value.response["Error"], "Code": "NotAuthorizedException",
                                                        "Message": "Cannot resend codes. Auto verification not turned on."}
-                if auth_enabled:
-                    with pytest.raises(ClientError) as exc:
-                        cognito_idp.confirm_sign_up(ClientId=cid, Username="signer", ConfirmationCode="123456")
-                    assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
-                        "ExpiredCodeException", "Invalid code provided, please request a code again.")
-                    continue
-            else:
-                assert signed_up["CodeDeliveryDetails"]["Destination"] == "c***@e***"
+                with pytest.raises(ClientError) as exc:
+                    cognito_idp.confirm_sign_up(ClientId=cid, Username="signer", ConfirmationCode="123456")
+                assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                    "ExpiredCodeException", "Invalid code provided, please request a code again.")
+                continue
+            assert signed_up["CodeDeliveryDetails"]["Destination"] == "c***@e***"
             cognito_idp.confirm_sign_up(ClientId=cid, Username="signer", ConfirmationCode="123456")
             attrs = {a["Name"]: a["Value"] for a in cognito_idp.admin_get_user(UserPoolId=pid, Username="signer")["UserAttributes"]}
-            assert attrs["email_verified"] == verified_after
+            assert attrs["email_verified"] == "true"
     finally:
         cognito_idp.delete_user_pool(UserPoolId=verifying)
         cognito_idp.delete_user_pool(UserPoolId=plain)

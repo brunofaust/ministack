@@ -1797,6 +1797,18 @@ def _get_challenge_session(token: str) -> tuple:
     return (session, None)
 
 
+def _new_password_session_error(pid: str, cid: str, user: dict, token: str | None):
+    """The error for a NEW_PASSWORD_REQUIRED answer whose Session was not issued for it, or None."""
+    session, err = _get_challenge_session(token)
+    if err and "expired" in err:
+        return error_response_json("NotAuthorizedException", "Invalid session for the user, session is expired.", 400)
+    if err or (session.get("challenge_name"), session["pool_id"], session["client_id"], session["username"]) != (
+            "NEW_PASSWORD_REQUIRED", pid, cid, user["Username"]):
+        return error_response_json(
+            "NotAuthorizedException", "Invalid session for the user, session can only be used once.", 400)
+    return None
+
+
 def _append_challenge_to_session(session: dict, challenge_name: str,
                                  challenge_result: bool | None,
                                  challenge_metadata: str | None,
@@ -2140,8 +2152,9 @@ def _srp_proof_valid(pool_id: str, user: dict, state: dict, responses: dict) -> 
 
 
 def _awaits_password_proof(session: dict) -> bool:
-    """A USER_SRP_AUTH challenge, or a CUSTOM_WITH_SRP round still owing PASSWORD_VERIFIER."""
-    return session.get("auth_flow") == "USER_SRP_AUTH" or bool(session.get("pending_builtin_challenge"))
+    """A USER_SRP_AUTH or NEW_PASSWORD_REQUIRED challenge, or a CUSTOM_WITH_SRP round still owing PASSWORD_VERIFIER."""
+    return (session.get("auth_flow") == "USER_SRP_AUTH" or bool(session.get("pending_builtin_challenge"))
+            or session.get("challenge_name") == "NEW_PASSWORD_REQUIRED")
 
 
 def _return_custom_auth_password_verifier(token: str, session: dict, user: dict):
@@ -2917,7 +2930,9 @@ def _run_idp_handler(handler, action: str, data: dict):
         _pin_unsigned_idp_scope(data)
     from ministack.app import AUTH
     error = (_validate_client_secret_hash(action, data) or _auth_flow_error(action, data)
-             or _access_token_error(data) or _confirmation_code_error(action, data)) if AUTH else None
+             or _access_token_error(data)) if AUTH else None
+    if not error and (AUTH or action != "VerifyUserAttribute"):
+        error = _confirmation_code_error(action, data)
     if error:
         return error
     try:
@@ -5649,7 +5664,8 @@ def _password_auth_result(pool: dict, pid: str, cid: str, user: dict, username: 
                        (("Password", "Success"),), (mfa_challenge or {}).get("Session"))
     if user.get("UserStatus") == "FORCE_CHANGE_PASSWORD":
         _apply_postauth_trigger(pid, cid, user, client_metadata)
-        session = base64.b64encode(secrets.token_bytes(32)).decode()
+        session, stored = _create_challenge_session(pid, cid, user["Username"])
+        stored["challenge_name"] = "NEW_PASSWORD_REQUIRED"
         return json_response({
             "ChallengeName": "NEW_PASSWORD_REQUIRED",
             "Session": session,
@@ -5968,11 +5984,13 @@ def _admin_respond_to_auth_challenge(data):
         user, _err = _resolve_user(pool, username)
         if _err:
             return _hidden_user_error(pool, cid, _err)
-        refused = _password_signin_refused(user)
+        refused = (_password_signin_refused(user) or _new_password_session_error(pid, cid, user, data.get("Session"))
+                   or _validate_password(pool, new_password or ""))
         if refused:
             return refused
-        if new_password:
-            user["_password"] = new_password
+        # A refused password leaves the session usable; a completed challenge uses it up.
+        del _challenge_sessions[data["Session"]]
+        user["_password"] = new_password
         user["UserStatus"] = "CONFIRMED"
         user["UserLastModifiedDate"] = _now_epoch()
         _record_auth_event(pool, user, data, "PasswordChange", "Pass")
@@ -6361,11 +6379,13 @@ def _respond_to_auth_challenge(data):
         user, _err = _resolve_user(pool, username)
         if _err:
             return _hidden_user_error(pool, cid, _err)
-        refused = _password_signin_refused(user)
+        refused = (_password_signin_refused(user) or _new_password_session_error(pid, cid, user, data.get("Session"))
+                   or _validate_password(pool, new_password or ""))
         if refused:
             return refused
-        if new_password:
-            user["_password"] = new_password
+        # A refused password leaves the session usable; a completed challenge uses it up.
+        del _challenge_sessions[data["Session"]]
+        user["_password"] = new_password
         user["UserStatus"] = "CONFIRMED"
         user["UserLastModifiedDate"] = _now_epoch()
         _record_auth_event(pool, user, data, "PasswordChange", "Pass")
@@ -6606,12 +6626,12 @@ def _confirm_sign_up(data):
     if err:
         if _hides_user_existence(pool, cid):
             return error_response_json(
-                "CodeMismatchException",
-                "Invalid verification code provided, please try again.", 400,
+                "ExpiredCodeException",
+                "Invalid code provided, please request a code again.", 400,
             )
         return _client_user_not_found()
 
-    # Codes are checked under AUTH=true (_confirmation_code_error).
+    # The code was checked by _confirmation_code_error.
     user.pop("_confirmation_code", None)
     attribute = user.pop("_confirmation_attribute", None)
     if attribute:
@@ -6680,7 +6700,7 @@ def _confirm_forgot_password(data):
             )
         return _client_user_not_found()
 
-    # Codes are checked under AUTH=true (_confirmation_code_error).
+    # The code was checked by _confirmation_code_error.
     pw_err = _validate_password(pool, new_password)
     if pw_err:
         return pw_err
@@ -6882,7 +6902,7 @@ def _get_user_attribute_verification_code(data):
 
 def _verify_user_attribute(data):
     """Mark the attribute verified, and move a pending value to the one its code went to.
-    The code itself is checked only with AUTH=true, as for ConfirmSignUp."""
+    The code itself is checked only with AUTH=true."""
     access_token = data.get("AccessToken", "")
     if not access_token:
         return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
