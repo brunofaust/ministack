@@ -1148,6 +1148,11 @@ async def _run_duckdb(query, database, catalog=None):
                 conn.execute("SET TimeZone = 'UTC'")
             except duckdb.Error:
                 pass
+            # Trino's name for it; an object or an array is not a scalar and reads as NULL.
+            conn.execute(
+                "CREATE TEMP MACRO json_extract_scalar(j, p) AS CASE WHEN json_type(j, p) IN ('OBJECT', 'ARRAY') "
+                "THEN NULL ELSE json_extract_string(j, p) END"
+            )
             result = conn.execute(rewritten)
             description = result.description or []
             columns = [desc[0] for desc in description]
